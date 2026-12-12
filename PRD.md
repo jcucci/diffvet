@@ -91,19 +91,25 @@ The TUI is built with **Ratatui** and optimized for **Inbox-Zero momentum**:
 * **Inline Smell Triage:**
   * Detected smells appear inline on the exact affected lines with a crisp 1-line explanation.
   * Press `f` to **Keep / Flag** (includes the smell + auto-generated remediation prompt in agent feedback) or `d` to **Dismiss** (marks intentional / false positive).
-* **Fast Line & Hunk Comments:**
+* **Fast Line & Hunk Comments (with Vim Modal Editing):**
   * Press `c` on a line or hunk to attach a brief human note anchored to exact `path:Lstart-Lend` coordinates.
+  * Supports configurable **`vim`** modal editing (`Normal` / `Insert` / `Visual` motions, `w`/`b`/`e`, `dd`/`yy`/`p`, `ciw`, `Esc` to Normal) or **`standard`** editing via `[ui].editor_mode`, plus optional `$EDITOR` handoff for longer notes.
   * Support optional file-level and review-wide summary notes.
+* **Syntax Highlighting & Configurable Line Numbers (v0.1):**
+  * Language-aware syntax highlighting inside the diff pane (leveraging Tree-sitter highlight queries with theme-aware token colors layered cleanly over add/remove diff styling).
+  * Dual old/new **line-number gutter** supporting `absolute`, `relative`, and `hybrid` (current absolute + relative offsets—ideal for Vim count jumps like `12j`) modes, configurable via `[ui].line_numbers`.
 * **On-Demand Context Expansion:**
   * Press `e` to expand surrounding lines or the enclosing Tree-sitter function/class scope without leaving the diff pane.
-* **Home-Row Keymap & Full Keybind Customization (v0.1):**
-  * Sensible defaults out of the box:
-    * `j` / `k`: move line or hunk · `n` / `p`: next/prev hunk
+* **Vim-Style Navigation & Full Keybind Customization (v0.1):**
+  * Built for effortless movement across both quick reviews and long multi-hunk edits:
+    * `j` / `k` (with numeric count prefixes, e.g., `10j`): line movement · `Ctrl+d` / `Ctrl+u`: half-page scroll · `Ctrl+f` / `Ctrl+b`: full-page scroll
+    * `gg` / `G`: top / bottom of current file diff · `[h` / `]h` (or `n` / `p`): prev / next hunk
+    * `/` search within diff + `n` / `N` next/prev match (when search is active)
     * `Space`: jump to next unreviewed hunk across the repo
     * `a`: approve hunk & advance · `A`: approve file / mechanical bucket
     * `c`: add/edit comment · `f` / `d`: keep (flag) / dismiss smell under cursor
     * `m`: toggle mechanical lane visibility · `e`: expand context
-    * `G`: open **Gate Verdict** screen · `?`: keybindings help overlay (reflects active custom bindings)
+    * `v`: open **Gate Verdict** screen · `?`: keybindings help overlay (reflects active custom bindings)
   * Every TUI action is remappable via `[keybindings]` in TOML config (supporting single keys, modifiers like `ctrl+d`, and multi-key chords).
 * **Theming (v0.1):**
   * Defaults to an **`ansi` (terminal-native)** theme that inherits the user's terminal palette cleanly (so it automatically matches desktop/terminal themes), alongside a small set of built-in presets (e.g., `ansi`, `dark`, `light`, `catppuccin`, `tokyo-night`).
@@ -209,6 +215,11 @@ diffvet init                 Generate starter .diffvet.toml in current repo
 [output]
 default_target = "clipboard" # clipboard | stdout | file:<path> | none
 
+[ui]
+editor_mode = "vim"          # vim | standard (for inline comment composer)
+line_numbers = "hybrid"      # absolute | relative | hybrid | off
+syntax_highlighting = true
+
 [theme]
 preset = "ansi"              # ansi (inherits terminal palette) | dark | light | catppuccin | tokyo-night
 # Optional per-token overrides (ANSI names, 0-255, or #RRGGBB hex)
@@ -219,8 +230,13 @@ smell_warn = "#f9e2af"
 accent = "cyan"
 
 [keybindings]
-next_hunk = "n"
-prev_hunk = "p"
+next_hunk = "]h"
+prev_hunk = "[h"
+half_page_down = "ctrl+d"
+half_page_up = "ctrl+u"
+top = "gg"
+bottom = "G"
+search = "/"
 next_unreviewed = "space"
 approve_hunk = "a"
 approve_group = "A"
@@ -229,7 +245,7 @@ keep_smell = "f"
 dismiss_smell = "d"
 toggle_mechanical = "m"
 expand_context = "e"
-gate_verdict = "G"
+gate_verdict = "v"
 help = "?"
 ```
 
@@ -327,9 +343,10 @@ This guarantees identical smell detection and mechanical classification across l
 * **Analysis Engine:** All Tier 1 diff rules + Tier 2 Tree-sitter rules + Mechanical classifiers (version bumps, paired lockfiles, formatting/import-only).
 * **Language Packs:** C#, TypeScript/JS, Rust, Go, Python + `docs/ADDING_A_LANGUAGE.md`.
 * **CLI (`diffvet check` / `init` / `prompt` / `checkpoint`):** Human, JSON, and Markdown outputs + CI exit codes.
-* **TUI (`diffvet review`):** Risk-ordered lanes, queue-clearing progress bar, one-key hunk approval & mechanical collapse, syntax-highlighted diff pane, inline smell keep/dismiss, line/hunk comments, on-demand context expansion, Gate Verdict screen with clipboard/stdout/file prompt dispatch.
+* **TUI (`diffvet review`):** Risk-ordered lanes, queue-clearing progress bar, one-key hunk approval & mechanical collapse, Tree-sitter syntax-highlighted diff pane with configurable dual line numbers (`absolute` / `relative` / `hybrid`), Vim-style navigation for long diffs (`gg`/`G`, `Ctrl+d`/`Ctrl+u`, count prefixes, `/` search), Vim modal editing for comments (`editor_mode = "vim" | "standard"` + `$EDITOR` handoff), inline smell keep/dismiss, on-demand context expansion, Gate Verdict screen with clipboard/stdout/file prompt dispatch.
 * **Theming & Keybind Customization:** Terminal-inheriting `ansi` default + built-in theme presets, per-token TOML color overrides, full `[keybindings]` action remapping in user TOML config, and a live `?` help overlay reflecting active bindings.
 * **Checkpoints:** Round-2 `--since-last` delta review.
+* **Release & Distribution:** Automated release tagging, cross-platform binary builds (Linux/macOS/Windows) with checksums, GitHub Releases with changelog, and crates.io publishing.
 
 ### Phase 2 — Deep Analysis & CI Polish (`v0.2.0`)
 * **Deep Analyzer Sidecar Protocol** + first-party **`diffvet-roslyn`** .NET sidecar (compiler diagnostics, semantic unused symbols, public API surface drift).
