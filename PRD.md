@@ -90,19 +90,24 @@ The TUI is built with **Ratatui** and optimized for **Inbox-Zero momentum**:
   * **One-Key Noise Vaporization:** Bulk-approve and collapse an entire file or the entire **Mechanical** lane (`A`) in a single keypress.
 * **Inline Smell Triage:**
   * Detected smells appear inline on the exact affected lines with a crisp 1-line explanation.
-  * Press `k` to **Keep** (includes the smell + auto-generated remediation prompt in agent feedback) or `d` to **Dismiss** (marks intentional / false positive).
+  * Press `f` to **Keep / Flag** (includes the smell + auto-generated remediation prompt in agent feedback) or `d` to **Dismiss** (marks intentional / false positive).
 * **Fast Line & Hunk Comments:**
   * Press `c` on a line or hunk to attach a brief human note anchored to exact `path:Lstart-Lend` coordinates.
   * Support optional file-level and review-wide summary notes.
 * **On-Demand Context Expansion:**
   * Press `e` to expand surrounding lines or the enclosing Tree-sitter function/class scope without leaving the diff pane.
-* **Home-Row Keymap (Configurable):**
-  * `j` / `k`: move line or hunk · `n` / `p`: next/prev hunk
-  * `Space`: jump to next unreviewed hunk across the repo
-  * `a`: approve hunk & advance · `A`: approve file / mechanical bucket
-  * `c`: add/edit comment · `k` / `d`: keep/dismiss smell under cursor
-  * `m`: toggle mechanical lane visibility · `e`: expand context
-  * `G`: open **Gate Verdict** screen
+* **Home-Row Keymap & Full Keybind Customization (v0.1):**
+  * Sensible defaults out of the box:
+    * `j` / `k`: move line or hunk · `n` / `p`: next/prev hunk
+    * `Space`: jump to next unreviewed hunk across the repo
+    * `a`: approve hunk & advance · `A`: approve file / mechanical bucket
+    * `c`: add/edit comment · `f` / `d`: keep (flag) / dismiss smell under cursor
+    * `m`: toggle mechanical lane visibility · `e`: expand context
+    * `G`: open **Gate Verdict** screen · `?`: keybindings help overlay (reflects active custom bindings)
+  * Every TUI action is remappable via `[keybindings]` in TOML config (supporting single keys, modifiers like `ctrl+d`, and multi-key chords).
+* **Theming (v0.1):**
+  * Defaults to an **`ansi` (terminal-native)** theme that inherits the user's terminal palette cleanly (so it automatically matches desktop/terminal themes), alongside a small set of built-in presets (e.g., `ansi`, `dark`, `light`, `catppuccin`, `tokyo-night`).
+  * Supports full per-token color overrides (diff additions/deletions, lane badges, smell severities, borders, selection, syntax highlights) via `[theme]` in TOML config using ANSI names, 256-color indices, or `#RRGGBB` hex values.
 * **Satisfying Gate Verdict Screen:**
   * Displays session recap (*"16 files reviewed in 1m 42s · 11 mechanical collapsed · 2 smells kept · 3 notes added"*).
   * Lets the user choose **Request Changes** or **Approve**, previews the exact compiled prompt, and dispatches it (clipboard, stdout, file, or configured shell command) in one keypress.
@@ -198,7 +203,37 @@ diffvet init                 Generate starter .diffvet.toml in current repo
 3. **Repo config:** `.diffvet.toml` at repository root (team smell rules/severities, mechanical globs, repo-specific AIDLC prompts, external deep analyzers)
 4. CLI flags (highest precedence)
 
-### Example `.diffvet.toml`
+### Example User Config (`~/.config/diffvet/config.toml`)
+
+```toml
+[output]
+default_target = "clipboard" # clipboard | stdout | file:<path> | none
+
+[theme]
+preset = "ansi"              # ansi (inherits terminal palette) | dark | light | catppuccin | tokyo-night
+# Optional per-token overrides (ANSI names, 0-255, or #RRGGBB hex)
+diff_add_fg = "green"
+diff_del_fg = "red"
+smell_error = "#f38ba8"
+smell_warn = "#f9e2af"
+accent = "cyan"
+
+[keybindings]
+next_hunk = "n"
+prev_hunk = "p"
+next_unreviewed = "space"
+approve_hunk = "a"
+approve_group = "A"
+comment = "c"
+keep_smell = "f"
+dismiss_smell = "d"
+toggle_mechanical = "m"
+expand_context = "e"
+gate_verdict = "G"
+help = "?"
+```
+
+### Example Repo Config (`.diffvet.toml`)
 
 ```toml
 [rules]
@@ -288,10 +323,12 @@ This guarantees identical smell detection and mechanical classification across l
 * Implement layered TOML config (`~/.config/diffvet/config.toml` + `.diffvet.toml`).
 
 ### Phase 1 — MVP (`v0.1.0`)
+* **Layered TOML Config:** Full parsing, validation, and precedence merging for `~/.config/diffvet/config.toml` (user) + `.diffvet.toml` (repo) + CLI flags, plus `diffvet init` scaffolding.
 * **Analysis Engine:** All Tier 1 diff rules + Tier 2 Tree-sitter rules + Mechanical classifiers (version bumps, paired lockfiles, formatting/import-only).
 * **Language Packs:** C#, TypeScript/JS, Rust, Go, Python + `docs/ADDING_A_LANGUAGE.md`.
 * **CLI (`diffvet check` / `init` / `prompt` / `checkpoint`):** Human, JSON, and Markdown outputs + CI exit codes.
 * **TUI (`diffvet review`):** Risk-ordered lanes, queue-clearing progress bar, one-key hunk approval & mechanical collapse, syntax-highlighted diff pane, inline smell keep/dismiss, line/hunk comments, on-demand context expansion, Gate Verdict screen with clipboard/stdout/file prompt dispatch.
+* **Theming & Keybind Customization:** Terminal-inheriting `ansi` default + built-in theme presets, per-token TOML color overrides, full `[keybindings]` action remapping in user TOML config, and a live `?` help overlay reflecting active bindings.
 * **Checkpoints:** Round-2 `--since-last` delta review.
 
 ### Phase 2 — Deep Analysis & CI Polish (`v0.2.0`)
