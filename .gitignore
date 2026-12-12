@@ -1,0 +1,18 @@
+# Rust build artifacts
+/target
+**/*.rs.bk
+*.pdb
+
+# Local diffvet checkpoints & scratch state
+.diffvet/
+
+# Editor / IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS files
+.DS_Store
+Thumbs.db
