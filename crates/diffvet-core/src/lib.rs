@@ -5,19 +5,17 @@
 //! mechanical churn classifiers, risk-lane ordering, checkpoints, layered TOML
 //! configuration, and the AIDLC prompt compiler.
 
+pub mod diff;
+pub mod error;
+
+pub use diff::{
+    CommitRange, DiffLine, DiffLineKind, DiffSet, DiffSource, FileDiff, FileStatus, Hunk, HunkId,
+    Staged, StdinPatch, WorkingTree, parse_unified_diff,
+};
+pub use error::{Error, Result};
+
 /// Package version of `diffvet-core`.
 pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");
-
-/// Structured error type for `diffvet-core` operations.
-#[derive(Debug, thiserror::Error)]
-pub enum Error {
-    /// Placeholder error returned by scaffolded components not yet implemented.
-    #[error("{0} is not yet implemented")]
-    NotImplemented(&'static str),
-}
-
-/// Convenience result alias using [`Error`].
-pub type Result<T> = std::result::Result<T, Error>;
 
 #[cfg(test)]
 mod tests {
