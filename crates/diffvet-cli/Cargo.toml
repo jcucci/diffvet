@@ -1,0 +1,25 @@
+[package]
+name = "diffvet-cli"
+description = "Fast, flow-first terminal code reviewer and deterministic agent-smell linter."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[[bin]]
+name = "diffvet"
+path = "src/main.rs"
+
+[dependencies]
+clap.workspace = true
+diffvet-core.workspace = true
+diffvet-langs.workspace = true
+diffvet-tui.workspace = true
+
+[lints]
+workspace = true

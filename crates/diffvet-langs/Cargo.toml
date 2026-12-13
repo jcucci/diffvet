@@ -1,0 +1,32 @@
+[package]
+name = "diffvet-langs"
+description = "Modular Tree-sitter LanguageSupport registry and query packs for diffvet."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords.workspace = true
+categories.workspace = true
+
+[features]
+default = [
+    "lang-csharp",
+    "lang-typescript",
+    "lang-rust",
+    "lang-go",
+    "lang-python",
+]
+lang-csharp = []
+lang-typescript = []
+lang-rust = []
+lang-go = []
+lang-python = []
+
+[dependencies]
+diffvet-core.workspace = true
+
+[lints]
+workspace = true
