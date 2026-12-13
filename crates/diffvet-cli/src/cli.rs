@@ -1,0 +1,216 @@
+//! Command-line argument definitions for the `diffvet` binary.
+
+use clap::{Args, Parser, Subcommand, ValueEnum};
+
+/// Fast, flow-first terminal code reviewer and deterministic agent-smell linter.
+#[derive(Debug, Parser)]
+#[command(
+    name = "diffvet",
+    version,
+    about = "Flow-first terminal code reviewer and deterministic agent-smell linter",
+    long_about = None,
+    propagate_version = true
+)]
+pub struct Cli {
+    /// Subcommand to execute.
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+/// Top-level `diffvet` subcommands.
+#[derive(Debug, Subcommand, PartialEq, Eq)]
+pub enum Command {
+    /// Launch interactive Ratatui review TUI.
+    Review(ReviewArgs),
+    /// Run deterministic smell analysis headlessly (CI / agent self-check).
+    Check(CheckArgs),
+    /// Print or copy the last compiled gate prompt.
+    Prompt,
+    /// Manage saved local review checkpoints.
+    Checkpoint(CheckpointArgs),
+    /// Generate a starter `.diffvet.toml` in the current repository.
+    Init,
+}
+
+/// Arguments for `diffvet review`.
+#[derive(Debug, Args, PartialEq, Eq)]
+pub struct ReviewArgs {
+    /// Optional git revision range to review (e.g. `origin/main...HEAD`).
+    pub range: Option<String>,
+    /// Review staged changes only.
+    #[arg(long, conflicts_with_all = ["range", "since_last"])]
+    pub staged: bool,
+    /// Review delta since the last saved checkpoint.
+    #[arg(long, conflicts_with_all = ["range", "staged"])]
+    pub since_last: bool,
+    /// Gate prompt delivery target (`clipboard`, `stdout`, `file:<path>`, or `none`).
+    #[arg(long, value_name = "TARGET")]
+    pub output: Option<String>,
+}
+
+/// Arguments for `diffvet check`.
+#[derive(Debug, Args, PartialEq, Eq)]
+pub struct CheckArgs {
+    /// Optional git revision range to check (e.g. `origin/main...HEAD`).
+    pub range: Option<String>,
+    /// Check staged changes only.
+    #[arg(long, conflicts_with = "range")]
+    pub staged: bool,
+    /// Output format for findings.
+    #[arg(long, value_enum, default_value_t = OutputFormat::Human)]
+    pub format: OutputFormat,
+    /// Exit with a non-zero status when findings meet or exceed this severity.
+    #[arg(long, value_enum)]
+    pub fail_on: Option<SeverityThreshold>,
+}
+
+/// Supported output formats for `diffvet check`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum OutputFormat {
+    /// Human-readable terminal output.
+    Human,
+    /// Machine-readable JSON output.
+    Json,
+    /// Markdown report output.
+    Markdown,
+    /// SARIF 2.1.0 output for CI annotations.
+    Sarif,
+}
+
+/// Severity thresholds for `diffvet check --fail-on`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SeverityThreshold {
+    /// Fail on info, warning, or error findings.
+    Info,
+    /// Fail on warning or error findings.
+    Warn,
+    /// Fail only on error findings.
+    Error,
+}
+
+/// Arguments for `diffvet checkpoint`.
+#[derive(Debug, Args, PartialEq, Eq)]
+pub struct CheckpointArgs {
+    /// Checkpoint operation to run.
+    #[command(subcommand)]
+    pub action: CheckpointAction,
+}
+
+/// Subcommands under `diffvet checkpoint`.
+#[derive(Debug, Subcommand, PartialEq, Eq)]
+pub enum CheckpointAction {
+    /// List saved local review checkpoints.
+    List,
+    /// Clear saved local review checkpoints.
+    Clear,
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::{CommandFactory, Parser};
+
+    use super::{
+        CheckArgs, CheckpointAction, CheckpointArgs, Cli, Command, OutputFormat, ReviewArgs,
+        SeverityThreshold,
+    };
+
+    #[test]
+    fn clap_definition_is_valid() {
+        Cli::command().debug_assert();
+    }
+
+    #[test]
+    fn parses_review_subcommand() {
+        let range_cli =
+            Cli::try_parse_from(["diffvet", "review", "main..HEAD", "--output", "stdout"]).unwrap();
+
+        assert_eq!(
+            range_cli.command,
+            Command::Review(ReviewArgs {
+                range: Some("main..HEAD".to_owned()),
+                staged: false,
+                since_last: false,
+                output: Some("stdout".to_owned()),
+            })
+        );
+
+        let staged_cli = Cli::try_parse_from(["diffvet", "review", "--staged"]).unwrap();
+        assert_eq!(
+            staged_cli.command,
+            Command::Review(ReviewArgs {
+                range: None,
+                staged: true,
+                since_last: false,
+                output: None,
+            })
+        );
+
+        let since_last_cli = Cli::try_parse_from(["diffvet", "review", "--since-last"]).unwrap();
+        assert_eq!(
+            since_last_cli.command,
+            Command::Review(ReviewArgs {
+                range: None,
+                staged: false,
+                since_last: true,
+                output: None,
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_conflicting_diff_sources() {
+        assert!(Cli::try_parse_from(["diffvet", "review", "main..HEAD", "--staged"]).is_err());
+        assert!(Cli::try_parse_from(["diffvet", "review", "main..HEAD", "--since-last"]).is_err());
+        assert!(Cli::try_parse_from(["diffvet", "review", "--staged", "--since-last"]).is_err());
+        assert!(Cli::try_parse_from(["diffvet", "check", "main..HEAD", "--staged"]).is_err());
+    }
+
+    #[test]
+    fn parses_check_subcommand() {
+        let cli = Cli::try_parse_from([
+            "diffvet",
+            "check",
+            "--staged",
+            "--format",
+            "json",
+            "--fail-on",
+            "error",
+        ])
+        .unwrap();
+
+        assert_eq!(
+            cli.command,
+            Command::Check(CheckArgs {
+                range: None,
+                staged: true,
+                format: OutputFormat::Json,
+                fail_on: Some(SeverityThreshold::Error),
+            })
+        );
+    }
+
+    #[test]
+    fn parses_prompt_checkpoint_and_init_subcommands() {
+        let prompt = Cli::try_parse_from(["diffvet", "prompt"]).unwrap();
+        assert_eq!(prompt.command, Command::Prompt);
+
+        let list = Cli::try_parse_from(["diffvet", "checkpoint", "list"]).unwrap();
+        assert_eq!(
+            list.command,
+            Command::Checkpoint(CheckpointArgs {
+                action: CheckpointAction::List,
+            })
+        );
+
+        let clear = Cli::try_parse_from(["diffvet", "checkpoint", "clear"]).unwrap();
+        assert_eq!(
+            clear.command,
+            Command::Checkpoint(CheckpointArgs {
+                action: CheckpointAction::Clear,
+            })
+        );
+
+        let init = Cli::try_parse_from(["diffvet", "init"]).unwrap();
+        assert_eq!(init.command, Command::Init);
+    }
+}
