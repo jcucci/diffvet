@@ -1,5 +1,7 @@
 # diffvet
 
+[![CI](https://github.com/jcucci/diffvet/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/jcucci/diffvet/actions/workflows/ci.yml)
+
 A fast, flow-first terminal code reviewer and deterministic **agent-smell linter** built in Rust—designed as the human-in-the-loop quality gate for modern AI-assisted development lifecycles (AIDLC).
 
 > **Status:** Early design / pre-MVP. See [`PRD.md`](./PRD.md) for the full product specification, architecture, and roadmap.
@@ -13,6 +15,25 @@ AI coding agents make writing code cheap, shifting the real bottleneck to **revi
 1. **Deterministic Agent-Smell Linter (`diffvet check`):** Local, sub-second diff + Tree-sitter AST analysis across C#, TypeScript/JS, Rust, Go, and Python—usable locally by agents/humans or in CI.
 2. **Flow-First Review TUI (`diffvet review`):** A Ratatui terminal interface built for Inbox-Zero momentum—risk-ordered hunks, one-keystroke bulk collapsing of mechanical noise (version bumps, lockfiles, formatting), inline smell triage, and round-2 checkpoint diffs.
 3. **Closed-Loop AIDLC Gate:** Outputs either one clean, `file:line`-anchored **Agent Feedback Prompt** (combining confirmed smells + your review notes) or a configurable **Proceed Prompt** to trigger the next step in your local workflow (commit, PR, etc.).
+
+## Development & CI
+
+`diffvet` targets Rust 2024 edition (`rust-version = "1.85"` in [`Cargo.toml`](./Cargo.toml)). Before opening or updating a pull request, run the same checks enforced by [`.github/workflows/ci.yml`](./.github/workflows/ci.yml):
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace --all-features
+```
+
+### Required `main` Branch Status Checks
+
+Pull requests targeting `main` must pass the following GitHub Actions status checks:
+
+- `fmt`
+- `clippy`
+- `test (ubuntu-latest)`
+- `test (macos-latest)`
 
 ## License
 
