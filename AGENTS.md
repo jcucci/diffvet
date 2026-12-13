@@ -19,13 +19,14 @@ Follow the library-first Rust workspace boundaries:
 ## Git, PR & Changelog Workflow
 
 - **`main` is protected:** Never commit or push directly to `main`. Create a focused branch (`feat/...`, `fix/...`, `docs/...`, `chore/...`) and open a pull request.
+- **Required CI status checks on `main`:** Pull requests targeting `main` must pass all jobs defined in [`.github/workflows/ci.yml`](./.github/workflows/ci.yml): `fmt`, `clippy`, `test (ubuntu-latest)`, and `test (macos-latest)`.
 - **Conventional Commits:** Prefix commit messages with `feat:`, `fix:`, `docs:`, `refactor:`, `test:`, or `chore:` (optional scope, e.g., `feat(core): ...`).
 - **Keep `CHANGELOG.md` updated:** Every meaningful change or PR must add a concise bullet under `## [Unreleased]` in [`CHANGELOG.md`](./CHANGELOG.md) (grouped under `Added`, `Changed`, `Fixed`, `Removed`, etc.). Update it as you work through commits rather than waiting for release time.
 - **Reference issues:** Link the GitHub issue (`Closes #<n>` or `Refs #<n>`) in PR descriptions.
 
 ## Code Quality & Engineering Standards
 
-- **Rust checks (run before opening/updating a PR once workspace is scaffolded):**
+- **Rust checks (run before opening/updating a PR):**
   - `cargo fmt --all -- --check`
   - `cargo clippy --workspace --all-targets --all-features -- -D warnings`
   - `cargo test --workspace --all-features`
