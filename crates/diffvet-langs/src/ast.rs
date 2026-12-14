@@ -1018,17 +1018,12 @@ fn is_silent_default_expr(node: Node<'_>, source: &str) -> bool {
     }
 
     // Handle C# `default(T)` / `Array.Empty<T>()` / `Enumerable.Empty<T>()` / `new List<T>()` / `new Dictionary<K,V>()`.
-    if (compact.starts_with("default(") && compact.ends_with(')'))
+    (compact.starts_with("default(") && compact.ends_with(')'))
         || (compact.starts_with("Array.Empty<") && compact.ends_with(">()"))
         || (compact.starts_with("Enumerable.Empty<") && compact.ends_with(">()"))
         || (compact.starts_with("ImmutableArray<") && compact.ends_with(">.Empty"))
         || (compact.starts_with("new List<") && compact.ends_with(">()"))
         || (compact.starts_with("new Dictionary<") && compact.ends_with(">()"))
-    {
-        return true;
-    }
-
-    false
 }
 
 fn is_silent_default_text(text: &str) -> bool {
@@ -1489,10 +1484,7 @@ fn is_nesting_construct(node: Node<'_>) -> bool {
     let kind = node.kind();
     if matches!(kind, "if_statement" | "if_expression") {
         // `else if` chains stay at the same nesting level as the parent `if`.
-        if is_else_if_branch(node) {
-            return false;
-        }
-        return true;
+        return !is_else_if_branch(node);
     }
     matches!(
         kind,
@@ -1528,14 +1520,10 @@ fn is_else_if_branch(node: Node<'_>) -> bool {
     if parent.kind() == "else_clause" {
         return true;
     }
-    if matches!(parent.kind(), "if_statement" | "if_expression")
+    matches!(parent.kind(), "if_statement" | "if_expression")
         && parent
             .child_by_field_name("alternative")
             .is_some_and(|alt| alt.id() == node.id())
-    {
-        return true;
-    }
-    false
 }
 
 fn is_cyclomatic_decision(node: Node<'_>, source: &str) -> bool {
