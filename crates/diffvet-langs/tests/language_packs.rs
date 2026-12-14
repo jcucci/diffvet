@@ -1,0 +1,1316 @@
+//! Integration tests for `diffvet-langs` registry, standardized `.scm` captures,
+//! and enclosing-symbol lookup across all enabled language packs.
+
+use std::path::Path;
+
+use diffvet_langs::{
+    CaptureKind, LangError, LanguageRegistry, enabled_language_packs, registered_pack_count,
+};
+
+#[test]
+fn default_registry_compiles_all_enabled_language_packs() {
+    let registry = LanguageRegistry::with_defaults().expect("default registry should compile");
+    let expected = enabled_language_packs();
+    assert_eq!(registry.len(), expected.len());
+    assert_eq!(registry.language_ids(), expected);
+    assert_eq!(
+        registered_pack_count().expect("pack count should succeed"),
+        expected.len()
+    );
+}
+
+#[test]
+fn unsupported_path_returns_none_and_empty_enclosing_symbols() {
+    let registry = LanguageRegistry::with_defaults().expect("default registry");
+    let path = Path::new("README.unknownext");
+
+    assert!(registry.for_path(path).is_none());
+    assert!(
+        registry
+            .parse_for_path(path, "plain text")
+            .expect("unsupported path should not error")
+            .is_none()
+    );
+    assert_eq!(
+        registry
+            .enclosing_symbols_for_path(path, "plain text", 1)
+            .expect("unsupported path should not error"),
+        Vec::new()
+    );
+    assert!(
+        registry
+            .enclosing_function_for_path(path, "plain text", 1)
+            .expect("unsupported path should not error")
+            .is_none()
+    );
+    assert!(
+        registry
+            .enclosing_type_for_path(path, "plain text", 1)
+            .expect("unsupported path should not error")
+            .is_none()
+    );
+}
+
+#[test]
+fn parse_with_unknown_id_returns_unsupported_language_error() {
+    let registry = LanguageRegistry::new();
+    let err = registry
+        .parse_with_id("cobol", "IDENTIFICATION DIVISION.")
+        .unwrap_err();
+    assert!(matches!(err, LangError::UnsupportedLanguage { identifier } if identifier == "cobol"));
+}
+
+#[test]
+fn capture_kind_round_trips_names() {
+    for kind in CaptureKind::ALL {
+        let name = kind.capture_name();
+        assert_eq!(CaptureKind::from_capture_name(name), Some(kind));
+        assert_eq!(
+            CaptureKind::from_capture_name(&format!("@{name}")),
+            Some(kind)
+        );
+        assert_eq!(kind.to_string(), format!("@{name}"));
+    }
+    assert_eq!(CaptureKind::from_capture_name("_helper"), None);
+    assert_eq!(CaptureKind::from_capture_name("unknown"), None);
+}
+
+#[cfg(feature = "lang-rust")]
+#[test]
+fn registry_rejects_duplicate_ids_and_invalid_queries_and_matches_filenames() {
+    use diffvet_langs::packs::rust::RustLanguage;
+    use diffvet_langs::{LanguageSupport, QueryPack};
+
+    #[derive(Debug)]
+    struct BrokenQueryLanguage;
+
+    impl LanguageSupport for BrokenQueryLanguage {
+        fn id(&self) -> &'static str {
+            "broken"
+        }
+
+        fn display_name(&self) -> &'static str {
+            "Broken"
+        }
+
+        fn extensions(&self) -> &'static [&'static str] {
+            &["brk"]
+        }
+
+        fn language(&self) -> tree_sitter::Language {
+            RustLanguage.language()
+        }
+
+        fn queries(&self) -> QueryPack {
+            QueryPack::new("(nonexistent_node_kind) @catch_block", "")
+        }
+    }
+
+    #[derive(Debug)]
+    struct FilenameLanguage;
+
+    impl LanguageSupport for FilenameLanguage {
+        fn id(&self) -> &'static str {
+            "rustfile"
+        }
+
+        fn display_name(&self) -> &'static str {
+            "Rustfile"
+        }
+
+        fn extensions(&self) -> &'static [&'static str] {
+            &[]
+        }
+
+        fn filenames(&self) -> &'static [&'static str] {
+            &["Rustfile"]
+        }
+
+        fn language(&self) -> tree_sitter::Language {
+            RustLanguage.language()
+        }
+
+        fn queries(&self) -> QueryPack {
+            RustLanguage.queries()
+        }
+    }
+
+    #[derive(Debug)]
+    struct OverrideRsLanguage;
+
+    impl LanguageSupport for OverrideRsLanguage {
+        fn id(&self) -> &'static str {
+            "rust-override"
+        }
+
+        fn display_name(&self) -> &'static str {
+            "Rust Override"
+        }
+
+        fn extensions(&self) -> &'static [&'static str] {
+            &["rs"]
+        }
+
+        fn language(&self) -> tree_sitter::Language {
+            RustLanguage.language()
+        }
+
+        fn queries(&self) -> QueryPack {
+            RustLanguage.queries()
+        }
+    }
+
+    let mut registry = LanguageRegistry::new();
+    registry.register(Box::new(RustLanguage)).unwrap();
+
+    let dup_err = registry.register(Box::new(RustLanguage)).unwrap_err();
+    assert!(matches!(
+        dup_err,
+        LangError::DuplicateLanguageId { id: "rust" }
+    ));
+
+    let query_err = registry
+        .register(Box::new(BrokenQueryLanguage))
+        .unwrap_err();
+    assert!(matches!(
+        query_err,
+        LangError::QueryCompile {
+            language_id: "broken",
+            query_name: "semantic",
+            ..
+        }
+    ));
+
+    registry.register(Box::new(FilenameLanguage)).unwrap();
+    let matched = registry
+        .for_path(Path::new("nested/dir/Rustfile"))
+        .expect("filename match should succeed");
+    assert_eq!(matched.id(), "rustfile");
+
+    // Verify last-registered-wins precedence for extension overrides
+    registry.register(Box::new(OverrideRsLanguage)).unwrap();
+    assert_eq!(
+        registry.for_extension("rs").expect("overridden").id(),
+        "rust-override"
+    );
+}
+
+#[cfg(all(feature = "lang-typescript", feature = "lang-rust"))]
+#[test]
+fn registry_rejects_unregistered_dialect_instead_of_silently_falling_back() {
+    use diffvet_langs::packs::rust::RustLanguage;
+    use diffvet_langs::packs::typescript::TypeScriptLanguage;
+    use diffvet_langs::{LanguageSupport, QueryPack};
+
+    #[derive(Debug)]
+    struct MissingDialectLanguage;
+
+    impl LanguageSupport for MissingDialectLanguage {
+        fn id(&self) -> &'static str {
+            "missing-dialect"
+        }
+
+        fn display_name(&self) -> &'static str {
+            "Missing Dialect"
+        }
+
+        fn extensions(&self) -> &'static [&'static str] {
+            &["mdia"]
+        }
+
+        fn language(&self) -> tree_sitter::Language {
+            RustLanguage.language()
+        }
+
+        fn language_for_path(&self, _path: &Path) -> tree_sitter::Language {
+            // Returns a grammar not declared in `all_languages()`
+            TypeScriptLanguage.language()
+        }
+
+        fn queries(&self) -> QueryPack {
+            RustLanguage.queries()
+        }
+    }
+
+    let mut registry = LanguageRegistry::new();
+    registry.register(Box::new(MissingDialectLanguage)).unwrap();
+
+    let err = registry
+        .parse_for_path(Path::new("test.mdia"), "fn main() {}")
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        LangError::GrammarLoad {
+            language_id: "missing-dialect",
+            ..
+        }
+    ));
+}
+
+#[cfg(feature = "lang-csharp")]
+mod csharp_tests {
+    use diffvet_langs::SymbolKind;
+
+    use super::*;
+
+    const SAMPLE_CS: &str = r#"using System;
+using System.Diagnostics.CodeAnalysis;
+using Microsoft.Extensions.Logging;
+using Xunit;
+
+namespace Orders;
+
+#pragma warning disable CS0168
+public class OrderService
+{
+    private readonly ILogger<OrderService> _logger;
+
+    public OrderService(ILogger<OrderService> logger)
+    {
+        _logger = logger;
+    }
+
+    [SuppressMessage("Design", "CA1031:Do not catch general exception types")]
+    public decimal CalculateTotal(decimal subtotal)
+    {
+        decimal ApplyDiscount(decimal amount)
+        {
+            return amount * 0.9m;
+        }
+
+        try
+        {
+            _logger.LogInformation("Calculating total");
+            Console.WriteLine("debug");
+            return ApplyDiscount(subtotal);
+        }
+        catch (Exception)
+        {
+            return 0m;
+        }
+    }
+
+    private static string FormatLabel(string value)
+    {
+        return value.Trim();
+    }
+}
+
+public class OrderServiceTests
+{
+    [Fact]
+    public void Calculates_discounted_total()
+    {
+        var total = 90m;
+        Assert.Equal(90m, total);
+        total.Should().Be(90m);
+    }
+
+    public void HelperNotATest()
+    {
+        var x = 1 + 1;
+    }
+}
+"#;
+
+    #[test]
+    fn captures_all_semantic_kinds_in_csharp() {
+        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        assert_eq!(
+            registry
+                .for_extension(".CS")
+                .expect("case-insensitive .cs lookup")
+                .id(),
+            "csharp"
+        );
+
+        let parsed = registry
+            .parse_for_path(Path::new("src/OrderService.cs"), SAMPLE_CS)
+            .expect("parse should succeed")
+            .expect("cs path should be supported");
+
+        let catch_blocks = parsed.captures_of(CaptureKind::CatchBlock);
+        assert_eq!(catch_blocks.len(), 1);
+        assert!(
+            catch_blocks[0]
+                .text(SAMPLE_CS)
+                .unwrap()
+                .starts_with("catch (Exception)")
+        );
+
+        let tests = parsed.captures_of(CaptureKind::TestFn);
+        assert_eq!(tests.len(), 1);
+        assert!(
+            tests[0]
+                .text(SAMPLE_CS)
+                .unwrap()
+                .contains("Calculates_discounted_total")
+        );
+
+        let assertions = parsed.captures_of(CaptureKind::Assertion);
+        assert_eq!(assertions.len(), 2);
+        let assertion_texts: Vec<&str> = assertions
+            .iter()
+            .filter_map(|c| c.text(SAMPLE_CS))
+            .collect();
+        assert!(
+            assertion_texts
+                .iter()
+                .any(|t| t.contains("Assert.Equal(90m, total)"))
+        );
+        assert!(assertion_texts.iter().any(|t| t.contains("total.Should()")));
+
+        let logs = parsed.captures_of(CaptureKind::LogCall);
+        assert_eq!(logs.len(), 2);
+        let log_texts: Vec<&str> = logs.iter().filter_map(|c| c.text(SAMPLE_CS)).collect();
+        assert!(
+            log_texts
+                .iter()
+                .any(|t| t.contains("_logger.LogInformation"))
+        );
+        assert!(log_texts.iter().any(|t| t.contains("Console.WriteLine")));
+
+        let visibilities = parsed.captures_of(CaptureKind::Visibility);
+        assert!(visibilities.len() >= 6);
+        let vis_texts: Vec<&str> = visibilities
+            .iter()
+            .filter_map(|c| c.text(SAMPLE_CS))
+            .collect();
+        assert!(vis_texts.contains(&"public"));
+        assert!(vis_texts.contains(&"private"));
+        assert!(!vis_texts.contains(&"static"));
+        assert!(!vis_texts.contains(&"readonly"));
+
+        let functions = parsed.captures_of(CaptureKind::FunctionDef);
+        // Constructor, CalculateTotal, ApplyDiscount, FormatLabel, Calculates_discounted_total, HelperNotATest
+        assert_eq!(functions.len(), 6);
+
+        let suppressions = parsed.captures_of(CaptureKind::Suppression);
+        assert_eq!(suppressions.len(), 2);
+        let suppress_texts: Vec<&str> = suppressions
+            .iter()
+            .filter_map(|c| c.text(SAMPLE_CS))
+            .collect();
+        assert!(
+            suppress_texts
+                .iter()
+                .any(|t| t.contains("#pragma warning disable"))
+        );
+        assert!(suppress_texts.iter().any(|t| t.contains("SuppressMessage")));
+    }
+
+    #[test]
+    fn finds_enclosing_symbols_in_csharp() {
+        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let parsed = registry
+            .parse_for_path(Path::new("src/OrderService.cs"), SAMPLE_CS)
+            .unwrap()
+            .unwrap();
+
+        // Line 23: `return amount * 0.9m;` inside local function ApplyDiscount -> CalculateTotal -> OrderService
+        let symbols = parsed.enclosing_symbols(23);
+        assert_eq!(symbols.len(), 3);
+        assert_eq!(symbols[0].kind, SymbolKind::Function);
+        assert_eq!(symbols[0].name.as_deref(), Some("ApplyDiscount"));
+        assert_eq!(symbols[1].kind, SymbolKind::Function);
+        assert_eq!(symbols[1].name.as_deref(), Some("CalculateTotal"));
+        assert_eq!(symbols[2].kind, SymbolKind::Type);
+        assert_eq!(symbols[2].name.as_deref(), Some("OrderService"));
+
+        // Exact boundary lines for ApplyDiscount (lines 21..=24)
+        let local_span = symbols[0].span;
+        assert_eq!(
+            parsed
+                .enclosing_function(local_span.start_line)
+                .and_then(|s| s.name)
+                .as_deref(),
+            Some("ApplyDiscount")
+        );
+        assert_eq!(
+            parsed
+                .enclosing_function(local_span.end_line)
+                .and_then(|s| s.name)
+                .as_deref(),
+            Some("ApplyDiscount")
+        );
+        assert_eq!(
+            parsed
+                .enclosing_function(local_span.end_line + 1)
+                .and_then(|s| s.name)
+                .as_deref(),
+            Some("CalculateTotal")
+        );
+
+        // Line 25 is a blank line between ApplyDiscount and `try` inside CalculateTotal
+        assert_eq!(
+            parsed
+                .enclosing_function(25)
+                .and_then(|s| s.name)
+                .as_deref(),
+            Some("CalculateTotal")
+        );
+
+        let func = parsed
+            .enclosing_function(29)
+            .expect("inside CalculateTotal");
+        assert_eq!(func.name.as_deref(), Some("CalculateTotal"));
+        let ty = parsed.enclosing_type(29).expect("inside OrderService");
+        assert_eq!(ty.name.as_deref(), Some("OrderService"));
+
+        // Line 1 is `using System;` -> outside any type or function
+        assert_eq!(parsed.enclosing_symbols(1), Vec::new());
+        assert_eq!(parsed.enclosing_symbols(0), Vec::new());
+    }
+
+    #[test]
+    fn captures_csharp_generic_assertions_and_clamped_pragma_end_col() {
+        let src = r#"using System;
+using Xunit;
+
+#pragma warning disable CS0168
+public class GenericAssertionTests
+{
+    [Fact]
+    public void Verifies_generic_assertions()
+    {
+        Assert.Throws<ArgumentException>(() => throw new ArgumentException());
+        Assert.IsType<string>("ok");
+        Action act = () => throw new InvalidOperationException();
+        act.ShouldThrow<InvalidOperationException>();
+    }
+}
+"#;
+        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let parsed = registry
+            .parse_for_path(Path::new("tests/GenericAssertionTests.cs"), src)
+            .unwrap()
+            .unwrap();
+
+        let assertions = parsed.captures_of(CaptureKind::Assertion);
+        assert_eq!(assertions.len(), 3);
+        let texts: Vec<&str> = assertions.iter().filter_map(|c| c.text(src)).collect();
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("Assert.Throws<ArgumentException>"))
+        );
+        assert!(texts.iter().any(|t| t.contains("Assert.IsType<string>")));
+        assert!(
+            texts
+                .iter()
+                .any(|t| t.contains("act.ShouldThrow<InvalidOperationException>"))
+        );
+
+        // `#pragma warning disable CS0168` ends with a newline in tree-sitter-c-sharp;
+        // verify clamped end_line stays on line 4 and end_col matches line length (30).
+        let suppressions = parsed.captures_of(CaptureKind::Suppression);
+        assert_eq!(suppressions.len(), 1);
+        assert_eq!(suppressions[0].span.start_line, 4);
+        assert_eq!(suppressions[0].span.end_line, 4);
+        assert_eq!(
+            suppressions[0].span.end_col,
+            u32::try_from("#pragma warning disable CS0168".len()).unwrap()
+        );
+    }
+
+    #[test]
+    fn csharp_negative_and_extra_constructs() {
+        let src = r"using System;
+
+// Regular comment mentioning warning but not a suppression
+#pragma warning restore CS0168
+public record Invoice(decimal Total);
+
+public class BareCatchDemo
+{
+    public int Run()
+    {
+        try
+        {
+            return Math.Max(1, 2);
+        }
+        catch
+        {
+            // ReSharper disable once EmptyGeneralCatchClause
+            return 0;
+        }
+    }
+}
+";
+        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let parsed = registry.parse_with_id("csharp", src).expect("parse csharp");
+
+        assert_eq!(parsed.captures_of(CaptureKind::TestFn), Vec::new());
+        assert_eq!(parsed.captures_of(CaptureKind::Assertion), Vec::new());
+        assert_eq!(parsed.captures_of(CaptureKind::LogCall), Vec::new());
+        assert_eq!(parsed.captures_of(CaptureKind::CatchBlock).len(), 1);
+        // Only ReSharper disable comment should match, NOT `#pragma warning restore` or regular comment
+        let suppressions = parsed.captures_of(CaptureKind::Suppression);
+        assert_eq!(suppressions.len(), 1);
+        assert!(
+            suppressions[0]
+                .text(src)
+                .unwrap()
+                .contains("ReSharper disable")
+        );
+        assert_eq!(
+            parsed.enclosing_type(5).and_then(|s| s.name).as_deref(),
+            Some("Invoice")
+        );
+    }
+}
+
+#[cfg(feature = "lang-typescript")]
+mod typescript_tests {
+    use diffvet_langs::SymbolKind;
+
+    use super::*;
+
+    const SAMPLE_TS: &str = r#"export class CheckoutService {
+  public async processOrder(amount: number): Promise<number> {
+    const computeTax = (value: number) => {
+      return value * 0.1;
+    };
+
+    try {
+      console.log("processing", amount);
+      logger.info("order started");
+      // @ts-expect-error legacy bridge
+      return amount + computeTax(amount);
+    } catch (err) {
+      return 0;
+    }
+  }
+
+  private helper(): void {
+    // eslint-disable-next-line no-unused-vars
+    const unused = 42;
+  }
+}
+
+export function formatCurrency(value: number): string {
+  return `$${value.toFixed(2)}`;
+}
+
+test("processes order", () => {
+  const result = formatCurrency(10);
+  expect(result).toBe("$10.00");
+  assert.strictEqual(result, "$10.00");
+});
+
+it.skip("handles timeout", () => {
+  expect(true).toBe(true);
+});
+"#;
+
+    const SAMPLE_TSX: &str = r#"export function OrderBadge({ total }: { total: number }) {
+  try {
+    console.debug("render", total);
+    return <span className="badge">{total}</span>;
+  } catch (err) {
+    return <span>error</span>;
+  }
+}
+"#;
+
+    const SAMPLE_JS: &str = r#"export function greet(name) {
+  if (name.length < 1 && name.length > 0) {
+    return "";
+  }
+  console.warn("greeting", name);
+  return `hi ${name}`;
+}
+"#;
+
+    #[test]
+    fn captures_all_semantic_kinds_in_typescript() {
+        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        for ext in ["ts", "tsx", "js", "jsx"] {
+            assert_eq!(
+                registry.for_extension(ext).expect("ext supported").id(),
+                "typescript"
+            );
+        }
+
+        let parsed = registry
+            .parse_for_path(Path::new("src/checkout.ts"), SAMPLE_TS)
+            .unwrap()
+            .unwrap();
+
+        let catches = parsed.captures_of(CaptureKind::CatchBlock);
+        assert_eq!(catches.len(), 1);
+        assert!(
+            catches[0]
+                .text(SAMPLE_TS)
+                .unwrap()
+                .starts_with("catch (err)")
+        );
+
+        let tests = parsed.captures_of(CaptureKind::TestFn);
+        assert_eq!(tests.len(), 2);
+
+        let assertions = parsed.captures_of(CaptureKind::Assertion);
+        assert_eq!(assertions.len(), 3);
+
+        let logs = parsed.captures_of(CaptureKind::LogCall);
+        assert_eq!(logs.len(), 2);
+
+        let visibilities = parsed.captures_of(CaptureKind::Visibility);
+        let vis_texts: Vec<&str> = visibilities
+            .iter()
+            .filter_map(|c| c.text(SAMPLE_TS))
+            .collect();
+        assert!(vis_texts.contains(&"export"));
+        assert!(vis_texts.contains(&"public"));
+        assert!(vis_texts.contains(&"private"));
+
+        let functions = parsed.captures_of(CaptureKind::FunctionDef);
+        assert!(functions.len() >= 6);
+
+        let suppressions = parsed.captures_of(CaptureKind::Suppression);
+        assert_eq!(suppressions.len(), 2);
+    }
+
+    #[test]
+    fn parses_tsx_and_js_dialects_cleanly() {
+        let registry = LanguageRegistry::with_defaults().expect("default registry");
+
+        let parsed_tsx = registry
+            .parse_for_path(Path::new("src/OrderBadge.tsx"), SAMPLE_TSX)
+            .unwrap()
+            .unwrap();
+        assert!(!parsed_tsx.root_node().has_error());
+        assert_eq!(parsed_tsx.captures_of(CaptureKind::CatchBlock).len(), 1);
+        assert_eq!(parsed_tsx.captures_of(CaptureKind::LogCall).len(), 1);
+        assert_eq!(
+            parsed_tsx
+                .enclosing_function(4)
+                .and_then(|s| s.name)
+                .as_deref(),
+            Some("OrderBadge")
+        );
+
+        let parsed_js = registry
+            .parse_for_path(Path::new("src/greet.js"), SAMPLE_JS)
+            .unwrap()
+            .unwrap();
+        assert!(!parsed_js.root_node().has_error());
+        assert_eq!(parsed_js.captures_of(CaptureKind::LogCall).len(), 1);
+        assert_eq!(
+            parsed_js
+                .enclosing_function(5)
+                .and_then(|s| s.name)
+                .as_deref(),
+            Some("greet")
+        );
+    }
+
+    #[test]
+    fn finds_enclosing_symbols_in_typescript() {
+        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let parsed = registry
+            .parse_for_path(Path::new("src/checkout.ts"), SAMPLE_TS)
+            .unwrap()
+            .unwrap();
+
+        // Line 4: `return value * 0.1;` inside computeTax -> processOrder -> CheckoutService
+        let symbols = parsed.enclosing_symbols(4);
+        assert_eq!(symbols.len(), 3);
+        assert_eq!(symbols[0].kind, SymbolKind::Function);
+        assert_eq!(symbols[0].name.as_deref(), Some("computeTax"));
+        assert_eq!(symbols[1].kind, SymbolKind::Function);
+        assert_eq!(symbols[1].name.as_deref(), Some("processOrder"));
+        assert_eq!(symbols[2].kind, SymbolKind::Type);
+        assert_eq!(symbols[2].name.as_deref(), Some("CheckoutService"));
+
+        let top_fn = parsed
+            .enclosing_function(24)
+            .expect("inside formatCurrency");
+        assert_eq!(top_fn.name.as_deref(), Some("formatCurrency"));
+        assert!(parsed.enclosing_type(24).is_none());
+    }
+
+    #[test]
+    fn typescript_negative_and_jsx_constructs() {
+        let jsx_src = r#"// Normal comment about rendering
+export interface Props {
+  label: string;
+}
+
+describe("suite wrapper", () => {
+  const value = Math.max(1, 2);
+  return <div>{value}</div>;
+});
+"#;
+        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let parsed = registry
+            .parse_for_path(Path::new("src/Widget.jsx"), jsx_src)
+            .unwrap()
+            .unwrap();
+        assert!(!parsed.root_node().has_error());
+
+        // `describe(...)` is a suite container, not an individual @test_fn
+        assert_eq!(parsed.captures_of(CaptureKind::TestFn), Vec::new());
+        assert_eq!(parsed.captures_of(CaptureKind::CatchBlock), Vec::new());
+        assert_eq!(parsed.captures_of(CaptureKind::Assertion), Vec::new());
+        assert_eq!(parsed.captures_of(CaptureKind::LogCall), Vec::new());
+        assert_eq!(parsed.captures_of(CaptureKind::Suppression), Vec::new());
+        assert_eq!(
+            parsed.enclosing_type(3).and_then(|s| s.name).as_deref(),
+            Some("Props")
+        );
+    }
+
+    #[test]
+    fn captures_typescript_parameterized_test_each_full_body() {
+        let src = r#"test.each([1, 2, 3])("validates %i", (value) => {
+  expect(value).toBeGreaterThan(0);
+});
+"#;
+        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let parsed = registry
+            .parse_for_path(Path::new("tests/param.test.ts"), src)
+            .unwrap()
+            .unwrap();
+
+        let tests = parsed.captures_of(CaptureKind::TestFn);
+        assert_eq!(tests.len(), 1);
+        let text = tests[0].text(src).unwrap();
+        assert!(text.contains("expect(value).toBeGreaterThan(0)"));
+        assert_eq!(tests[0].span.start_line, 1);
+        assert_eq!(tests[0].span.end_line, 3);
+    }
+}
+
+#[cfg(feature = "lang-rust")]
+mod rust_tests {
+    use diffvet_langs::SymbolKind;
+
+    use super::*;
+
+    const SAMPLE_RS: &str = r#"#![allow(dead_code)]
+
+pub struct OrderProcessor {
+    tax_rate: f64,
+}
+
+impl OrderProcessor {
+    #[allow(clippy::cast_possible_truncation)]
+    pub fn process(&self, input: Result<i32, &str>) -> i32 {
+        fn inner_scale(v: i32) -> i32 {
+            v * 2
+        }
+
+        if let Err(_err) = input {
+            println!("failed input");
+            return 0;
+        }
+
+        match input {
+            Ok(val) => {
+                tracing::info!("ok");
+                inner_scale(val)
+            }
+            Err(_) => 0,
+        }
+    }
+
+    pub(crate) fn helper(&self) -> f64 {
+        self.tax_rate
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    #[ignore]
+    fn processes_valid_input() {
+        let processor = OrderProcessor { tax_rate: 0.1 };
+        let res = processor.process(Ok(21));
+        assert_eq!(res, 42);
+        assert!(res > 0);
+    }
+
+    fn helper_not_a_test() -> i32 {
+        1
+    }
+}
+"#;
+
+    #[test]
+    fn captures_all_semantic_kinds_in_rust() {
+        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let parsed = registry
+            .parse_for_path(Path::new("src/order.rs"), SAMPLE_RS)
+            .unwrap()
+            .unwrap();
+        assert!(!parsed.root_node().has_error());
+
+        let catches = parsed.captures_of(CaptureKind::CatchBlock);
+        assert_eq!(catches.len(), 2);
+
+        let tests = parsed.captures_of(CaptureKind::TestFn);
+        assert_eq!(tests.len(), 1);
+        assert!(
+            tests[0]
+                .text(SAMPLE_RS)
+                .unwrap()
+                .contains("fn processes_valid_input")
+        );
+
+        let assertions = parsed.captures_of(CaptureKind::Assertion);
+        assert_eq!(assertions.len(), 2);
+
+        let logs = parsed.captures_of(CaptureKind::LogCall);
+        assert_eq!(logs.len(), 2);
+        let log_texts: Vec<&str> = logs.iter().filter_map(|c| c.text(SAMPLE_RS)).collect();
+        assert!(log_texts.iter().any(|t| t.contains("println!")));
+        assert!(log_texts.iter().any(|t| t.contains("tracing::info!")));
+
+        let visibilities = parsed.captures_of(CaptureKind::Visibility);
+        assert_eq!(visibilities.len(), 3);
+        let vis_texts: Vec<&str> = visibilities
+            .iter()
+            .filter_map(|c| c.text(SAMPLE_RS))
+            .collect();
+        assert!(vis_texts.contains(&"pub"));
+        assert!(vis_texts.contains(&"pub(crate)"));
+
+        let functions = parsed.captures_of(CaptureKind::FunctionDef);
+        assert_eq!(functions.len(), 5);
+
+        let suppressions = parsed.captures_of(CaptureKind::Suppression);
+        assert_eq!(suppressions.len(), 2);
+    }
+
+    #[test]
+    fn finds_enclosing_symbols_in_rust() {
+        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let parsed = registry
+            .parse_for_path(Path::new("src/order.rs"), SAMPLE_RS)
+            .unwrap()
+            .unwrap();
+
+        // Line 11: `v * 2` inside inner_scale -> process -> impl OrderProcessor
+        let symbols = parsed.enclosing_symbols(11);
+        assert_eq!(symbols.len(), 3);
+        assert_eq!(symbols[0].kind, SymbolKind::Function);
+        assert_eq!(symbols[0].name.as_deref(), Some("inner_scale"));
+        assert_eq!(symbols[1].kind, SymbolKind::Function);
+        assert_eq!(symbols[1].name.as_deref(), Some("process"));
+        assert_eq!(symbols[2].kind, SymbolKind::Type);
+        assert_eq!(symbols[2].name.as_deref(), Some("OrderProcessor"));
+
+        // Line 4: `tax_rate: f64,` inside struct OrderProcessor
+        let struct_sym = parsed.enclosing_type(4).expect("inside struct");
+        assert_eq!(struct_sym.name.as_deref(), Some("OrderProcessor"));
+        assert!(parsed.enclosing_function(4).is_none());
+    }
+
+    #[test]
+    fn rust_negative_and_async_test_constructs() {
+        let src = r#"#[derive(Debug, Clone)]
+enum Status {
+    Ok,
+    Failed,
+}
+
+fn plain_helper(opt: Option<i32>) -> i32 {
+    if let Some(v) = opt {
+        return v;
+    }
+    match opt {
+        Some(v) => v,
+        None => 0,
+    }
+}
+
+#[tokio::test]
+/// Ensures doc comments and line comments between test attributes and fn still match.
+// Extra comment line
+#[expect(clippy::assertions_on_constants, reason = "fixture")]
+async fn runs_async_check() {
+    debug_assert!(true);
+}
+"#;
+        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let parsed = registry
+            .parse_for_path(Path::new("src/async_check.rs"), src)
+            .unwrap()
+            .unwrap();
+        assert!(!parsed.root_node().has_error());
+
+        assert_eq!(parsed.captures_of(CaptureKind::CatchBlock), Vec::new());
+        assert_eq!(parsed.captures_of(CaptureKind::LogCall), Vec::new());
+        assert_eq!(parsed.captures_of(CaptureKind::Visibility), Vec::new());
+        assert_eq!(parsed.captures_of(CaptureKind::TestFn).len(), 1);
+        assert_eq!(parsed.captures_of(CaptureKind::Assertion).len(), 1);
+        // Only #[expect(...)] should match, NOT #[derive(...)] or #[tokio::test]
+        assert_eq!(parsed.captures_of(CaptureKind::Suppression).len(), 1);
+        assert_eq!(
+            parsed.enclosing_type(3).and_then(|s| s.name).as_deref(),
+            Some("Status")
+        );
+    }
+}
+
+#[cfg(feature = "lang-go")]
+mod go_tests {
+    use super::*;
+
+    const SAMPLE_GO: &str = r#"package orders
+
+import (
+	"errors"
+	"fmt"
+	"log/slog"
+	"testing"
+)
+
+type OrderService struct {
+	TaxRate float64
+}
+
+//nolint:errcheck
+func (s *OrderService) Process(amount int) (int, error) {
+	if amount < 0 {
+		err := errors.New("negative")
+		if err != nil {
+			fmt.Println("invalid amount")
+			slog.Warn("bad input")
+			return 0, err
+		}
+	}
+	return amount, nil
+}
+
+func internalHelper(v int) int {
+	return v + 1
+}
+
+func TestProcessOrder(t *testing.T) {
+	t.Run("positive", func(t *testing.T) {
+		svc := &OrderService{}
+		got, err := svc.Process(10)
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		assert.Equal(t, 10, got)
+	})
+}
+"#;
+
+    #[test]
+    fn captures_all_semantic_kinds_in_go() {
+        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let parsed = registry
+            .parse_for_path(Path::new("orders/service.go"), SAMPLE_GO)
+            .unwrap()
+            .unwrap();
+        assert!(!parsed.root_node().has_error());
+
+        let catches = parsed.captures_of(CaptureKind::CatchBlock);
+        assert_eq!(catches.len(), 2);
+
+        let tests = parsed.captures_of(CaptureKind::TestFn);
+        assert_eq!(tests.len(), 2);
+
+        let assertions = parsed.captures_of(CaptureKind::Assertion);
+        assert_eq!(assertions.len(), 2);
+
+        let logs = parsed.captures_of(CaptureKind::LogCall);
+        assert_eq!(logs.len(), 2);
+
+        let visibilities = parsed.captures_of(CaptureKind::Visibility);
+        let vis_texts: Vec<&str> = visibilities
+            .iter()
+            .filter_map(|c| c.text(SAMPLE_GO))
+            .collect();
+        assert!(vis_texts.contains(&"OrderService"));
+        assert!(vis_texts.contains(&"Process"));
+        assert!(vis_texts.contains(&"TestProcessOrder"));
+        assert!(!vis_texts.contains(&"internalHelper"));
+
+        let functions = parsed.captures_of(CaptureKind::FunctionDef);
+        assert_eq!(functions.len(), 4);
+
+        let suppressions = parsed.captures_of(CaptureKind::Suppression);
+        assert_eq!(suppressions.len(), 1);
+    }
+
+    #[test]
+    fn finds_enclosing_symbols_in_go() {
+        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let parsed = registry
+            .parse_for_path(Path::new("orders/service.go"), SAMPLE_GO)
+            .unwrap()
+            .unwrap();
+
+        let method = parsed.enclosing_function(20).expect("inside Process");
+        assert_eq!(method.name.as_deref(), Some("Process"));
+
+        let struct_type = parsed.enclosing_type(11).expect("inside OrderService");
+        assert_eq!(struct_type.name.as_deref(), Some("OrderService"));
+        assert!(parsed.enclosing_function(11).is_none());
+
+        assert_eq!(parsed.enclosing_symbols(1), Vec::new());
+    }
+
+    #[test]
+    fn go_negative_and_short_var_if_err_constructs() {
+        let src = r#"package orders
+
+import "fmt"
+
+// Normal comment without lint directive
+func helper(ptr *int) string {
+	if ptr != nil {
+		return fmt.Sprintf("%d", *ptr)
+	}
+	if err := run(); err != nil {
+		return ""
+	}
+	return "ok"
+}
+"#;
+        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let parsed = registry
+            .parse_for_path(Path::new("orders/helper.go"), src)
+            .unwrap()
+            .unwrap();
+        assert!(!parsed.root_node().has_error());
+
+        // `if ptr != nil` is NOT a catch block; `if err := run(); err != nil` IS a catch block
+        let catches = parsed.captures_of(CaptureKind::CatchBlock);
+        assert_eq!(catches.len(), 1);
+        assert!(catches[0].text(src).unwrap().contains("if err := run()"));
+
+        assert_eq!(parsed.captures_of(CaptureKind::TestFn), Vec::new());
+        assert_eq!(parsed.captures_of(CaptureKind::Assertion), Vec::new());
+        assert_eq!(parsed.captures_of(CaptureKind::LogCall), Vec::new());
+        assert_eq!(parsed.captures_of(CaptureKind::Visibility), Vec::new());
+        assert_eq!(parsed.captures_of(CaptureKind::Suppression), Vec::new());
+    }
+
+    #[test]
+    fn finds_each_type_in_go_grouped_type_declaration() {
+        let src = r"package orders
+
+type (
+	Order struct {
+		ID int
+	}
+
+	LineItem struct {
+		SKU string
+	}
+)
+";
+        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let parsed = registry
+            .parse_for_path(Path::new("orders/types.go"), src)
+            .unwrap()
+            .unwrap();
+
+        let all_symbols = parsed.symbols();
+        assert_eq!(all_symbols.len(), 2);
+        assert_eq!(all_symbols[0].name.as_deref(), Some("Order"));
+        assert_eq!(all_symbols[1].name.as_deref(), Some("LineItem"));
+
+        assert_eq!(
+            parsed.enclosing_type(5).and_then(|s| s.name).as_deref(),
+            Some("Order")
+        );
+        assert_eq!(
+            parsed.enclosing_type(9).and_then(|s| s.name).as_deref(),
+            Some("LineItem")
+        );
+    }
+}
+
+#[cfg(feature = "lang-python")]
+mod python_tests {
+    use diffvet_langs::SymbolKind;
+
+    use super::*;
+
+    const SAMPLE_PY: &str = r#"import logging
+import pytest
+
+__all__ = ["OrderService"]
+
+logger = logging.getLogger(__name__)
+
+
+class OrderService:
+    def process(self, amount: int) -> int:
+        def _scale(value: int) -> int:
+            return value * 2
+
+        try:
+            logger.info("processing")
+            print("debug", amount)  # noqa: T201
+            return _scale(amount)  # type: ignore[no-any-return]
+        except ValueError:
+            return 0
+
+
+def test_process_order() -> None:
+    svc = OrderService()
+    result = svc.process(21)
+    assert result == 42
+    with pytest.raises(ZeroDivisionError):
+        _ = 1 / 0
+
+
+def _private_helper(value: int) -> int:
+    return value + 1
+"#;
+
+    #[test]
+    fn captures_all_semantic_kinds_in_python() {
+        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let parsed = registry
+            .parse_for_path(Path::new("orders/service.py"), SAMPLE_PY)
+            .unwrap()
+            .unwrap();
+        assert!(!parsed.root_node().has_error());
+
+        let catches = parsed.captures_of(CaptureKind::CatchBlock);
+        assert_eq!(catches.len(), 1);
+        assert!(
+            catches[0]
+                .text(SAMPLE_PY)
+                .unwrap()
+                .starts_with("except ValueError:")
+        );
+
+        let tests = parsed.captures_of(CaptureKind::TestFn);
+        assert_eq!(tests.len(), 1);
+        assert!(
+            tests[0]
+                .text(SAMPLE_PY)
+                .unwrap()
+                .contains("def test_process_order")
+        );
+
+        let assertions = parsed.captures_of(CaptureKind::Assertion);
+        assert_eq!(assertions.len(), 2);
+
+        let logs = parsed.captures_of(CaptureKind::LogCall);
+        assert_eq!(logs.len(), 2);
+
+        let visibilities = parsed.captures_of(CaptureKind::Visibility);
+        let vis_texts: Vec<&str> = visibilities
+            .iter()
+            .filter_map(|c| c.text(SAMPLE_PY))
+            .collect();
+        assert!(vis_texts.contains(&"OrderService"));
+        assert!(vis_texts.contains(&"process"));
+        assert!(vis_texts.iter().any(|t| t.starts_with("__all__")));
+        assert!(!vis_texts.contains(&"_private_helper"));
+        assert!(!vis_texts.contains(&"_scale"));
+
+        let functions = parsed.captures_of(CaptureKind::FunctionDef);
+        assert_eq!(functions.len(), 4);
+
+        let suppressions = parsed.captures_of(CaptureKind::Suppression);
+        assert_eq!(suppressions.len(), 2);
+    }
+
+    #[test]
+    fn finds_enclosing_symbols_in_python() {
+        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let parsed = registry
+            .parse_for_path(Path::new("orders/service.py"), SAMPLE_PY)
+            .unwrap()
+            .unwrap();
+
+        // Line 12: `return value * 2` inside _scale -> process -> OrderService
+        let symbols = parsed.enclosing_symbols(12);
+        assert_eq!(symbols.len(), 3);
+        assert_eq!(symbols[0].kind, SymbolKind::Function);
+        assert_eq!(symbols[0].name.as_deref(), Some("_scale"));
+        assert_eq!(symbols[1].kind, SymbolKind::Function);
+        assert_eq!(symbols[1].name.as_deref(), Some("process"));
+        assert_eq!(symbols[2].kind, SymbolKind::Type);
+        assert_eq!(symbols[2].name.as_deref(), Some("OrderService"));
+
+        let fn_sym = parsed
+            .enclosing_function(24)
+            .expect("inside test_process_order");
+        assert_eq!(fn_sym.name.as_deref(), Some("test_process_order"));
+        assert!(parsed.enclosing_type(24).is_none());
+
+        // Line 1 is `import logging` -> outside any function or class
+        assert_eq!(parsed.enclosing_symbols(1), Vec::new());
+    }
+
+    #[test]
+    fn python_negative_and_unittest_async_constructs() {
+        let src = r"# Regular comment (not a suppression)
+import unittest
+
+
+class ServiceCase(unittest.TestCase):
+    async def _helper(self) -> int:
+        try:
+            return len([1, 2, 3])
+        except:
+            return 0
+
+    def test_count(self) -> None:
+        self.assertEqual(3, 3)
+";
+        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let parsed = registry
+            .parse_for_path(Path::new("tests/test_service.py"), src)
+            .unwrap()
+            .unwrap();
+        assert!(!parsed.root_node().has_error());
+
+        assert_eq!(parsed.captures_of(CaptureKind::LogCall), Vec::new());
+        assert_eq!(parsed.captures_of(CaptureKind::Suppression), Vec::new());
+        assert_eq!(parsed.captures_of(CaptureKind::CatchBlock).len(), 1);
+        assert_eq!(parsed.captures_of(CaptureKind::TestFn).len(), 1);
+        assert_eq!(parsed.captures_of(CaptureKind::Assertion).len(), 1);
+        assert_eq!(
+            registry
+                .enclosing_function_for_path(Path::new("tests/test_service.py"), src, 8)
+                .unwrap()
+                .and_then(|s| s.name)
+                .as_deref(),
+            Some("_helper")
+        );
+        assert_eq!(
+            registry
+                .enclosing_type_for_path(Path::new("tests/test_service.py"), src, 8)
+                .unwrap()
+                .and_then(|s| s.name)
+                .as_deref(),
+            Some("ServiceCase")
+        );
+    }
+
+    #[test]
+    fn captures_python_member_logger_calls() {
+        let src = r#"class Worker:
+    def run(self) -> None:
+        self.logger.warning("retrying")
+        self._logger.error("failed")
+"#;
+        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let parsed = registry
+            .parse_for_path(Path::new("worker.py"), src)
+            .unwrap()
+            .unwrap();
+
+        let logs = parsed.captures_of(CaptureKind::LogCall);
+        assert_eq!(logs.len(), 2);
+        let texts: Vec<&str> = logs.iter().filter_map(|c| c.text(src)).collect();
+        assert!(texts.iter().any(|t| t.contains("self.logger.warning")));
+        assert!(texts.iter().any(|t| t.contains("self._logger.error")));
+    }
+}

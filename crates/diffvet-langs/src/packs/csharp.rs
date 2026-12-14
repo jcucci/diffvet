@@ -1,0 +1,35 @@
+//! C# (`lang-csharp`) Tree-sitter language pack.
+
+use tree_sitter::Language;
+
+use crate::queries::QueryPack;
+use crate::support::LanguageSupport;
+
+const SEMANTIC_QUERY: &str = include_str!("../../queries/csharp/semantic.scm");
+const SYMBOLS_QUERY: &str = include_str!("../../queries/csharp/symbols.scm");
+
+/// Built-in Tree-sitter language pack for C# (`.cs`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct CSharpLanguage;
+
+impl LanguageSupport for CSharpLanguage {
+    fn id(&self) -> &'static str {
+        "csharp"
+    }
+
+    fn display_name(&self) -> &'static str {
+        "C#"
+    }
+
+    fn extensions(&self) -> &'static [&'static str] {
+        &["cs"]
+    }
+
+    fn language(&self) -> Language {
+        Language::new(tree_sitter_c_sharp::LANGUAGE)
+    }
+
+    fn queries(&self) -> QueryPack {
+        QueryPack::new(SEMANTIC_QUERY, SYMBOLS_QUERY)
+    }
+}

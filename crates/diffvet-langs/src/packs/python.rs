@@ -1,0 +1,35 @@
+//! Python (`lang-python`) Tree-sitter language pack.
+
+use tree_sitter::Language;
+
+use crate::queries::QueryPack;
+use crate::support::LanguageSupport;
+
+const SEMANTIC_QUERY: &str = include_str!("../../queries/python/semantic.scm");
+const SYMBOLS_QUERY: &str = include_str!("../../queries/python/symbols.scm");
+
+/// Built-in Tree-sitter language pack for Python (`.py`, `.pyi`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct PythonLanguage;
+
+impl LanguageSupport for PythonLanguage {
+    fn id(&self) -> &'static str {
+        "python"
+    }
+
+    fn display_name(&self) -> &'static str {
+        "Python"
+    }
+
+    fn extensions(&self) -> &'static [&'static str] {
+        &["py", "pyi"]
+    }
+
+    fn language(&self) -> Language {
+        Language::new(tree_sitter_python::LANGUAGE)
+    }
+
+    fn queries(&self) -> QueryPack {
+        QueryPack::new(SEMANTIC_QUERY, SYMBOLS_QUERY)
+    }
+}

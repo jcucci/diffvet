@@ -19,14 +19,21 @@ default = [
     "lang-go",
     "lang-python",
 ]
-lang-csharp = []
-lang-typescript = []
-lang-rust = []
-lang-go = []
-lang-python = []
+lang-csharp = ["dep:tree-sitter-c-sharp"]
+lang-typescript = ["dep:tree-sitter-typescript"]
+lang-rust = ["dep:tree-sitter-rust"]
+lang-go = ["dep:tree-sitter-go"]
+lang-python = ["dep:tree-sitter-python"]
 
 [dependencies]
 diffvet-core.workspace = true
+thiserror.workspace = true
+tree-sitter.workspace = true
+tree-sitter-c-sharp = { workspace = true, optional = true }
+tree-sitter-go = { workspace = true, optional = true }
+tree-sitter-python = { workspace = true, optional = true }
+tree-sitter-rust = { workspace = true, optional = true }
+tree-sitter-typescript = { workspace = true, optional = true }
 
 [lints]
 workspace = true

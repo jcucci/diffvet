@@ -3,6 +3,19 @@
 //! Language packs are gated behind Cargo features (`lang-csharp`, `lang-typescript`,
 //! `lang-rust`, `lang-go`, `lang-python`) and enabled by default.
 
+pub mod analysis;
+pub mod error;
+pub mod packs;
+pub mod queries;
+pub mod registry;
+pub mod support;
+
+pub use analysis::{EnclosingSymbol, ParsedFile, SemanticCapture, TextSpan};
+pub use error::{LangError, Result};
+pub use queries::{CaptureKind, QueryPack, SymbolKind};
+pub use registry::LanguageRegistry;
+pub use support::LanguageSupport;
+
 /// Returns the names of built-in language packs enabled at compile time.
 #[must_use]
 pub fn enabled_language_packs() -> Vec<&'static str> {
@@ -20,26 +33,14 @@ pub fn enabled_language_packs() -> Vec<&'static str> {
     ]
 }
 
-/// Verifies the language registry is initialized and returns the count of active packs.
+/// Initializes the default language registry, validates all enabled Tree-sitter query packs,
+/// and returns the count of active packs.
 ///
 /// # Errors
 ///
-/// Currently infallible during workspace scaffolding; returns [`diffvet_core::Error`]
-/// once Tree-sitter grammar and query validation is implemented.
+/// Returns [`diffvet_core::Error`] if any built-in language pack fails query compilation.
 pub fn registered_pack_count() -> diffvet_core::Result<usize> {
-    Ok(enabled_language_packs().len())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{enabled_language_packs, registered_pack_count};
-
-    #[test]
-    fn reports_enabled_language_packs() {
-        let packs = enabled_language_packs();
-        assert_eq!(registered_pack_count().unwrap(), packs.len());
-
-        #[cfg(feature = "lang-rust")]
-        assert!(packs.contains(&"rust"));
-    }
+    let registry = LanguageRegistry::with_defaults()
+        .map_err(|err| diffvet_core::Error::Io(std::io::Error::other(err)))?;
+    Ok(registry.len())
 }
