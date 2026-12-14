@@ -1,0 +1,396 @@
+//! Deterministic agent-smell rule engine and Tier 1 diff/repository rules.
+//!
+//! All rules implement [`Rule`] and run through [`RuleEngine`], which applies
+//! configuration-driven severity overrides (`off`, `info`, `warn`, `error`),
+//! per-rule path-glob suppressions from [`Config`], and extensible language/lockfile
+//! profiles from [`HeuristicRegistry`].
+
+pub(crate) mod helpers;
+pub mod heuristics;
+pub mod tier1;
+
+use std::cmp::Reverse;
+use std::collections::BTreeMap;
+use std::fmt;
+use std::path::{Path, PathBuf};
+
+use serde::Serialize;
+
+use crate::config::glob::{GlobSet, matches_any_glob};
+use crate::config::{Config, RuleConfig, RuleId, RuleSeverity};
+use crate::diff::{DiffSet, FileDiff, HunkId};
+
+pub use heuristics::{
+    CodeMatchKind, CodePattern, CommentDirective, CommentDirectiveKind, HeuristicRegistry,
+    LanguageHeuristics, LockfileSpec, SingleQuoteMode, SyntaxHook, builtin_language_heuristics,
+    builtin_lockfile_specs,
+};
+pub use tier1::{
+    CodeStubOrSleepRule, DepsUnexpectedLockfileRule, LintSuppressionAddedRule,
+    LogRemovedLoggingRule, LogVerboseDebugRule, SecEnvOrSecretRule, TestSkippedOrDisabledRule,
+    tier1_rules,
+};
+
+/// High-level category for a smell rule per `PRD.md` section 4.3.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RuleCategory {
+    /// Secret leaks, credential patterns, and sensitive environment file edits.
+    Security,
+    /// Out-of-scope repository or dependency churn (e.g., unexpected lockfile edits).
+    Scope,
+    /// Production observability and structured logging regressions.
+    Observability,
+    /// Temporary debug prints and verbose console noise left in production code.
+    Noise,
+    /// Newly added compiler, type-checker, or linter suppression directives.
+    EscapeHatch,
+    /// Incomplete stubs, placeholder markers, or hardcoded sleep/delay workarounds.
+    Shortcut,
+    /// Weakened, skipped, or disabled test coverage.
+    Tests,
+    /// Error-handling reliability smells (e.g., swallowed catch blocks).
+    Reliability,
+    /// Public API or symbol visibility contract changes.
+    Contract,
+    /// Function complexity or structural maintainability spikes.
+    Maintainability,
+    /// Duplicated logic blocks introduced in the diff.
+    Duplication,
+}
+
+impl RuleCategory {
+    /// Human-readable display label matching `PRD.md` section 4.3.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Security => "Security",
+            Self::Scope => "Scope",
+            Self::Observability => "Observability",
+            Self::Noise => "Noise",
+            Self::EscapeHatch => "Escape Hatch",
+            Self::Shortcut => "Shortcut",
+            Self::Tests => "Tests",
+            Self::Reliability => "Reliability",
+            Self::Contract => "Contract",
+            Self::Maintainability => "Maintainability",
+            Self::Duplication => "Duplication",
+        }
+    }
+}
+
+impl fmt::Display for RuleCategory {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Normalized smell finding produced by a [`Rule`] and anchored to exact diff coordinates.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Finding {
+    /// Canonical identifier of the rule that produced this finding.
+    pub rule_id: RuleId,
+    /// Effective severity after applying `.diffvet.toml` and CLI overrides.
+    pub severity: RuleSeverity,
+    /// Repository-relative path of the affected file.
+    pub path: PathBuf,
+    /// 1-based starting line number in the affected file.
+    pub line_start: u32,
+    /// 1-based ending line number (inclusive) in the affected file.
+    pub line_end: u32,
+    /// Concise single-line summary shown inline in the TUI and reports.
+    pub title: String,
+    /// Detailed explanation of why the smell rule fired.
+    pub explanation: String,
+    /// Actionable fix instruction consumed by the AIDLC prompt compiler.
+    pub remediation_hint: String,
+    /// Stable enclosing [`HunkId`], when anchored to a specific diff hunk.
+    pub hunk_id: Option<HunkId>,
+}
+
+/// Shared read-only context passed to every [`Rule::analyze`] invocation.
+#[derive(Debug, Clone, Copy)]
+pub struct AnalysisContext<'a> {
+    diff: &'a DiffSet,
+    config: &'a Config,
+    heuristics: &'a HeuristicRegistry,
+    compiled_ignores: Option<&'a BTreeMap<RuleId, GlobSet>>,
+}
+
+impl<'a> AnalysisContext<'a> {
+    /// Creates a new [`AnalysisContext`] for `diff` and resolved `config` using built-in
+    /// language and lockfile heuristics.
+    #[must_use]
+    pub fn new(diff: &'a DiffSet, config: &'a Config) -> Self {
+        Self::with_heuristics(diff, config, HeuristicRegistry::shared_defaults())
+    }
+
+    /// Creates a new [`AnalysisContext`] with an explicit [`HeuristicRegistry`].
+    #[must_use]
+    pub const fn with_heuristics(
+        diff: &'a DiffSet,
+        config: &'a Config,
+        heuristics: &'a HeuristicRegistry,
+    ) -> Self {
+        Self {
+            diff,
+            config,
+            heuristics,
+            compiled_ignores: None,
+        }
+    }
+
+    const fn with_compiled_ignores(
+        diff: &'a DiffSet,
+        config: &'a Config,
+        heuristics: &'a HeuristicRegistry,
+        compiled_ignores: &'a BTreeMap<RuleId, GlobSet>,
+    ) -> Self {
+        Self {
+            diff,
+            config,
+            heuristics,
+            compiled_ignores: Some(compiled_ignores),
+        }
+    }
+
+    /// Returns the normalized [`DiffSet`] being analyzed.
+    #[must_use]
+    pub const fn diff(&self) -> &'a DiffSet {
+        self.diff
+    }
+
+    /// Returns the resolved layered [`Config`].
+    #[must_use]
+    pub const fn config(&self) -> &'a Config {
+        self.config
+    }
+
+    /// Returns the active [`HeuristicRegistry`] of language profiles and lockfile pairings.
+    #[must_use]
+    pub const fn heuristics(&self) -> &'a HeuristicRegistry {
+        self.heuristics
+    }
+
+    /// Looks up the registered [`LanguageHeuristics`] profile for `path`, if any.
+    #[must_use]
+    pub fn language_for_path(&self, path: &Path) -> Option<&'a LanguageHeuristics> {
+        self.heuristics.language_for_path(path)
+    }
+
+    /// Returns the resolved [`RuleConfig`] for `rule_id`.
+    #[must_use]
+    pub fn rule_config(&self, rule_id: RuleId) -> &'a RuleConfig {
+        self.config.rules.get(rule_id)
+    }
+
+    /// Returns `true` when `rule_id` is enabled (its severity is not [`RuleSeverity::Off`]).
+    #[must_use]
+    pub fn is_rule_enabled(&self, rule_id: RuleId) -> bool {
+        self.rule_config(rule_id).is_enabled()
+    }
+
+    /// Returns `true` when `path` is suppressed by `rule_id`'s configured `ignore` globs.
+    #[must_use]
+    pub fn is_ignored(&self, rule_id: RuleId, path: &Path) -> bool {
+        if let Some(map) = self.compiled_ignores {
+            return map.get(&rule_id).is_some_and(|set| set.is_match(path));
+        }
+        matches_any_glob(&self.rule_config(rule_id).ignore, path)
+    }
+
+    /// Iterates over all files in the diff that are not suppressed by `rule_id`'s `ignore` globs.
+    pub fn files_for_rule(&self, rule_id: RuleId) -> impl Iterator<Item = &'a FileDiff> {
+        let compiled = self.compiled_ignores.and_then(|map| map.get(&rule_id));
+        let raw_ignore = &self.rule_config(rule_id).ignore;
+        self.diff.files.iter().filter(move |file| {
+            if let Some(set) = compiled {
+                !set.is_match(&file.path)
+            } else {
+                !matches_any_glob(raw_ignore, &file.path)
+            }
+        })
+    }
+}
+
+/// Deterministic agent-smell rule executed by [`RuleEngine`].
+pub trait Rule: Send + Sync {
+    /// Canonical rule identifier (matches `[rules]` keys in `.diffvet.toml`).
+    fn id(&self) -> RuleId;
+
+    /// High-level category for grouping and display.
+    fn category(&self) -> RuleCategory;
+
+    /// Built-in default severity when not overridden in configuration.
+    fn default_severity(&self) -> RuleSeverity {
+        self.id().default_severity()
+    }
+
+    /// Actionable default remediation guidance used by the AIDLC prompt compiler.
+    fn default_remediation_hint(&self) -> &'static str;
+
+    /// Inspects `ctx` and returns any findings detected by this rule.
+    fn analyze(&self, ctx: &AnalysisContext<'_>) -> Vec<Finding>;
+}
+
+/// Configurable engine that executes registered [`Rule`]s against a [`DiffSet`].
+///
+/// For each registered rule, [`RuleEngine::analyze`] skips rules configured as
+/// [`RuleSeverity::Off`], filters findings matching per-rule `ignore` path globs,
+/// applies configured severity overrides, and returns findings in deterministic order.
+pub struct RuleEngine {
+    rules: Vec<Box<dyn Rule>>,
+    heuristics: HeuristicRegistry,
+}
+
+impl fmt::Debug for RuleEngine {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let ids: Vec<RuleId> = self.rules.iter().map(|rule| rule.id()).collect();
+        let langs: Vec<&str> = self.heuristics.languages().iter().map(|l| l.id).collect();
+        f.debug_struct("RuleEngine")
+            .field("rules", &ids)
+            .field("languages", &langs)
+            .finish()
+    }
+}
+
+impl Default for RuleEngine {
+    fn default() -> Self {
+        Self::with_tier1_defaults()
+    }
+}
+
+impl RuleEngine {
+    /// Creates an engine with an explicit list of rules and built-in Tier 1 heuristics.
+    #[must_use]
+    pub fn new(rules: Vec<Box<dyn Rule>>) -> Self {
+        Self {
+            rules,
+            heuristics: HeuristicRegistry::with_builtin_defaults(),
+        }
+    }
+
+    /// Creates an engine pre-loaded with all built-in Tier 1 diff & repository smell rules.
+    #[must_use]
+    pub fn with_tier1_defaults() -> Self {
+        Self::new(tier1_rules())
+    }
+
+    /// Replaces the engine's [`HeuristicRegistry`] and returns `self`.
+    #[must_use]
+    pub fn with_heuristics(mut self, heuristics: HeuristicRegistry) -> Self {
+        self.heuristics = heuristics;
+        self
+    }
+
+    /// Returns a read-only reference to the engine's [`HeuristicRegistry`].
+    #[must_use]
+    pub const fn heuristics(&self) -> &HeuristicRegistry {
+        &self.heuristics
+    }
+
+    /// Returns a mutable reference to the engine's [`HeuristicRegistry`].
+    pub const fn heuristics_mut(&mut self) -> &mut HeuristicRegistry {
+        &mut self.heuristics
+    }
+
+    /// Registers an additional (or updated) [`LanguageHeuristics`] profile on this engine.
+    pub fn register_language(&mut self, profile: LanguageHeuristics) {
+        self.heuristics.register_language(profile);
+    }
+
+    /// Registers an additional (or updated) [`LockfileSpec`] pairing on this engine.
+    pub fn register_lockfile(&mut self, spec: LockfileSpec) {
+        self.heuristics.register_lockfile(spec);
+    }
+
+    /// Appends an additional rule to this engine.
+    pub fn register(&mut self, rule: Box<dyn Rule>) {
+        self.rules.push(rule);
+    }
+
+    /// Replaces all registered rules sharing `rule.id()` with `rule` (preserving the first
+    /// matching slot, or appending `rule` if none matches).
+    ///
+    /// Useful for upgrading a Tier 1 heuristic rule with a Tree-sitter AST-backed implementation
+    /// without duplicating findings.
+    pub fn replace(&mut self, rule: Box<dyn Rule>) {
+        let target_id = rule.id();
+        if let Some(first_idx) = self.rules.iter().position(|r| r.id() == target_id) {
+            self.rules[first_idx] = rule;
+            let mut idx = first_idx + 1;
+            while idx < self.rules.len() {
+                if self.rules[idx].id() == target_id {
+                    self.rules.remove(idx);
+                } else {
+                    idx += 1;
+                }
+            }
+        } else {
+            self.rules.push(rule);
+        }
+    }
+
+    /// Returns the slice of currently registered rules.
+    #[must_use]
+    pub fn rules(&self) -> &[Box<dyn Rule>] {
+        &self.rules
+    }
+
+    /// Runs all enabled registered rules against `diff` using `config`.
+    ///
+    /// Findings are filtered by per-rule `ignore` globs, stamped with the effective
+    /// configured [`RuleSeverity`], and sorted deterministically by
+    /// `(path, line_start, line_end, severity desc, rule_id, title)`.
+    #[must_use]
+    pub fn analyze(&self, diff: &DiffSet, config: &Config) -> Vec<Finding> {
+        let mut compiled_ignores = BTreeMap::new();
+        for rule in &self.rules {
+            let rule_id = rule.id();
+            let rule_cfg = config.rules.get(rule_id);
+            if rule_cfg.is_enabled() && !rule_cfg.ignore.is_empty() {
+                compiled_ignores
+                    .entry(rule_id)
+                    .or_insert_with(|| GlobSet::compile(&rule_cfg.ignore));
+            }
+        }
+
+        let ctx = AnalysisContext::with_compiled_ignores(
+            diff,
+            config,
+            &self.heuristics,
+            &compiled_ignores,
+        );
+        let mut findings = Vec::new();
+
+        for rule in &self.rules {
+            let rule_id = rule.id();
+            let rule_cfg = config.rules.get(rule_id);
+            if !rule_cfg.is_enabled() {
+                continue;
+            }
+
+            let effective_severity = rule_cfg.severity;
+            let ignore_set = compiled_ignores.get(&rule_id);
+            for mut finding in rule.analyze(&ctx) {
+                if ignore_set.is_some_and(|set| set.is_match(&finding.path)) {
+                    continue;
+                }
+                finding.severity = effective_severity;
+                findings.push(finding);
+            }
+        }
+
+        findings.sort_by(|a, b| {
+            a.path
+                .cmp(&b.path)
+                .then_with(|| a.line_start.cmp(&b.line_start))
+                .then_with(|| a.line_end.cmp(&b.line_end))
+                .then_with(|| Reverse(a.severity).cmp(&Reverse(b.severity)))
+                .then_with(|| a.rule_id.cmp(&b.rule_id))
+                .then_with(|| a.title.cmp(&b.title))
+        });
+
+        findings
+    }
+}
