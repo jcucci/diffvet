@@ -2,6 +2,8 @@
 
 use std::path::PathBuf;
 
+use crate::config::ConfigError;
+
 /// Structured error type for `diffvet-core` operations.
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -48,6 +50,10 @@ pub enum Error {
         /// Explanation of the parse failure.
         message: String,
     },
+
+    /// Failed to discover, parse, validate, or scaffold configuration.
+    #[error("{0}")]
+    Config(#[from] ConfigError),
 }
 
 /// Convenience result alias using [`Error`].

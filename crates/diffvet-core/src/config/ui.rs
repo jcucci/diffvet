@@ -1,0 +1,165 @@
+//! `[ui]` configuration for interactive TUI editing and display behavior.
+
+use std::fmt;
+use std::str::FromStr;
+
+use serde::{Deserialize, Serialize};
+
+use super::error::{ConfigError, ConfigSource};
+
+/// Comment composer editing mode in `diffvet review`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum EditorMode {
+    /// Vim modal editing (`Normal`, `Insert`, `Visual` modes).
+    #[default]
+    Vim,
+    /// Standard modeless text editing.
+    Standard,
+}
+
+impl EditorMode {
+    /// Parses an editor mode string with structured config error context.
+    pub(crate) fn parse_with_context(
+        raw: &str,
+        source: &ConfigSource,
+        field: &str,
+    ) -> Result<Self, ConfigError> {
+        raw.parse().map_err(|message| ConfigError::InvalidValue {
+            origin: source.clone(),
+            field: field.to_owned(),
+            message,
+        })
+    }
+}
+
+impl FromStr for EditorMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim() {
+            "vim" => Ok(Self::Vim),
+            "standard" => Ok(Self::Standard),
+            _ => Err(format!(
+                "invalid editor_mode `{s}`; expected `vim` or `standard`"
+            )),
+        }
+    }
+}
+
+impl fmt::Display for EditorMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Vim => f.write_str("vim"),
+            Self::Standard => f.write_str("standard"),
+        }
+    }
+}
+
+/// Line-number gutter display mode in `diffvet review`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum LineNumberMode {
+    /// Absolute old/new line numbers.
+    Absolute,
+    /// Relative line offsets from the active cursor line.
+    Relative,
+    /// Absolute line number on the active line and relative offsets elsewhere.
+    #[default]
+    Hybrid,
+    /// Hide the line-number gutter.
+    Off,
+}
+
+impl LineNumberMode {
+    /// Parses a line-number mode string with structured config error context.
+    pub(crate) fn parse_with_context(
+        raw: &str,
+        source: &ConfigSource,
+        field: &str,
+    ) -> Result<Self, ConfigError> {
+        raw.parse().map_err(|message| ConfigError::InvalidValue {
+            origin: source.clone(),
+            field: field.to_owned(),
+            message,
+        })
+    }
+}
+
+impl FromStr for LineNumberMode {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim() {
+            "absolute" => Ok(Self::Absolute),
+            "relative" => Ok(Self::Relative),
+            "hybrid" => Ok(Self::Hybrid),
+            "off" => Ok(Self::Off),
+            _ => Err(format!(
+                "invalid line_numbers `{s}`; expected `absolute`, `relative`, `hybrid`, or `off`"
+            )),
+        }
+    }
+}
+
+impl fmt::Display for LineNumberMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Absolute => f.write_str("absolute"),
+            Self::Relative => f.write_str("relative"),
+            Self::Hybrid => f.write_str("hybrid"),
+            Self::Off => f.write_str("off"),
+        }
+    }
+}
+
+/// Resolved `[ui]` configuration section.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct UiConfig {
+    /// Inline comment editor mode (`vim` or `standard`).
+    pub editor_mode: EditorMode,
+    /// Diff pane line-number gutter mode (`absolute`, `relative`, `hybrid`, or `off`).
+    pub line_numbers: LineNumberMode,
+    /// Whether Tree-sitter syntax highlighting is enabled in the diff pane.
+    pub syntax_highlighting: bool,
+}
+
+impl Default for UiConfig {
+    fn default() -> Self {
+        Self {
+            editor_mode: EditorMode::Vim,
+            line_numbers: LineNumberMode::Hybrid,
+            syntax_highlighting: true,
+        }
+    }
+}
+
+impl UiConfig {
+    /// Applies a partial `[ui]` layer onto this configuration.
+    pub(crate) fn merge_raw(
+        &mut self,
+        raw: RawUiConfig,
+        source: &ConfigSource,
+    ) -> Result<(), ConfigError> {
+        if let Some(mode) = raw.editor_mode {
+            self.editor_mode = EditorMode::parse_with_context(&mode, source, "ui.editor_mode")?;
+        }
+        if let Some(line_numbers) = raw.line_numbers {
+            self.line_numbers =
+                LineNumberMode::parse_with_context(&line_numbers, source, "ui.line_numbers")?;
+        }
+        if let Some(syntax_highlighting) = raw.syntax_highlighting {
+            self.syntax_highlighting = syntax_highlighting;
+        }
+        Ok(())
+    }
+}
+
+/// Partial TOML representation of `[ui]`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RawUiConfig {
+    pub(crate) editor_mode: Option<String>,
+    pub(crate) line_numbers: Option<String>,
+    pub(crate) syntax_highlighting: Option<bool>,
+}
