@@ -25,12 +25,14 @@ pub use diff::{
 };
 pub use error::{Error, Result};
 pub use rules::{
-    AnalysisContext, CodeMatchKind, CodePattern, CodeStubOrSleepRule, CommentDirective,
-    CommentDirectiveKind, DepsUnexpectedLockfileRule, Finding, HeuristicRegistry,
-    LanguageHeuristics, LintSuppressionAddedRule, LockfileSpec, LogRemovedLoggingRule,
-    LogVerboseDebugRule, Rule, RuleCategory, RuleEngine, SecEnvOrSecretRule, SingleQuoteMode,
-    SyntaxHook, TestSkippedOrDisabledRule, builtin_language_heuristics, builtin_lockfile_specs,
-    tier1_rules,
+    AnalysisContext, ApiVisibilityWidenedRule, AstDiffRunner, AstDiffSet, AstFileDiff,
+    AstSkipReason, CodeComplexitySpikeRule, CodeDuplicateBlockRule, CodeMatchKind, CodePattern,
+    CodeStubOrSleepRule, CommentDirective, CommentDirectiveKind, DepsUnexpectedLockfileRule,
+    ErrSwallowedCatchRule, Finding, HeuristicRegistry, HunkLineMap, LanguageHeuristics,
+    LintSuppressionAddedRule, LockfileSpec, LogRemovedLoggingRule, LogVerboseDebugRule, Rule,
+    RuleCategory, RuleEngine, SecEnvOrSecretRule, SingleQuoteMode, SyntaxHook,
+    TestAssertionDropRule, TestSkippedOrDisabledRule, all_rules, builtin_language_heuristics,
+    builtin_lockfile_specs, tier1_rules, tier2_rules,
 };
 
 /// Package version of `diffvet-core`.

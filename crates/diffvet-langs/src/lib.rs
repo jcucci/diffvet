@@ -4,6 +4,7 @@
 //! `lang-rust`, `lang-go`, `lang-python`) and enabled by default.
 
 pub mod analysis;
+pub mod ast;
 pub mod error;
 pub mod packs;
 pub mod queries;
@@ -11,10 +12,16 @@ pub mod registry;
 pub mod support;
 
 pub use analysis::{EnclosingSymbol, ParsedFile, SemanticCapture, TextSpan};
+pub use ast::{
+    AstAnalysisOptions, BlockFingerprint, CatchBlockInfo, CatchBodyKind, CatchScope,
+    DEFAULT_FINGERPRINT_MIN_LINES, DEFAULT_FINGERPRINT_MIN_TOKENS, FileAstAnalysis,
+    FunctionMetrics, SymbolVisibility, TestFunctionInfo,
+};
 pub use error::{LangError, Result};
 pub use queries::{CaptureKind, QueryPack, SymbolKind};
 pub use registry::LanguageRegistry;
-pub use support::LanguageSupport;
+pub use support::{LanguageSemantics, LanguageSupport, VisibilityLevel, VisibilityModel};
+pub use tree_sitter::Language;
 
 /// Returns the names of built-in language packs enabled at compile time.
 #[must_use]
@@ -38,9 +45,8 @@ pub fn enabled_language_packs() -> Vec<&'static str> {
 ///
 /// # Errors
 ///
-/// Returns [`diffvet_core::Error`] if any built-in language pack fails query compilation.
-pub fn registered_pack_count() -> diffvet_core::Result<usize> {
-    let registry = LanguageRegistry::with_defaults()
-        .map_err(|err| diffvet_core::Error::Io(std::io::Error::other(err)))?;
+/// Returns [`LangError`] if any built-in language pack fails query compilation.
+pub fn registered_pack_count() -> Result<usize> {
+    let registry = LanguageRegistry::shared_defaults()?;
     Ok(registry.len())
 }

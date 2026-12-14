@@ -26,7 +26,6 @@ lang-go = ["dep:tree-sitter-go"]
 lang-python = ["dep:tree-sitter-python"]
 
 [dependencies]
-diffvet-core.workspace = true
 thiserror.workspace = true
 tree-sitter.workspace = true
 tree-sitter-c-sharp = { workspace = true, optional = true }

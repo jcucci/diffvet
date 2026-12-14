@@ -12,6 +12,7 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
+diffvet-langs.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 toml.workspace = true

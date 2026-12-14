@@ -3,6 +3,7 @@
 use std::collections::HashMap;
 use std::fmt;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use tree_sitter::{Language, Parser, Query};
 
@@ -69,6 +70,21 @@ impl LanguageRegistry {
             registry.register(pack)?;
         }
         Ok(registry)
+    }
+
+    /// Returns a process-wide cached [`LanguageRegistry`] populated with all built-in language
+    /// packs so repeated analysis runs avoid recompiling `.scm` queries.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LangError`] if any built-in `.scm` query fails to compile against its grammar.
+    pub fn shared_defaults() -> Result<&'static Self> {
+        static SHARED: OnceLock<LanguageRegistry> = OnceLock::new();
+        if let Some(existing) = SHARED.get() {
+            return Ok(existing);
+        }
+        let built = Self::with_defaults()?;
+        Ok(SHARED.get_or_init(|| built))
     }
 
     /// Registers a [`LanguageSupport`] pack, precompiling and validating its queries against
@@ -339,6 +355,7 @@ fn parse_with_pack<'a>(
         tree,
         &dialect.semantic_query,
         &dialect.symbols_query,
+        pack.support.semantics(),
     ))
 }
 

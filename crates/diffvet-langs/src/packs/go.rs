@@ -3,7 +3,7 @@
 use tree_sitter::Language;
 
 use crate::queries::QueryPack;
-use crate::support::LanguageSupport;
+use crate::support::{LanguageSemantics, LanguageSupport, VisibilityModel};
 
 const SEMANTIC_QUERY: &str = include_str!("../../queries/go/semantic.scm");
 const SYMBOLS_QUERY: &str = include_str!("../../queries/go/symbols.scm");
@@ -31,5 +31,14 @@ impl LanguageSupport for GoLanguage {
 
     fn queries(&self) -> QueryPack {
         QueryPack::new(SEMANTIC_QUERY, SYMBOLS_QUERY)
+    }
+
+    fn semantics(&self) -> LanguageSemantics {
+        LanguageSemantics {
+            visibility_model: VisibilityModel::UppercaseIdentifier,
+            broad_catch_types: &[],
+            noop_statement_kinds: &["empty_statement"],
+            has_cfg_test_modules: false,
+        }
     }
 }

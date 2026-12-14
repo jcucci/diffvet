@@ -1314,3 +1314,148 @@ class ServiceCase(unittest.TestCase):
         assert!(texts.iter().any(|t| t.contains("self._logger.error")));
     }
 }
+
+#[cfg(feature = "lang-rust")]
+mod tier2_ast_api_tests {
+    use std::path::Path;
+
+    use diffvet_langs::{
+        AstAnalysisOptions, CatchBodyKind, CatchScope, LanguageRegistry, VisibilityLevel,
+    };
+
+    #[test]
+    fn parsed_file_extracts_tier2_ast_analysis_cleanly() {
+        let src = r"pub fn public_fn(a: bool, b: bool) -> Option<i32> {
+    if a {
+        if b {
+            return Some(1);
+        }
+    }
+    None
+}
+
+pub(crate) fn internal_fn(res: Result<i32, &str>) -> Option<i32> {
+    match res {
+        Ok(v) => Some(v),
+        Err(_) => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn checks_behavior() {
+        assert_eq!(1 + 1, 2);
+        assert!(true);
+    }
+}
+";
+        let registry = LanguageRegistry::shared_defaults().expect("shared defaults");
+        let parsed = registry
+            .parse_for_path(Path::new("src/demo.rs"), src)
+            .expect("parse ok")
+            .expect("rust pack matched");
+
+        assert!(!parsed.has_syntax_errors());
+
+        let analysis = parsed.analyze(AstAnalysisOptions::default());
+        assert_eq!(analysis.language_id, "rust");
+        assert!(!analysis.has_syntax_errors);
+
+        assert_eq!(analysis.test_functions.len(), 1);
+        assert_eq!(
+            analysis.test_functions[0].name.as_deref(),
+            Some("checks_behavior")
+        );
+        assert_eq!(analysis.test_functions[0].assertion_count, 2);
+
+        assert_eq!(analysis.catch_blocks.len(), 1);
+        assert_eq!(analysis.catch_blocks[0].scope, CatchScope::Broad);
+        assert_eq!(
+            analysis.catch_blocks[0].body_kind,
+            CatchBodyKind::SilentDefault
+        );
+        assert!(analysis.catch_blocks[0].is_swallowed());
+
+        let pub_sym = analysis
+            .symbol_visibilities
+            .iter()
+            .find(|s| s.name == "public_fn")
+            .expect("public_fn");
+        assert_eq!(pub_sym.visibility, VisibilityLevel::Public);
+        assert!(!pub_sym.in_test_scope);
+
+        let int_sym = analysis
+            .symbol_visibilities
+            .iter()
+            .find(|s| s.name == "internal_fn")
+            .expect("internal_fn");
+        assert_eq!(int_sym.visibility, VisibilityLevel::Internal);
+
+        let test_sym = analysis
+            .symbol_visibilities
+            .iter()
+            .find(|s| s.name == "checks_behavior")
+            .expect("checks_behavior");
+        assert!(test_sym.in_test_scope);
+
+        let pub_metrics = analysis
+            .function_metrics
+            .iter()
+            .find(|f| f.name.as_deref() == Some("public_fn"))
+            .expect("public_fn metrics");
+        assert_eq!(pub_metrics.max_nesting, 2);
+        assert_eq!(pub_metrics.cyclomatic, 3);
+    }
+
+    #[test]
+    fn rust_ast_handles_spaced_pub_standalone_cfg_test_and_wildcard_match_cyclomatic() {
+        let src = r"pub (crate) fn spaced_crate_fn(x: i32) -> i32 {
+    match x {
+        1 => 10,
+        _ => 0,
+    }
+}
+
+pub( self ) fn spaced_self_fn() {}
+
+#[cfg(test)]
+pub fn standalone_test_helper() {}
+";
+        let registry = LanguageRegistry::shared_defaults().expect("shared defaults");
+        let parsed = registry
+            .parse_for_path(Path::new("src/edge.rs"), src)
+            .expect("parse ok")
+            .expect("rust pack matched");
+
+        let vis = parsed.symbol_visibilities();
+        assert_eq!(
+            vis.iter()
+                .find(|s| s.name == "spaced_crate_fn")
+                .expect("crate fn")
+                .visibility,
+            VisibilityLevel::Internal
+        );
+        assert_eq!(
+            vis.iter()
+                .find(|s| s.name == "spaced_self_fn")
+                .expect("self fn")
+                .visibility,
+            VisibilityLevel::Private
+        );
+        assert!(
+            vis.iter()
+                .find(|s| s.name == "standalone_test_helper")
+                .expect("standalone cfg(test) fn")
+                .in_test_scope
+        );
+
+        let metrics = parsed.function_metrics();
+        let match_fn = metrics
+            .iter()
+            .find(|f| f.name.as_deref() == Some("spaced_crate_fn"))
+            .expect("spaced_crate_fn metrics");
+        // Base 1 + 1 non-wildcard arm (`1 => 10`); wildcard `_ => 0` is excluded.
+        assert_eq!(match_fn.cyclomatic, 2);
+    }
+}

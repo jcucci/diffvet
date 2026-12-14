@@ -17,10 +17,11 @@ crates/diffvet-langs/
 │       └── symbols.scm         # Enclosing function & type scope captures
 ├── src/
 │   ├── analysis.rs             # ParsedFile, TextSpan, SemanticCapture, EnclosingSymbol
+│   ├── ast.rs                  # Tier 2 AST extraction (tests, catches, visibility, metrics, fingerprints)
 │   ├── error.rs                # LangError (thiserror)
 │   ├── queries.rs              # CaptureKind, SymbolKind, QueryPack
 │   ├── registry.rs             # LanguageRegistry (precompiled query cache & path lookup)
-│   ├── support.rs              # LanguageSupport trait
+│   ├── support.rs              # LanguageSupport trait, LanguageSemantics, VisibilityModel
 │   └── packs/
 │       ├── mod.rs              # Feature-gated built-in registration
 │       └── <lang>.rs           # LanguageSupport implementation (~30 lines)
@@ -137,7 +138,7 @@ Example (`queries/ruby/symbols.scm`):
    use tree_sitter::Language;
 
    use crate::queries::QueryPack;
-   use crate::support::LanguageSupport;
+   use crate::support::{LanguageSemantics, LanguageSupport, VisibilityLevel, VisibilityModel};
 
    const SEMANTIC_QUERY: &str = include_str!("../../queries/ruby/semantic.scm");
    const SYMBOLS_QUERY: &str = include_str!("../../queries/ruby/symbols.scm");
@@ -170,8 +171,22 @@ Example (`queries/ruby/symbols.scm`):
        fn queries(&self) -> QueryPack {
            QueryPack::new(SEMANTIC_QUERY, SYMBOLS_QUERY)
        }
+
+       fn semantics(&self) -> LanguageSemantics {
+           LanguageSemantics {
+               visibility_model: VisibilityModel::ModifierBased {
+                   default_top_level: VisibilityLevel::Public,
+                   default_member: VisibilityLevel::Public,
+               },
+               broad_catch_types: &["StandardError", "Exception"],
+               noop_statement_kinds: &["empty_statement"],
+               has_cfg_test_modules: false,
+           }
+       }
    }
    ```
+
+   > **Tier 2 automatic wiring:** All five Tier 2 AST smell rules in `diffvet-core` (`test.assertion-drop`, `err.swallowed-catch`, `api.visibility-widened`, `code.complexity-spike`, `code.duplicate-block`) consume `ParsedFile::analyze(...)` driven strictly by your `.scm` queries and [`LanguageSemantics`](../crates/diffvet-langs/src/support.rs). Implementing `semantics(&self)` is optional (defaults cover standard modifier-based languages) and unlocks Tier 2 rules automatically with zero changes to `diffvet-core`.
 
    > **Multi-dialect grammars:** If a language ships separate grammars by extension (like TypeScript's `LANGUAGE_TYPESCRIPT` and `LANGUAGE_TSX`), override both `language_for_path(&self, path: &Path)` and `all_languages(&self)` so `LanguageRegistry` precompiles and validates the `.scm` queries against every dialect. See [`crates/diffvet-langs/src/packs/typescript.rs`](../crates/diffvet-langs/src/packs/typescript.rs) for a complete example.
 

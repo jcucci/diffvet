@@ -2,7 +2,14 @@
 
 use tree_sitter::{Node, Point, Query, QueryCursor, StreamingIterator, Tree};
 
+use crate::ast::{
+    AstAnalysisOptions, BlockFingerprint, CatchBlockInfo, FileAstAnalysis, FunctionMetrics,
+    SymbolVisibility, TestFunctionInfo, analyze_parsed_file, extract_block_fingerprints_only,
+    extract_catch_blocks_only, extract_function_metrics_only, extract_symbol_visibilities_only,
+    extract_test_functions_only,
+};
 use crate::queries::{CaptureKind, SymbolKind};
+use crate::support::LanguageSemantics;
 
 /// 1-based line and byte span of an AST node within a source file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -25,7 +32,7 @@ impl TextSpan {
     /// Builds a [`TextSpan`] from a Tree-sitter AST node without source text context.
     ///
     /// Line numbers are converted from Tree-sitter's 0-based rows to 1-based line numbers
-    /// matching [`diffvet_core::DiffLine`]. When a node ends at column `0` of a subsequent
+    /// matching unified diff line coordinates. When a node ends at column `0` of a subsequent
     /// line (for example, trailing-newline block or comment nodes), `end_line` is clamped
     /// to the preceding line and `end_col` remains `0` because the preceding line's length
     /// is unavailable; prefer [`Self::from_node_in_source`] when the source buffer is handy.
@@ -144,6 +151,7 @@ pub struct ParsedFile<'a> {
     tree: Tree,
     semantic_query: &'a Query,
     symbols_query: &'a Query,
+    semantics: LanguageSemantics,
 }
 
 impl<'a> ParsedFile<'a> {
@@ -153,6 +161,7 @@ impl<'a> ParsedFile<'a> {
         tree: Tree,
         semantic_query: &'a Query,
         symbols_query: &'a Query,
+        semantics: LanguageSemantics,
     ) -> Self {
         Self {
             language_id,
@@ -160,6 +169,7 @@ impl<'a> ParsedFile<'a> {
             tree,
             semantic_query,
             symbols_query,
+            semantics,
         }
     }
 
@@ -167,6 +177,18 @@ impl<'a> ParsedFile<'a> {
     #[must_use]
     pub const fn language_id(&self) -> &'static str {
         self.language_id
+    }
+
+    /// Returns the declarative [`LanguageSemantics`] metadata of the language pack.
+    #[must_use]
+    pub const fn semantics(&self) -> LanguageSemantics {
+        self.semantics
+    }
+
+    /// Returns `true` if the parsed syntax tree contains any Tree-sitter error or missing nodes.
+    #[must_use]
+    pub fn has_syntax_errors(&self) -> bool {
+        self.tree.root_node().has_error()
     }
 
     /// Returns the original source text.
@@ -343,6 +365,93 @@ impl<'a> ParsedFile<'a> {
         self.enclosing_symbols(line)
             .into_iter()
             .find(|symbol| symbol.kind == SymbolKind::Type)
+    }
+
+    /// Runs a single-pass Tier 2 AST extraction over this parsed file, producing test
+    /// functions, catch blocks, symbol visibilities, function complexity metrics, and
+    /// optional normalized block fingerprints.
+    #[must_use]
+    pub fn analyze(&self, options: AstAnalysisOptions) -> FileAstAnalysis {
+        analyze_parsed_file(
+            self.language_id,
+            self.source,
+            self.tree.root_node(),
+            self.semantic_query,
+            self.symbols_query,
+            self.semantics,
+            options,
+        )
+    }
+
+    /// Extracts all test functions and their direct assertion counts.
+    ///
+    /// Callers needing multiple Tier 2 views on the same file should prefer [`Self::analyze`].
+    #[must_use]
+    pub fn test_functions(&self) -> Vec<TestFunctionInfo> {
+        extract_test_functions_only(
+            self.source,
+            self.tree.root_node(),
+            self.semantic_query,
+            self.symbols_query,
+        )
+    }
+
+    /// Extracts and classifies all `@catch_block` error handlers in this file.
+    ///
+    /// Callers needing multiple Tier 2 views on the same file should prefer [`Self::analyze`].
+    #[must_use]
+    pub fn catch_blocks(&self) -> Vec<CatchBlockInfo> {
+        extract_catch_blocks_only(
+            self.source,
+            self.tree.root_node(),
+            self.semantic_query,
+            self.semantics,
+        )
+    }
+
+    /// Extracts all declared symbols and their classified visibility tiers.
+    ///
+    /// Callers needing multiple Tier 2 views on the same file should prefer [`Self::analyze`].
+    #[must_use]
+    pub fn symbol_visibilities(&self) -> Vec<SymbolVisibility> {
+        extract_symbol_visibilities_only(
+            self.source,
+            self.tree.root_node(),
+            self.semantic_query,
+            self.symbols_query,
+            self.semantics,
+        )
+    }
+
+    /// Extracts structural complexity metrics (line count, nesting depth, cyclomatic complexity)
+    /// for all `@function_def` nodes in this file.
+    ///
+    /// Callers needing multiple Tier 2 views on the same file should prefer [`Self::analyze`].
+    #[must_use]
+    pub fn function_metrics(&self) -> Vec<FunctionMetrics> {
+        extract_function_metrics_only(
+            self.source,
+            self.tree.root_node(),
+            self.semantic_query,
+            self.symbols_query,
+        )
+    }
+
+    /// Computes normalized AST/token fingerprints for functions and compound blocks meeting
+    /// `min_lines` and `min_tokens`.
+    ///
+    /// Callers needing multiple Tier 2 views on the same file should prefer [`Self::analyze`].
+    #[must_use]
+    pub fn block_fingerprints(&self, min_lines: usize, min_tokens: usize) -> Vec<BlockFingerprint> {
+        extract_block_fingerprints_only(
+            self.language_id,
+            self.source,
+            self.tree.root_node(),
+            self.semantic_query,
+            self.symbols_query,
+            min_lines,
+            min_tokens,
+        )
     }
 }
 

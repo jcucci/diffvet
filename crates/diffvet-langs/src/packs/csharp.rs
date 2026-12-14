@@ -3,7 +3,7 @@
 use tree_sitter::Language;
 
 use crate::queries::QueryPack;
-use crate::support::LanguageSupport;
+use crate::support::{LanguageSemantics, LanguageSupport, VisibilityLevel, VisibilityModel};
 
 const SEMANTIC_QUERY: &str = include_str!("../../queries/csharp/semantic.scm");
 const SYMBOLS_QUERY: &str = include_str!("../../queries/csharp/symbols.scm");
@@ -31,5 +31,17 @@ impl LanguageSupport for CSharpLanguage {
 
     fn queries(&self) -> QueryPack {
         QueryPack::new(SEMANTIC_QUERY, SYMBOLS_QUERY)
+    }
+
+    fn semantics(&self) -> LanguageSemantics {
+        LanguageSemantics {
+            visibility_model: VisibilityModel::ModifierBased {
+                default_top_level: VisibilityLevel::Internal,
+                default_member: VisibilityLevel::Private,
+            },
+            broad_catch_types: &["Exception", "System.Exception", "global::System.Exception"],
+            noop_statement_kinds: &["empty_statement"],
+            has_cfg_test_modules: false,
+        }
     }
 }
