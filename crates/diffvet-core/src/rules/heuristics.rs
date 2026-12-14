@@ -388,17 +388,11 @@ impl LockfileSpec {
             }
         }
 
-        if self
-            .ancestor_manifests
+        self.ancestor_manifests
             .iter()
             .any(|&expected| name.eq_ignore_ascii_case(expected))
             && (is_same_or_descendant(lock_dir, candidate_dir)
                 || is_same_or_descendant(candidate_dir, lock_dir))
-        {
-            return true;
-        }
-
-        false
     }
 }
 

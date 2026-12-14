@@ -334,6 +334,10 @@ fn contains_credentialed_connection_uri(line: &str) -> bool {
         "amqps://",
     ];
 
+    if !line.contains("://") {
+        return false;
+    }
+
     let lower = line.to_ascii_lowercase();
     for scheme in SCHEMES {
         let mut start = 0;
@@ -402,12 +406,7 @@ fn detect_hardcoded_secret_assignment(line: &str, allow_unquoted_rhs: bool) -> b
         let lhs = trimmed[..idx].trim();
         let rhs = trimmed[idx + 1..].trim();
 
-        let Some(key_ident) = extract_lhs_key(lhs, b == b'=') else {
-            continue;
-        };
-        if !is_sensitive_key_name(key_ident) {
-            continue;
-        }
+        // Check RHS first to skip non-literal code assignments without allocating/normalizing LHS.
         let value = extract_quoted_string_value(rhs).or_else(|| {
             if allow_unquoted_rhs {
                 extract_unquoted_config_value(rhs)
@@ -418,6 +417,12 @@ fn detect_hardcoded_secret_assignment(line: &str, allow_unquoted_rhs: bool) -> b
         let Some(value) = value else {
             continue;
         };
+        let Some(key_ident) = extract_lhs_key(lhs, b == b'=') else {
+            continue;
+        };
+        if !is_sensitive_key_name(key_ident) {
+            continue;
+        }
         if looks_like_real_secret_value(value) {
             return true;
         }
@@ -539,7 +544,16 @@ fn is_sensitive_key_name(raw_key: &str) -> bool {
 
     SENSITIVE_KEYS
         .iter()
-        .any(|&sensitive| normalized == sensitive || normalized.ends_with(&format!("_{sensitive}")))
+        .any(|&sensitive| matches_sensitive_suffix(&normalized, sensitive))
+}
+
+fn matches_sensitive_suffix(normalized: &str, sensitive: &str) -> bool {
+    if normalized == sensitive {
+        return true;
+    }
+    normalized.len() > sensitive.len()
+        && normalized.ends_with(sensitive)
+        && normalized.as_bytes()[normalized.len() - sensitive.len() - 1] == b'_'
 }
 
 /// Converts `camelCase` / `PascalCase` / `kebab-case` / `snake_case` identifiers into lowercase `snake_case`.

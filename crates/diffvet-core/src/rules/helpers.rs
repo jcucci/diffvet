@@ -295,7 +295,8 @@ pub(crate) fn split_line_code_and_comments(
     let mut i = 0;
     let mut code_start = 0;
     let mut quote: Option<u8> = None;
-    let mut code_spans: Vec<(usize, usize)> = Vec::new();
+    let mut first_span: Option<(usize, usize)> = None;
+    let mut extra_spans: Vec<(usize, usize)> = Vec::new();
     let mut comments: Vec<&str> = Vec::new();
 
     // Handle lines starting with closing `*/` (possibly followed by code on the same line).
@@ -319,7 +320,7 @@ pub(crate) fn split_line_code_and_comments(
 
         if let Some(comment_match) = match_comment_at(line, bytes, i) {
             if i > code_start {
-                code_spans.push((code_start, i));
+                record_code_span((code_start, i), &mut first_span, &mut extra_spans);
             }
             match comment_match {
                 CommentMatch::ToEndOfLine => {
@@ -340,12 +341,24 @@ pub(crate) fn split_line_code_and_comments(
     }
 
     if code_start < bytes.len() {
-        code_spans.push((code_start, bytes.len()));
+        record_code_span((code_start, bytes.len()), &mut first_span, &mut extra_spans);
     }
 
     LineParts {
-        code: join_code_spans(line, &code_spans),
+        code: join_code_spans(line, first_span, &extra_spans),
         comments,
+    }
+}
+
+fn record_code_span(
+    span: (usize, usize),
+    first_span: &mut Option<(usize, usize)>,
+    extra_spans: &mut Vec<(usize, usize)>,
+) {
+    if first_span.is_none() {
+        *first_span = Some(span);
+    } else {
+        extra_spans.push(span);
     }
 }
 
@@ -420,22 +433,27 @@ fn match_comment_at(line: &str, bytes: &[u8], i: usize) -> Option<CommentMatch> 
     }
 }
 
-fn join_code_spans<'a>(line: &'a str, spans: &[(usize, usize)]) -> Cow<'a, str> {
-    match spans {
-        [] => Cow::Borrowed(""),
-        [(start, end)] => Cow::Borrowed(&line[*start..*end]),
-        many => {
-            let total: usize = many.iter().map(|(s, e)| e - s).sum();
-            let mut joined = String::with_capacity(total + many.len());
-            for (idx, &(s, e)) in many.iter().enumerate() {
-                if idx > 0 {
-                    joined.push(' ');
-                }
-                joined.push_str(&line[s..e]);
-            }
-            Cow::Owned(joined)
-        }
+fn join_code_spans<'a>(
+    line: &'a str,
+    first_span: Option<(usize, usize)>,
+    extra_spans: &[(usize, usize)],
+) -> Cow<'a, str> {
+    let Some((first_start, first_end)) = first_span else {
+        return Cow::Borrowed("");
+    };
+    if extra_spans.is_empty() {
+        return Cow::Borrowed(&line[first_start..first_end]);
     }
+
+    let extra_len: usize = extra_spans.iter().map(|(s, e)| e - s).sum();
+    let mut joined =
+        String::with_capacity((first_end - first_start) + extra_len + extra_spans.len());
+    joined.push_str(&line[first_start..first_end]);
+    for &(s, e) in extra_spans {
+        joined.push(' ');
+        joined.push_str(&line[s..e]);
+    }
+    Cow::Owned(joined)
 }
 
 /// If `bytes[idx]` starts a Rust character literal (`'a'`, `'\n'`, `'\x7f'`, `'\u{...}'`),
