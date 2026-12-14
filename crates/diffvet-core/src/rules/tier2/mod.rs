@@ -7,6 +7,7 @@ mod err_swallowed_catch;
 mod test_assertion_drop;
 
 pub use api_visibility_widened::ApiVisibilityWidenedRule;
+pub(crate) use api_visibility_widened::match_symbols;
 pub use code_complexity_spike::CodeComplexitySpikeRule;
 pub use code_duplicate_block::CodeDuplicateBlockRule;
 pub use err_swallowed_catch::ErrSwallowedCatchRule;

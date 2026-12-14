@@ -94,7 +94,7 @@ impl Rule for SecEnvOrSecretRule {
 }
 
 /// Returns `true` if `path` is a `.env*` file (excluding safe committed templates like `.env.example`).
-fn is_sensitive_env_file(path: &Path) -> bool {
+pub(crate) fn is_sensitive_env_file(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
     };

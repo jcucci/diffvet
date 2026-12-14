@@ -41,6 +41,7 @@ impl LanguageSupport for CSharpLanguage {
             },
             broad_catch_types: &["Exception", "System.Exception", "global::System.Exception"],
             noop_statement_kinds: &["empty_statement"],
+            import_node_kinds: &["using_directive"],
             has_cfg_test_modules: false,
         }
     }

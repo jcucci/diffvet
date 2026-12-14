@@ -7,7 +7,9 @@
 
 use std::path::{Path, PathBuf};
 
-use diffvet_langs::{AstAnalysisOptions, FileAstAnalysis, LanguageRegistry, TextSpan};
+use diffvet_langs::{
+    AstAnalysisOptions, FileAstAnalysis, HunkAstKind, HunkLineSpan, LanguageRegistry, TextSpan,
+};
 
 use crate::diff::{DiffLineKind, DiffSet, FileDiff, FileStatus, HunkId};
 
@@ -170,6 +172,36 @@ impl HunkLineMap {
             before_span.start_line,
             before_span.end_line,
         )
+    }
+
+    /// Collects all distinct [`HunkId`]s containing an added line within `after_span`
+    /// (1-based inclusive) via binary search.
+    pub fn collect_hunks_overlapping_added(
+        &self,
+        after_span: TextSpan,
+        out: &mut std::collections::HashSet<HunkId>,
+    ) {
+        collect_hunks_in_range(
+            &self.added_lines,
+            after_span.start_line,
+            after_span.end_line,
+            out,
+        );
+    }
+
+    /// Collects all distinct [`HunkId`]s containing a removed line within `before_span`
+    /// (1-based inclusive) via binary search.
+    pub fn collect_hunks_overlapping_removed(
+        &self,
+        before_span: TextSpan,
+        out: &mut std::collections::HashSet<HunkId>,
+    ) {
+        collect_hunks_in_range(
+            &self.removed_lines,
+            before_span.start_line,
+            before_span.end_line,
+            out,
+        );
     }
 
     /// Returns `true` if the AST construct spanning `after_span` (and optionally `before_span`)
@@ -354,6 +386,21 @@ pub struct AstFileDiff {
     pub after: FileAstAnalysis,
     /// Hunk line-span correlation and coordinate mapping.
     pub hunks: HunkLineMap,
+    /// Per-hunk semantic AST classifications (`FormattingOnly`, `ImportOnly`, `SemanticChange`)
+    /// computed when both `before` and `after` parsed cleanly without syntax errors.
+    pub hunk_ast_kinds: Vec<(HunkId, HunkAstKind)>,
+}
+
+impl AstFileDiff {
+    /// Looks up the precomputed [`HunkAstKind`] for `hunk_id`, if both before and after trees
+    /// were parsed cleanly.
+    #[must_use]
+    pub fn hunk_ast_kind(&self, hunk_id: &HunkId) -> Option<HunkAstKind> {
+        self.hunk_ast_kinds
+            .iter()
+            .find(|(id, _)| id == hunk_id)
+            .map(|(_, kind)| *kind)
+    }
 }
 
 /// Collection of before/after AST summaries produced by [`AstDiffRunner::run`].
@@ -479,8 +526,8 @@ impl<'a> AstDiffRunner<'a> {
             return Err(AstSkipReason::SyntaxErrors);
         }
 
-        let before = if file.status == FileStatus::Added {
-            None
+        let (before, hunk_ast_kinds) = if file.status == FileStatus::Added {
+            (None, Vec::new())
         } else if let Some(before_source) = file.before_content_utf8() {
             let before_path = file.old_path.as_deref().unwrap_or(file.path.as_path());
             let before_parsed = match self.registry.parse_for_path(before_path, before_source) {
@@ -498,14 +545,36 @@ impl<'a> AstDiffRunner<'a> {
                 return Err(AstSkipReason::SyntaxErrors);
             }
 
+            let hunk_spans: Vec<HunkLineSpan> = file
+                .hunks
+                .iter()
+                .map(|hunk| {
+                    HunkLineSpan::from_counts(
+                        hunk.old_start,
+                        hunk.old_count,
+                        hunk.new_start,
+                        hunk.new_count,
+                    )
+                })
+                .collect();
+            let kinds = before_parsed.classify_hunks_against(&after_parsed, &hunk_spans);
+            let hunk_ast_kinds = file
+                .hunks
+                .iter()
+                .zip(kinds)
+                .map(|(hunk, kind)| (hunk.id.clone(), kind))
+                .collect();
+
             // Before-trees do not need block fingerprints (duplicates are compared against
             // after-tree blocks across the diff and modified files).
-            Some(before_parsed.analyze(AstAnalysisOptions {
+            let before_analysis = before_parsed.analyze(AstAnalysisOptions {
                 collect_fingerprints: false,
                 ..self.options
-            }))
+            });
+
+            (Some(before_analysis), hunk_ast_kinds)
         } else {
-            None
+            (None, Vec::new())
         };
 
         let language_id = after_parsed.language_id();
@@ -520,6 +589,7 @@ impl<'a> AstDiffRunner<'a> {
             before,
             after,
             hunks,
+            hunk_ast_kinds,
         })
     }
 }
@@ -537,6 +607,21 @@ fn first_hunk_in_range(lines: &[(u32, HunkId)], start: u32, end: u32) -> Option<
         .get(idx)
         .filter(|&&(line_no, _)| line_no >= start && line_no <= end)
         .map(|(_, id)| id.clone())
+}
+
+fn collect_hunks_in_range(
+    lines: &[(u32, HunkId)],
+    start: u32,
+    end: u32,
+    out: &mut std::collections::HashSet<HunkId>,
+) {
+    let idx = lines.partition_point(|&(line_no, _)| line_no < start);
+    for (line_no, id) in &lines[idx..] {
+        if *line_no > end {
+            break;
+        }
+        out.insert(id.clone());
+    }
 }
 
 fn extend_range(slot: &mut Option<(u32, u32)>, line: u32) {

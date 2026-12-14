@@ -108,7 +108,7 @@ impl CatchBlockInfo {
     }
 }
 
-/// Declared symbol with classified visibility used by `api.visibility-widened`.
+/// Declared symbol with classified visibility used by `api.visibility-widened` and public API change detection.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SymbolVisibility {
     /// Function or type declaration kind.
@@ -117,8 +117,12 @@ pub struct SymbolVisibility {
     pub name: String,
     /// Enclosing type/function scope chain (outermost to innermost).
     pub scope: Vec<String>,
-    /// 1-based line and byte span of the symbol declaration.
+    /// 1-based line and byte span of the full symbol declaration.
     pub span: TextSpan,
+    /// 1-based line and byte span of the symbol's signature/header (excluding function/class
+    /// implementation bodies so body-only edits inside public functions stay distinct from
+    /// public signature changes).
+    pub header_span: TextSpan,
     /// Classified visibility tier (`Private` < `Protected` < `Internal` < `Public`).
     pub visibility: VisibilityLevel,
     /// Whether this symbol resides inside a test-only scope (e.g., `#[cfg(test)]` or `@test_fn`).
@@ -1139,17 +1143,84 @@ fn extract_symbol_visibilities(
             );
             let in_test_scope =
                 is_in_test_scope(sn.node, sn.symbol.span, test_fns, source, semantics);
+            let header_span =
+                compute_symbol_header_span(sn.node, sn.symbol.kind, sn.symbol.span, source);
             Some(SymbolVisibility {
                 kind: sn.symbol.kind,
                 name,
                 scope,
                 span: sn.symbol.span,
+                header_span,
                 visibility,
                 in_test_scope,
                 has_errors: sn.node.has_error(),
             })
         })
         .collect()
+}
+
+/// Computes the signature/header span for a symbol declaration, excluding implementation bodies
+/// on functions/methods and class/trait containers (whose member declarations have their own
+/// [`SymbolVisibility`] records). Data/contract definitions without method bodies (such as
+/// structs, enums, interfaces, and type aliases) keep their full declaration span.
+fn compute_symbol_header_span(
+    node: Node<'_>,
+    kind: SymbolKind,
+    full_span: TextSpan,
+    source: &str,
+) -> TextSpan {
+    let strip_body = match kind {
+        SymbolKind::Function => true,
+        SymbolKind::Type => matches!(
+            node.kind(),
+            "class_declaration"
+                | "class_definition"
+                | "struct_declaration"
+                | "record_declaration"
+                | "trait_item"
+                | "mod_item"
+        ),
+    };
+    if !strip_body {
+        return full_span;
+    }
+
+    let body = node.child_by_field_name("body").or_else(|| {
+        find_direct_child_by_kind(
+            node,
+            &[
+                "block",
+                "statement_block",
+                "compound_statement",
+                "suite",
+                "declaration_list",
+                "class_body",
+            ],
+        )
+    });
+    let Some(body) = body else {
+        return full_span;
+    };
+
+    // Find the last non-comment sibling immediately preceding `body` to anchor the end of the
+    // signature (e.g. parameter list, return type, colon, or base-type list).
+    let mut prev = body.prev_sibling();
+    while let Some(sib) = prev {
+        if !sib.is_extra() && !is_comment_node(sib) {
+            let prev_span = TextSpan::from_node_in_source(sib, source);
+            return TextSpan {
+                start_line: full_span.start_line,
+                end_line: prev_span.end_line.max(full_span.start_line),
+                start_col: full_span.start_col,
+                end_col: prev_span.end_col,
+                start_byte: full_span.start_byte,
+                end_byte: prev_span.end_byte.max(full_span.start_byte),
+            };
+        }
+        prev = sib.prev_sibling();
+    }
+
+    full_span
 }
 
 fn collect_named_exports(root: Node<'_>, source: &str) -> HashSet<String> {
