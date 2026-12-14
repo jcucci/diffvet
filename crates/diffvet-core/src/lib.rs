@@ -8,6 +8,7 @@
 pub mod config;
 pub mod diff;
 pub mod error;
+pub mod rules;
 
 pub use config::{
     AidlcConfig, AnsiColor, CliOverrides, ColorSpec, Config, ConfigError, ConfigLoadOptions,
@@ -23,6 +24,14 @@ pub use diff::{
     Staged, StdinPatch, WorkingTree, parse_unified_diff,
 };
 pub use error::{Error, Result};
+pub use rules::{
+    AnalysisContext, CodeMatchKind, CodePattern, CodeStubOrSleepRule, CommentDirective,
+    CommentDirectiveKind, DepsUnexpectedLockfileRule, Finding, HeuristicRegistry,
+    LanguageHeuristics, LintSuppressionAddedRule, LockfileSpec, LogRemovedLoggingRule,
+    LogVerboseDebugRule, Rule, RuleCategory, RuleEngine, SecEnvOrSecretRule, SingleQuoteMode,
+    SyntaxHook, TestSkippedOrDisabledRule, builtin_language_heuristics, builtin_lockfile_specs,
+    tier1_rules,
+};
 
 /// Package version of `diffvet-core`.
 pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");
