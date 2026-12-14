@@ -1,25 +1,31 @@
-//! Deterministic agent-smell rule engine and Tier 1 diff/repository rules.
+//! Deterministic agent-smell rule engine, Tier 1 heuristics, and Tier 2 Tree-sitter AST rules.
 //!
 //! All rules implement [`Rule`] and run through [`RuleEngine`], which applies
 //! configuration-driven severity overrides (`off`, `info`, `warn`, `error`),
-//! per-rule path-glob suppressions from [`Config`], and extensible language/lockfile
-//! profiles from [`HeuristicRegistry`].
+//! per-rule path-glob suppressions from [`Config`], extensible language/lockfile
+//! profiles from [`HeuristicRegistry`], and a shared before/after [`AstDiffRunner`]
+//! backed by [`diffvet_langs::LanguageRegistry`].
 
+pub mod ast_diff;
 pub(crate) mod helpers;
 pub mod heuristics;
 pub mod tier1;
+pub mod tier2;
 
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use diffvet_langs::{AstAnalysisOptions, LanguageRegistry};
 use serde::Serialize;
 
 use crate::config::glob::{GlobSet, matches_any_glob};
-use crate::config::{Config, RuleConfig, RuleId, RuleSeverity};
+use crate::config::rules::{DEFAULT_DUPLICATE_MIN_LINES, DEFAULT_DUPLICATE_MIN_TOKENS};
+use crate::config::{Config, RuleConfig, RuleId, RuleSeverity, RuleThresholds};
 use crate::diff::{DiffSet, FileDiff, HunkId};
 
+pub use ast_diff::{AstDiffRunner, AstDiffSet, AstFileDiff, AstSkipReason, HunkLineMap};
 pub use heuristics::{
     CodeMatchKind, CodePattern, CommentDirective, CommentDirectiveKind, HeuristicRegistry,
     LanguageHeuristics, LockfileSpec, SingleQuoteMode, SyntaxHook, builtin_language_heuristics,
@@ -30,6 +36,18 @@ pub use tier1::{
     LogRemovedLoggingRule, LogVerboseDebugRule, SecEnvOrSecretRule, TestSkippedOrDisabledRule,
     tier1_rules,
 };
+pub use tier2::{
+    ApiVisibilityWidenedRule, CodeComplexitySpikeRule, CodeDuplicateBlockRule,
+    ErrSwallowedCatchRule, TestAssertionDropRule, tier2_rules,
+};
+
+/// Returns all twelve built-in Tier 1 and Tier 2 agent-smell rules.
+#[must_use]
+pub fn all_rules() -> Vec<Box<dyn Rule>> {
+    let mut rules = tier1_rules();
+    rules.extend(tier2_rules());
+    rules
+}
 
 /// High-level category for a smell rule per `PRD.md` section 4.3.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
@@ -115,6 +133,7 @@ pub struct AnalysisContext<'a> {
     config: &'a Config,
     heuristics: &'a HeuristicRegistry,
     compiled_ignores: Option<&'a BTreeMap<RuleId, GlobSet>>,
+    ast: Option<&'a AstDiffSet>,
 }
 
 impl<'a> AnalysisContext<'a> {
@@ -137,20 +156,30 @@ impl<'a> AnalysisContext<'a> {
             config,
             heuristics,
             compiled_ignores: None,
+            ast: None,
         }
     }
 
-    const fn with_compiled_ignores(
+    /// Attaches a precomputed [`AstDiffSet`] for Tier 2 AST rules and returns the updated context.
+    #[must_use]
+    pub const fn with_ast(mut self, ast: &'a AstDiffSet) -> Self {
+        self.ast = Some(ast);
+        self
+    }
+
+    const fn with_engine_state(
         diff: &'a DiffSet,
         config: &'a Config,
         heuristics: &'a HeuristicRegistry,
         compiled_ignores: &'a BTreeMap<RuleId, GlobSet>,
+        ast: Option<&'a AstDiffSet>,
     ) -> Self {
         Self {
             diff,
             config,
             heuristics,
             compiled_ignores: Some(compiled_ignores),
+            ast,
         }
     }
 
@@ -170,6 +199,12 @@ impl<'a> AnalysisContext<'a> {
     #[must_use]
     pub const fn heuristics(&self) -> &'a HeuristicRegistry {
         self.heuristics
+    }
+
+    /// Returns the precomputed before/after [`AstDiffSet`], when AST analysis was executed.
+    #[must_use]
+    pub const fn ast(&self) -> Option<&'a AstDiffSet> {
+        self.ast
     }
 
     /// Looks up the registered [`LanguageHeuristics`] profile for `path`, if any.
@@ -211,6 +246,20 @@ impl<'a> AnalysisContext<'a> {
             }
         })
     }
+
+    /// Iterates over all parsed [`AstFileDiff`] entries not suppressed by `rule_id`'s `ignore` globs.
+    pub fn ast_files_for_rule(&self, rule_id: RuleId) -> impl Iterator<Item = &'a AstFileDiff> {
+        let compiled = self.compiled_ignores.and_then(|map| map.get(&rule_id));
+        let raw_ignore = &self.rule_config(rule_id).ignore;
+        let files = self.ast.map_or(&[][..], |ast| ast.files.as_slice());
+        files.iter().filter(move |file| {
+            if let Some(set) = compiled {
+                !set.is_match(&file.path)
+            } else {
+                !matches_any_glob(raw_ignore, &file.path)
+            }
+        })
+    }
 }
 
 /// Deterministic agent-smell rule executed by [`RuleEngine`].
@@ -226,6 +275,13 @@ pub trait Rule: Send + Sync {
         self.id().default_severity()
     }
 
+    /// Returns `true` when this rule requires the Tree-sitter before/after [`AstDiffSet`].
+    ///
+    /// [`RuleEngine`] skips AST parsing entirely when no enabled registered rule returns `true`.
+    fn requires_ast(&self) -> bool {
+        false
+    }
+
     /// Actionable default remediation guidance used by the AIDLC prompt compiler.
     fn default_remediation_hint(&self) -> &'static str;
 
@@ -236,11 +292,13 @@ pub trait Rule: Send + Sync {
 /// Configurable engine that executes registered [`Rule`]s against a [`DiffSet`].
 ///
 /// For each registered rule, [`RuleEngine::analyze`] skips rules configured as
-/// [`RuleSeverity::Off`], filters findings matching per-rule `ignore` path globs,
-/// applies configured severity overrides, and returns findings in deterministic order.
+/// [`RuleSeverity::Off`], runs the before/after [`AstDiffRunner`] once if any enabled rule
+/// requires AST analysis, filters findings matching per-rule `ignore` path globs, applies
+/// configured severity overrides, and returns findings in deterministic order.
 pub struct RuleEngine {
     rules: Vec<Box<dyn Rule>>,
     heuristics: HeuristicRegistry,
+    custom_languages: Option<LanguageRegistry>,
 }
 
 impl fmt::Debug for RuleEngine {
@@ -250,23 +308,28 @@ impl fmt::Debug for RuleEngine {
         f.debug_struct("RuleEngine")
             .field("rules", &ids)
             .field("languages", &langs)
+            .field(
+                "has_custom_language_registry",
+                &self.custom_languages.is_some(),
+            )
             .finish()
     }
 }
 
 impl Default for RuleEngine {
     fn default() -> Self {
-        Self::with_tier1_defaults()
+        Self::with_all_defaults()
     }
 }
 
 impl RuleEngine {
-    /// Creates an engine with an explicit list of rules and built-in Tier 1 heuristics.
+    /// Creates an engine with an explicit list of rules and built-in heuristics/languages.
     #[must_use]
     pub fn new(rules: Vec<Box<dyn Rule>>) -> Self {
         Self {
             rules,
             heuristics: HeuristicRegistry::with_builtin_defaults(),
+            custom_languages: None,
         }
     }
 
@@ -276,10 +339,29 @@ impl RuleEngine {
         Self::new(tier1_rules())
     }
 
+    /// Creates an engine pre-loaded with all built-in Tier 2 Tree-sitter AST smell rules.
+    #[must_use]
+    pub fn with_tier2_defaults() -> Self {
+        Self::new(tier2_rules())
+    }
+
+    /// Creates an engine pre-loaded with all built-in Tier 1 and Tier 2 smell rules.
+    #[must_use]
+    pub fn with_all_defaults() -> Self {
+        Self::new(all_rules())
+    }
+
     /// Replaces the engine's [`HeuristicRegistry`] and returns `self`.
     #[must_use]
     pub fn with_heuristics(mut self, heuristics: HeuristicRegistry) -> Self {
         self.heuristics = heuristics;
+        self
+    }
+
+    /// Replaces the Tree-sitter [`LanguageRegistry`] used by Tier 2 AST rules and returns `self`.
+    #[must_use]
+    pub fn with_language_registry(mut self, registry: LanguageRegistry) -> Self {
+        self.custom_languages = Some(registry);
         self
     }
 
@@ -290,6 +372,7 @@ impl RuleEngine {
     }
 
     /// Returns a mutable reference to the engine's [`HeuristicRegistry`].
+    #[must_use]
     pub const fn heuristics_mut(&mut self) -> &mut HeuristicRegistry {
         &mut self.heuristics
     }
@@ -345,21 +428,60 @@ impl RuleEngine {
     #[must_use]
     pub fn analyze(&self, diff: &DiffSet, config: &Config) -> Vec<Finding> {
         let mut compiled_ignores = BTreeMap::new();
+        let mut needs_ast = false;
+        let mut needs_fingerprints = false;
+
         for rule in &self.rules {
             let rule_id = rule.id();
             let rule_cfg = config.rules.get(rule_id);
-            if rule_cfg.is_enabled() && !rule_cfg.ignore.is_empty() {
+            if !rule_cfg.is_enabled() {
+                continue;
+            }
+            if rule.requires_ast() {
+                needs_ast = true;
+            }
+            if rule_id == RuleId::CodeDuplicateBlock {
+                needs_fingerprints = true;
+            }
+            if !rule_cfg.ignore.is_empty() {
                 compiled_ignores
                     .entry(rule_id)
                     .or_insert_with(|| GlobSet::compile(&rule_cfg.ignore));
             }
         }
 
-        let ctx = AnalysisContext::with_compiled_ignores(
+        let ast_diff = if needs_ast {
+            let registry = self
+                .custom_languages
+                .as_ref()
+                .or_else(|| LanguageRegistry::shared_defaults().ok());
+
+            registry.map(|reg| {
+                let (duplicate_min_lines, duplicate_min_tokens) =
+                    match config.rules.get(RuleId::CodeDuplicateBlock).thresholds {
+                        RuleThresholds::DuplicateBlock {
+                            min_lines,
+                            min_tokens,
+                        } => (min_lines, min_tokens),
+                        _ => (DEFAULT_DUPLICATE_MIN_LINES, DEFAULT_DUPLICATE_MIN_TOKENS),
+                    };
+                let options = AstAnalysisOptions {
+                    collect_fingerprints: needs_fingerprints,
+                    duplicate_min_lines,
+                    duplicate_min_tokens,
+                };
+                AstDiffRunner::with_options(reg, options).run(diff)
+            })
+        } else {
+            None
+        };
+
+        let ctx = AnalysisContext::with_engine_state(
             diff,
             config,
             &self.heuristics,
             &compiled_ignores,
+            ast_diff.as_ref(),
         );
         let mut findings = Vec::new();
 

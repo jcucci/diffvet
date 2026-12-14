@@ -131,6 +131,7 @@ dependencies = [
 name = "diffvet-core"
 version = "0.1.0"
 dependencies = [
+ "diffvet-langs",
  "serde",
  "thiserror",
  "toml",
@@ -140,7 +141,6 @@ dependencies = [
 name = "diffvet-langs"
 version = "0.1.0"
 dependencies = [
- "diffvet-core",
  "thiserror",
  "tree-sitter",
  "tree-sitter-c-sharp",

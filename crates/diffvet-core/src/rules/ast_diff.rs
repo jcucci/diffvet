@@ -1,0 +1,576 @@
+//! Reusable before/after Tree-sitter AST diff runner and hunk-line correlation.
+//!
+//! [`AstDiffRunner`] parses only modified/added supported files in a [`DiffSet`] once per
+//! analysis pass, maps changed hunk line spans to before/after AST captures, and gracefully
+//! skips unsupported extensions, missing contents, binary files, and syntax-broken inputs
+//! without failing the analysis run.
+
+use std::path::{Path, PathBuf};
+
+use diffvet_langs::{AstAnalysisOptions, FileAstAnalysis, LanguageRegistry, TextSpan};
+
+use crate::diff::{DiffLineKind, DiffSet, FileDiff, FileStatus, HunkId};
+
+use super::helpers::is_test_file;
+use super::heuristics::HeuristicRegistry;
+
+/// Reason a file in a [`DiffSet`] was gracefully skipped by [`AstDiffRunner`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AstSkipReason {
+    /// File is binary and cannot be parsed as source text.
+    BinaryFile,
+    /// File was deleted (no after-tree to analyze).
+    DeletedFile,
+    /// Modified/renamed file had no text hunks (pure rename or file-mode change).
+    NoContentChanges,
+    /// Before or after UTF-8 source contents were not attached to the [`FileDiff`].
+    MissingContent,
+    /// File extension/filename is not handled by any registered language pack.
+    UnsupportedLanguage,
+    /// Tree-sitter parser returned a hard parse/grammar error.
+    ParseFailed,
+    /// Tree-sitter syntax tree contained `ERROR`/`MISSING` nodes; skipped to avoid
+    /// false positives from partial error recovery.
+    SyntaxErrors,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct EditBlock {
+    old_range: Option<(u32, u32)>,
+    new_range: Option<(u32, u32)>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HunkRange {
+    old_start: u32,
+    old_count: u32,
+    new_start: u32,
+    new_count: u32,
+    id: HunkId,
+    /// Sorted `(new_line_no, old_line_no)` pairs for unchanged context lines within this hunk.
+    context_lines: Vec<(u32, u32)>,
+    /// Contiguous non-context edit blocks (replacements, pure insertions, pure deletions).
+    edit_blocks: Vec<EditBlock>,
+}
+
+/// Line-span correlation and before/after coordinate map built from a [`FileDiff`]'s hunks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HunkLineMap {
+    is_new_file: bool,
+    added_lines: Vec<(u32, HunkId)>,
+    removed_lines: Vec<(u32, HunkId)>,
+    hunks: Vec<HunkRange>,
+}
+
+impl HunkLineMap {
+    /// Builds a [`HunkLineMap`] from all hunks in `file`.
+    #[must_use]
+    pub fn from_file(file: &FileDiff) -> Self {
+        let mut added_lines = Vec::new();
+        let mut removed_lines = Vec::new();
+        let mut hunks = Vec::with_capacity(file.hunks.len());
+
+        for hunk in &file.hunks {
+            let mut context_lines = Vec::new();
+            let mut edit_blocks = Vec::new();
+            let mut cur_old: Option<(u32, u32)> = None;
+            let mut cur_new: Option<(u32, u32)> = None;
+
+            for line in &hunk.lines {
+                match line.kind {
+                    DiffLineKind::Added => {
+                        if let Some(new_no) = line.new_line_no {
+                            added_lines.push((new_no, hunk.id.clone()));
+                            extend_range(&mut cur_new, new_no);
+                        }
+                    }
+                    DiffLineKind::Removed => {
+                        if let Some(old_no) = line.old_line_no {
+                            removed_lines.push((old_no, hunk.id.clone()));
+                            extend_range(&mut cur_old, old_no);
+                        }
+                    }
+                    DiffLineKind::Context => {
+                        if cur_old.is_some() || cur_new.is_some() {
+                            edit_blocks.push(EditBlock {
+                                old_range: cur_old.take(),
+                                new_range: cur_new.take(),
+                            });
+                        }
+                        if let (Some(new_no), Some(old_no)) = (line.new_line_no, line.old_line_no) {
+                            context_lines.push((new_no, old_no));
+                        }
+                    }
+                }
+            }
+            if cur_old.is_some() || cur_new.is_some() {
+                edit_blocks.push(EditBlock {
+                    old_range: cur_old,
+                    new_range: cur_new,
+                });
+            }
+
+            context_lines.sort_by_key(|&(new_no, _)| new_no);
+            hunks.push(HunkRange {
+                old_start: hunk.old_start,
+                old_count: hunk.old_count,
+                new_start: hunk.new_start,
+                new_count: hunk.new_count,
+                id: hunk.id.clone(),
+                context_lines,
+                edit_blocks,
+            });
+        }
+
+        added_lines.sort_by_key(|&(line_no, _)| line_no);
+        removed_lines.sort_by_key(|&(line_no, _)| line_no);
+        hunks.sort_by_key(|h| h.new_start);
+
+        Self {
+            is_new_file: file.status == FileStatus::Added,
+            added_lines,
+            removed_lines,
+            hunks,
+        }
+    }
+
+    /// Returns `true` if any added line in the diff falls within `after_span` (1-based inclusive).
+    #[must_use]
+    pub fn overlaps_added(&self, after_span: TextSpan) -> bool {
+        if self.is_new_file && self.added_lines.is_empty() {
+            return true;
+        }
+        has_line_in_range(
+            &self.added_lines,
+            after_span.start_line,
+            after_span.end_line,
+        )
+    }
+
+    /// Returns the number of added diff lines falling within `after_span` (1-based inclusive).
+    #[must_use]
+    pub fn added_line_count(&self, after_span: TextSpan) -> usize {
+        if self.is_new_file && self.added_lines.is_empty() {
+            return after_span.line_count() as usize;
+        }
+        let start = self
+            .added_lines
+            .partition_point(|&(line_no, _)| line_no < after_span.start_line);
+        let end = self
+            .added_lines
+            .partition_point(|&(line_no, _)| line_no <= after_span.end_line);
+        end.saturating_sub(start)
+    }
+
+    /// Returns `true` if any removed line in the diff falls within `before_span` (1-based inclusive).
+    #[must_use]
+    pub fn overlaps_removed(&self, before_span: TextSpan) -> bool {
+        has_line_in_range(
+            &self.removed_lines,
+            before_span.start_line,
+            before_span.end_line,
+        )
+    }
+
+    /// Returns `true` if the AST construct spanning `after_span` (and optionally `before_span`)
+    /// was touched by at least one added or removed diff line.
+    #[must_use]
+    pub fn is_modified(&self, before_span: Option<TextSpan>, after_span: TextSpan) -> bool {
+        self.overlaps_added(after_span)
+            || before_span.is_some_and(|before| self.overlaps_removed(before))
+    }
+
+    /// Finds the most specific [`HunkId`] covering a change spanning `after_span` (and
+    /// optionally `before_span` for deletion-only edits).
+    #[must_use]
+    pub fn hunk_for_change(
+        &self,
+        before_span: Option<TextSpan>,
+        after_span: TextSpan,
+    ) -> Option<HunkId> {
+        if let Some(id) = first_hunk_in_range(
+            &self.added_lines,
+            after_span.start_line,
+            after_span.end_line,
+        ) {
+            return Some(id);
+        }
+
+        if let Some(before) = before_span {
+            if let Some(id) =
+                first_hunk_in_range(&self.removed_lines, before.start_line, before.end_line)
+            {
+                return Some(id);
+            }
+        }
+
+        self.hunks.iter().find_map(|hunk| {
+            let new_end = hunk
+                .new_start
+                .saturating_add(hunk.new_count.saturating_sub(1));
+            if hunk.new_count > 0
+                && after_span.start_line <= new_end
+                && after_span.end_line >= hunk.new_start
+            {
+                Some(hunk.id.clone())
+            } else {
+                None
+            }
+        })
+    }
+
+    /// Maps a 1-based line number in the `after` file back to its approximate corresponding
+    /// 1-based line number in the `before` file using cumulative hunk line deltas.
+    #[must_use]
+    pub fn map_new_line_to_old(&self, new_line: u32) -> u32 {
+        let mut delta: i64 = 0;
+
+        for hunk in &self.hunks {
+            if hunk.new_count == 0 {
+                if new_line <= hunk.new_start {
+                    return apply_signed_delta(new_line, delta);
+                }
+                delta += i64::from(hunk.old_count);
+                continue;
+            }
+
+            let hunk_new_end = hunk
+                .new_start
+                .saturating_add(hunk.new_count.saturating_sub(1));
+
+            if new_line < hunk.new_start {
+                return apply_signed_delta(new_line, delta);
+            }
+
+            if new_line <= hunk_new_end {
+                if let Ok(idx) = hunk
+                    .context_lines
+                    .binary_search_by_key(&new_line, |&(n, _)| n)
+                {
+                    return hunk.context_lines[idx].1;
+                }
+                if let Some((old_s, _)) = hunk.edit_blocks.iter().find_map(|block| {
+                    let (ns, ne) = block.new_range?;
+                    (new_line >= ns && new_line <= ne).then_some(block.old_range)?
+                }) {
+                    return old_s;
+                }
+                return apply_signed_delta(new_line, delta);
+            }
+
+            delta += i64::from(hunk.old_count) - i64::from(hunk.new_count);
+        }
+
+        apply_signed_delta(new_line, delta)
+    }
+
+    /// Returns `true` when `after_span` genuinely corresponds to `before_span` across the
+    /// diff—either via unchanged/context lines that map into `before_span`, or via an
+    /// in-place replacement block whose removed lines overlap `before_span`.
+    ///
+    /// Pure insertions (added lines with no paired removed lines or unchanged context lines)
+    /// return `false` so newly added constructs inside a hunk never falsely match unrelated
+    /// pre-existing constructs.
+    #[must_use]
+    pub fn spans_correspond(&self, before_span: TextSpan, after_span: TextSpan) -> bool {
+        let (a_start, a_end) = (after_span.start_line, after_span.end_line);
+        let (b_start, b_end) = (before_span.start_line, before_span.end_line);
+        let mut cursor_new = 1u32;
+        let mut delta: i64 = 0;
+
+        for hunk in &self.hunks {
+            if hunk.new_count == 0 {
+                // Pure deletion hunk immediately after `hunk.new_start`.
+                let gap_end = hunk.new_start;
+                if unchanged_gap_overlaps(
+                    cursor_new, gap_end, a_start, a_end, b_start, b_end, delta,
+                ) {
+                    return true;
+                }
+                cursor_new = hunk.new_start.saturating_add(1);
+                delta += i64::from(hunk.old_count);
+                continue;
+            }
+
+            if hunk.new_start > cursor_new {
+                let gap_end = hunk.new_start.saturating_sub(1);
+                if unchanged_gap_overlaps(
+                    cursor_new, gap_end, a_start, a_end, b_start, b_end, delta,
+                ) {
+                    return true;
+                }
+            }
+
+            let hunk_new_end = hunk
+                .new_start
+                .saturating_add(hunk.new_count.saturating_sub(1));
+            if a_start <= hunk_new_end && a_end >= hunk.new_start {
+                let ctx_idx = hunk
+                    .context_lines
+                    .partition_point(|&(new_no, _)| new_no < a_start);
+                for &(new_no, old_no) in &hunk.context_lines[ctx_idx..] {
+                    if new_no > a_end {
+                        break;
+                    }
+                    if old_no >= b_start && old_no <= b_end {
+                        return true;
+                    }
+                }
+
+                for block in &hunk.edit_blocks {
+                    if let (Some((old_s, old_e)), Some((new_s, new_e))) =
+                        (block.old_range, block.new_range)
+                    {
+                        if new_s <= a_end && new_e >= a_start && old_s <= b_end && old_e >= b_start
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+
+            cursor_new = hunk_new_end.saturating_add(1);
+            delta += i64::from(hunk.old_count) - i64::from(hunk.new_count);
+        }
+
+        unchanged_gap_overlaps(cursor_new, u32::MAX, a_start, a_end, b_start, b_end, delta)
+    }
+}
+
+/// Before/after parsed AST summary and hunk map for a single supported changed file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AstFileDiff {
+    /// Index of this file in [`DiffSet::files`].
+    pub file_index: usize,
+    /// Repository-relative current path of the file.
+    pub path: PathBuf,
+    /// File change status (`Added`, `Modified`, or `Renamed`).
+    pub status: FileStatus,
+    /// Canonical language pack identifier (e.g., `"rust"`, `"csharp"`, `"typescript"`).
+    pub language_id: &'static str,
+    /// Parsed AST summary for the before-file content (`None` for newly added files).
+    pub before: Option<FileAstAnalysis>,
+    /// Parsed AST summary for the after-file content.
+    pub after: FileAstAnalysis,
+    /// Hunk line-span correlation and coordinate mapping.
+    pub hunks: HunkLineMap,
+}
+
+/// Collection of before/after AST summaries produced by [`AstDiffRunner::run`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AstDiffSet {
+    /// Successfully parsed before/after AST summaries in diff file order.
+    pub files: Vec<AstFileDiff>,
+    /// Files skipped gracefully during AST parsing, paired with their [`AstSkipReason`].
+    pub skipped: Vec<(PathBuf, AstSkipReason)>,
+}
+
+impl AstDiffSet {
+    /// Looks up the [`AstFileDiff`] for `path`, if parsed.
+    #[must_use]
+    pub fn file_for_path(&self, path: &Path) -> Option<&AstFileDiff> {
+        self.files.iter().find(|file| file.path == path)
+    }
+
+    /// Returns `true` if the diff modifies or adds any test file or any `@test_fn` scope
+    /// (including inline test modules such as Rust `#[cfg(test)] mod tests`).
+    #[must_use]
+    pub fn diff_modifies_tests(&self, diff: &DiffSet, heuristics: &HeuristicRegistry) -> bool {
+        if diff.files.iter().any(|file| {
+            file.status != FileStatus::Deleted
+                && is_test_file(&file.path, heuristics.language_for_path(&file.path))
+        }) {
+            return true;
+        }
+
+        self.files.iter().any(|ast_file| {
+            ast_file
+                .after
+                .test_functions
+                .iter()
+                .any(|tf| ast_file.hunks.overlaps_added(tf.span))
+                || ast_file.before.as_ref().is_some_and(|before| {
+                    before
+                        .test_functions
+                        .iter()
+                        .any(|tf| ast_file.hunks.overlaps_removed(tf.span))
+                })
+        })
+    }
+}
+
+/// Reusable before/after Tree-sitter AST diff runner backed by a [`LanguageRegistry`].
+#[derive(Debug, Clone, Copy)]
+pub struct AstDiffRunner<'a> {
+    registry: &'a LanguageRegistry,
+    options: AstAnalysisOptions,
+}
+
+impl<'a> AstDiffRunner<'a> {
+    /// Creates an [`AstDiffRunner`] using default [`AstAnalysisOptions`].
+    #[must_use]
+    pub fn new(registry: &'a LanguageRegistry) -> Self {
+        Self {
+            registry,
+            options: AstAnalysisOptions::default(),
+        }
+    }
+
+    /// Creates an [`AstDiffRunner`] with custom [`AstAnalysisOptions`] (such as configured
+    /// duplicate-block `min_lines` and `min_tokens` thresholds).
+    #[must_use]
+    pub const fn with_options(registry: &'a LanguageRegistry, options: AstAnalysisOptions) -> Self {
+        Self { registry, options }
+    }
+
+    /// Parses all supported modified/added files in `diff` once per version (`before`/`after`)
+    /// and returns a shared [`AstDiffSet`].
+    ///
+    /// Unsupported extensions, binary files, deleted files, missing contents, parse failures,
+    /// and files with syntax errors are gracefully recorded in [`AstDiffSet::skipped`] without
+    /// failing the run.
+    #[must_use]
+    pub fn run(&self, diff: &DiffSet) -> AstDiffSet {
+        let mut parsed_files = Vec::new();
+        let mut skipped = Vec::new();
+
+        for (file_index, file) in diff.files.iter().enumerate() {
+            match self.analyze_file(file_index, file) {
+                Ok(ast_file) => parsed_files.push(ast_file),
+                Err(reason) => skipped.push((file.path.clone(), reason)),
+            }
+        }
+
+        AstDiffSet {
+            files: parsed_files,
+            skipped,
+        }
+    }
+
+    fn analyze_file(
+        &self,
+        file_index: usize,
+        file: &FileDiff,
+    ) -> Result<AstFileDiff, AstSkipReason> {
+        match file.status {
+            FileStatus::Binary => return Err(AstSkipReason::BinaryFile),
+            FileStatus::Deleted => return Err(AstSkipReason::DeletedFile),
+            FileStatus::Modified | FileStatus::Renamed if file.hunks.is_empty() => {
+                return Err(AstSkipReason::NoContentChanges);
+            }
+            FileStatus::Added | FileStatus::Modified | FileStatus::Renamed => {}
+        }
+
+        if self.registry.for_path(&file.path).is_none() {
+            return Err(AstSkipReason::UnsupportedLanguage);
+        }
+
+        let after_source = file
+            .after_content_utf8()
+            .ok_or(AstSkipReason::MissingContent)?;
+
+        let after_parsed = self
+            .registry
+            .parse_for_path(&file.path, after_source)
+            .map_err(|_| AstSkipReason::ParseFailed)?
+            .ok_or(AstSkipReason::UnsupportedLanguage)?;
+
+        if after_parsed.has_syntax_errors() {
+            return Err(AstSkipReason::SyntaxErrors);
+        }
+
+        let before = if file.status == FileStatus::Added {
+            None
+        } else if let Some(before_source) = file.before_content_utf8() {
+            let before_path = file.old_path.as_deref().unwrap_or(file.path.as_path());
+            let before_parsed = match self.registry.parse_for_path(before_path, before_source) {
+                Ok(Some(parsed)) => parsed,
+                Ok(None) if before_path != file.path.as_path() => self
+                    .registry
+                    .parse_for_path(&file.path, before_source)
+                    .map_err(|_| AstSkipReason::ParseFailed)?
+                    .ok_or(AstSkipReason::UnsupportedLanguage)?,
+                Ok(None) => return Err(AstSkipReason::UnsupportedLanguage),
+                Err(_) => return Err(AstSkipReason::ParseFailed),
+            };
+
+            if before_parsed.has_syntax_errors() {
+                return Err(AstSkipReason::SyntaxErrors);
+            }
+
+            // Before-trees do not need block fingerprints (duplicates are compared against
+            // after-tree blocks across the diff and modified files).
+            Some(before_parsed.analyze(AstAnalysisOptions {
+                collect_fingerprints: false,
+                ..self.options
+            }))
+        } else {
+            None
+        };
+
+        let language_id = after_parsed.language_id();
+        let after = after_parsed.analyze(self.options);
+        let hunks = HunkLineMap::from_file(file);
+
+        Ok(AstFileDiff {
+            file_index,
+            path: file.path.clone(),
+            status: file.status,
+            language_id,
+            before,
+            after,
+            hunks,
+        })
+    }
+}
+
+fn has_line_in_range(lines: &[(u32, HunkId)], start: u32, end: u32) -> bool {
+    let idx = lines.partition_point(|&(line_no, _)| line_no < start);
+    lines
+        .get(idx)
+        .is_some_and(|&(line_no, _)| line_no >= start && line_no <= end)
+}
+
+fn first_hunk_in_range(lines: &[(u32, HunkId)], start: u32, end: u32) -> Option<HunkId> {
+    let idx = lines.partition_point(|&(line_no, _)| line_no < start);
+    lines
+        .get(idx)
+        .filter(|&&(line_no, _)| line_no >= start && line_no <= end)
+        .map(|(_, id)| id.clone())
+}
+
+fn extend_range(slot: &mut Option<(u32, u32)>, line: u32) {
+    match slot {
+        Some((start, end)) => {
+            *start = (*start).min(line);
+            *end = (*end).max(line);
+        }
+        None => *slot = Some((line, line)),
+    }
+}
+
+fn unchanged_gap_overlaps(
+    gap_start: u32,
+    gap_end: u32,
+    a_start: u32,
+    a_end: u32,
+    b_start: u32,
+    b_end: u32,
+    delta: i64,
+) -> bool {
+    if gap_start > gap_end {
+        return false;
+    }
+    let ov_start = a_start.max(gap_start);
+    let ov_end = a_end.min(gap_end);
+    if ov_start > ov_end {
+        return false;
+    }
+    let old_start = apply_signed_delta(ov_start, delta);
+    let old_end = apply_signed_delta(ov_end, delta).max(old_start);
+    old_start <= b_end && old_end >= b_start
+}
+
+fn apply_signed_delta(line: u32, delta: i64) -> u32 {
+    u32::try_from((i64::from(line) + delta).max(1)).unwrap_or(u32::MAX)
+}

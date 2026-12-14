@@ -54,6 +54,10 @@ pub enum Error {
     /// Failed to discover, parse, validate, or scaffold configuration.
     #[error("{0}")]
     Config(#[from] ConfigError),
+
+    /// Failed to initialize a Tree-sitter language pack or query.
+    #[error("{0}")]
+    Lang(#[from] diffvet_langs::LangError),
 }
 
 /// Convenience result alias using [`Error`].
