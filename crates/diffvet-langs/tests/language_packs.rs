@@ -1459,3 +1459,323 @@ pub fn standalone_test_helper() {}
         assert_eq!(match_fn.cyclomatic, 2);
     }
 }
+
+#[cfg(all(
+    feature = "lang-csharp",
+    feature = "lang-typescript",
+    feature = "lang-rust",
+    feature = "lang-go",
+    feature = "lang-python"
+))]
+mod ast_equivalence_tests {
+    use std::path::Path;
+
+    use diffvet_langs::{HunkAstKind, HunkLineSpan, LanguageRegistry};
+
+    fn try_classify_whole(
+        path: &str,
+        before: &str,
+        after: &str,
+    ) -> Result<HunkAstKind, &'static str> {
+        let registry = LanguageRegistry::shared_defaults().map_err(|_| "shared defaults")?;
+        let before_parsed = registry
+            .parse_for_path(Path::new(path), before)
+            .map_err(|_| "before parse failed")?
+            .ok_or("before pack missing")?;
+        let after_parsed = registry
+            .parse_for_path(Path::new(path), after)
+            .map_err(|_| "after parse failed")?
+            .ok_or("after pack missing")?;
+        let before_lines = u32::try_from(before.lines().count()).unwrap_or(0);
+        let after_lines = u32::try_from(after.lines().count()).unwrap_or(0);
+        let span = HunkLineSpan::from_counts(1, before_lines, 1, after_lines);
+        Ok(before_parsed.classify_hunks_against(&after_parsed, &[span])[0])
+    }
+
+    #[test]
+    fn detects_formatting_only_across_five_languages() {
+        // Rust: multi-line call wrapping with trailing comma is FormattingOnly
+        assert_eq!(
+            try_classify_whole(
+                "src/calc.rs",
+                "fn run(a: i32, b: i32) -> i32 { helper(a, b) }\n",
+                "fn run(\n    a: i32,\n    b: i32,\n) -> i32 {\n    helper(\n        a,\n        b,\n    )\n}\n",
+            )
+            .expect("rust formatting"),
+            HunkAstKind::FormattingOnly
+        );
+
+        // C#: formatting-only
+        assert_eq!(
+            try_classify_whole(
+                "src/App.cs",
+                "using System;\npublic class App { public int Add(int a, int b) { return a + b; } }\n",
+                "using System;\n\npublic class App\n{\n    public int Add(int a, int b)\n    {\n        return a + b;\n    }\n}\n",
+            )
+            .expect("csharp formatting"),
+            HunkAstKind::FormattingOnly
+        );
+
+        // TypeScript: formatting-only
+        assert_eq!(
+            try_classify_whole(
+                "src/app.ts",
+                "import { a, b } from './mod';\nexport function run(x: number, y: number) { return a(x, y); }\n",
+                "import {\n  a,\n  b,\n} from './mod';\n\nexport function run(\n  x: number,\n  y: number,\n) {\n  return a(\n    x,\n    y,\n  );\n}\n",
+            )
+            .expect("ts formatting"),
+            HunkAstKind::FormattingOnly
+        );
+
+        // Go: formatting-only
+        assert_eq!(
+            try_classify_whole(
+                "pkg/app.go",
+                "package app\n\nfunc Run(a int, b int) int { return a + b }\n",
+                "package app\n\nfunc Run(\n\ta int,\n\tb int,\n) int {\n\treturn a + b\n}\n",
+            )
+            .expect("go formatting"),
+            HunkAstKind::FormattingOnly
+        );
+
+        // Python: formatting-only vs semantic dedent bug & 1-tuple trailing comma
+        assert_eq!(
+            try_classify_whole(
+                "app/calc.py",
+                "def run(a, b):\n  return helper(a, b)\n",
+                "def run(\n    a,\n    b,\n):\n    return helper(\n        a,\n        b,\n    )\n",
+            )
+            .expect("py formatting"),
+            HunkAstKind::FormattingOnly
+        );
+        assert_eq!(
+            try_classify_whole(
+                "app/calc.py",
+                "def check(flag):\n    if flag:\n        x = 1\n        return x\n    return 0\n",
+                "def check(flag):\n    if flag:\n        x = 1\n    return x\n    return 0\n",
+            )
+            .expect("py dedent"),
+            HunkAstKind::SemanticChange
+        );
+        assert_eq!(
+            try_classify_whole("app/calc.py", "val = (x,)\n", "val = (x)\n").expect("py tuple"),
+            HunkAstKind::SemanticChange
+        );
+    }
+
+    #[test]
+    fn detects_import_only_and_excludes_reexports_across_five_languages() {
+        // Rust: private `use` reorder/addition is ImportOnly, while `pub use` is SemanticChange
+        assert_eq!(
+            try_classify_whole(
+                "src/calc.rs",
+                "use std::io;\nuse std::fs;\n\nfn run() {}\n",
+                "use std::fs;\nuse std::io;\nuse std::path::Path;\n\nfn run() {}\n",
+            )
+            .expect("rust imports"),
+            HunkAstKind::ImportOnly
+        );
+        assert_eq!(
+            try_classify_whole(
+                "src/calc.rs",
+                "use std::io;\n\nfn run() {}\n",
+                "pub use std::io;\n\nfn run() {}\n",
+            )
+            .expect("rust pub use"),
+            HunkAstKind::SemanticChange
+        );
+
+        // C#: `using` import-only
+        assert_eq!(
+            try_classify_whole(
+                "src/App.cs",
+                "using System;\n\npublic class App {}\n",
+                "using System;\nusing System.Linq;\n\npublic class App {}\n",
+            )
+            .expect("csharp imports"),
+            HunkAstKind::ImportOnly
+        );
+
+        // TypeScript: import-only vs export re-export
+        assert_eq!(
+            try_classify_whole(
+                "src/app.ts",
+                "import { b } from './b';\nimport { a } from './a';\n\nexport const x = 1;\n",
+                "import { a } from './a';\nimport { b } from './b';\nimport { c } from './c';\n\nexport const x = 1;\n",
+            )
+            .expect("ts imports"),
+            HunkAstKind::ImportOnly
+        );
+        assert_eq!(
+            try_classify_whole(
+                "src/app.ts",
+                "import { a } from './a';\n",
+                "export { a } from './a';\n",
+            )
+            .expect("ts reexport"),
+            HunkAstKind::SemanticChange
+        );
+
+        // Go: grouped import-only
+        assert_eq!(
+            try_classify_whole(
+                "pkg/app.go",
+                "package app\n\nimport (\n\t\"fmt\"\n)\n\nfunc Run() {}\n",
+                "package app\n\nimport (\n\t\"fmt\"\n\t\"strings\"\n)\n\nfunc Run() {}\n",
+            )
+            .expect("go imports"),
+            HunkAstKind::ImportOnly
+        );
+
+        // Python: import-only
+        assert_eq!(
+            try_classify_whole(
+                "app/calc.py",
+                "import os\n\ndef run():\n    return 1\n",
+                "import os\nfrom pathlib import Path\n\ndef run():\n    return 1\n",
+            )
+            .expect("py imports"),
+            HunkAstKind::ImportOnly
+        );
+    }
+
+    #[test]
+    fn distinguishes_per_hunk_import_formatting_and_logic_in_same_file() {
+        let before = "\
+use std::io;
+
+fn keep_me() -> i32 {
+    helper(1, 2)
+}
+
+fn core_logic(x: i32) -> i32 {
+    x + 1
+}
+";
+        let after = "\
+use std::fs;
+use std::io;
+
+fn keep_me() -> i32 {
+    helper(
+        1,
+        2,
+    )
+}
+
+fn core_logic(x: i32) -> i32 {
+    x + 2
+}
+";
+        let registry = LanguageRegistry::shared_defaults().expect("shared defaults");
+        let before_parsed = registry
+            .parse_for_path(Path::new("src/mixed.rs"), before)
+            .unwrap()
+            .unwrap();
+        let after_parsed = registry
+            .parse_for_path(Path::new("src/mixed.rs"), after)
+            .unwrap()
+            .unwrap();
+
+        let hunks = [
+            // Hunk 0: import addition
+            HunkLineSpan::from_counts(1, 2, 1, 3),
+            // Hunk 1: call reformatting inside `keep_me`
+            HunkLineSpan::from_counts(3, 3, 4, 6),
+            // Hunk 2: logic change `x + 1` -> `x + 2`
+            HunkLineSpan::from_counts(7, 3, 11, 3),
+        ];
+
+        let kinds = before_parsed.classify_hunks_against(&after_parsed, &hunks);
+        assert_eq!(
+            kinds,
+            vec![
+                HunkAstKind::ImportOnly,
+                HunkAstKind::FormattingOnly,
+                HunkAstKind::SemanticChange,
+            ]
+        );
+    }
+
+    #[test]
+    fn symbol_visibility_header_span_excludes_function_body() {
+        let src = "\
+pub fn process(
+    amount: i32,
+) -> i32 {
+    let doubled = amount * 2;
+    doubled + 1
+}
+";
+        let registry = LanguageRegistry::shared_defaults().expect("shared defaults");
+        let parsed = registry
+            .parse_for_path(Path::new("src/api.rs"), src)
+            .unwrap()
+            .unwrap();
+        let vis = parsed.symbol_visibilities();
+        let sym = vis.iter().find(|s| s.name == "process").expect("process");
+        assert_eq!(sym.span.start_line, 1);
+        assert_eq!(sym.span.end_line, 6);
+        assert_eq!(sym.header_span.start_line, 1);
+        assert_eq!(sym.header_span.end_line, 3);
+    }
+
+    #[test]
+    fn nested_function_local_imports_and_csharp_struct_bodies_handled_accurately() {
+        // Python conditional/function-local import MUST remain SemanticChange (not ImportOnly)
+        assert_eq!(
+            try_classify_whole(
+                "app/debug.py",
+                "def run(flag):\n    if flag:\n        return 1\n    return 0\n",
+                "def run(flag):\n    if flag:\n        import pdb\n        return 1\n    return 0\n",
+            )
+            .expect("py nested import"),
+            HunkAstKind::SemanticChange
+        );
+
+        // Rust function-local `use` MUST remain SemanticChange
+        assert_eq!(
+            try_classify_whole(
+                "src/local.rs",
+                "fn run() {\n    let x = 1;\n}\n",
+                "fn run() {\n    use std::io;\n    let x = 1;\n}\n",
+            )
+            .expect("rust local use"),
+            HunkAstKind::SemanticChange
+        );
+
+        // C# `public struct` and `public record` header spans exclude method bodies while
+        // preserving positional record parameters in `header_span`.
+        let cs_src = "\
+public record User(int Id, string Name)
+{
+    public int Score(int x)
+    {
+        return x + 1;
+    }
+}
+public struct Point
+{
+    public int Move(int dx)
+    {
+        return dx + 1;
+    }
+}
+";
+        let registry = LanguageRegistry::shared_defaults().expect("shared defaults");
+        let parsed = registry
+            .parse_for_path(Path::new("src/Types.cs"), cs_src)
+            .expect("parse ok")
+            .expect("csharp pack");
+        let vis = parsed.symbol_visibilities();
+        let user = vis.iter().find(|s| s.name == "User").expect("User record");
+        assert_eq!(user.header_span.start_line, 1);
+        assert_eq!(user.header_span.end_line, 1);
+        let point = vis
+            .iter()
+            .find(|s| s.name == "Point")
+            .expect("Point struct");
+        assert_eq!(point.header_span.start_line, 8);
+        assert_eq!(point.header_span.end_line, 8);
+    }
+}

@@ -38,6 +38,7 @@ impl LanguageSupport for GoLanguage {
             visibility_model: VisibilityModel::UppercaseIdentifier,
             broad_catch_types: &[],
             noop_statement_kinds: &["empty_statement"],
+            import_node_kinds: &["import_declaration"],
             has_cfg_test_modules: false,
         }
     }

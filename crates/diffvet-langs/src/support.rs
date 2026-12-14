@@ -76,6 +76,9 @@ pub struct LanguageSemantics {
     pub broad_catch_types: &'static [&'static str],
     /// Grammar node kinds representing no-op statements inside catch/error handler bodies.
     pub noop_statement_kinds: &'static [&'static str],
+    /// Grammar node kinds representing module/namespace import declarations
+    /// (e.g., `use_declaration`, `import_statement`, `using_directive`).
+    pub import_node_kinds: &'static [&'static str],
     /// Whether this language supports inline test-only module attributes (e.g., Rust `#[cfg(test)]`).
     pub has_cfg_test_modules: bool,
 }
@@ -89,6 +92,14 @@ impl Default for LanguageSemantics {
             },
             broad_catch_types: &["Exception", "Error", "Throwable", "BaseException"],
             noop_statement_kinds: &["empty_statement", "pass_statement", "ellipsis"],
+            import_node_kinds: &[
+                "import_statement",
+                "import_from_statement",
+                "import_declaration",
+                "import_alias",
+                "using_directive",
+                "use_declaration",
+            ],
             has_cfg_test_modules: false,
         }
     }

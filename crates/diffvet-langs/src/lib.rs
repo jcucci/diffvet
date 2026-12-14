@@ -5,6 +5,7 @@
 
 pub mod analysis;
 pub mod ast;
+pub mod diff;
 pub mod error;
 pub mod packs;
 pub mod queries;
@@ -17,6 +18,7 @@ pub use ast::{
     DEFAULT_FINGERPRINT_MIN_LINES, DEFAULT_FINGERPRINT_MIN_TOKENS, FileAstAnalysis,
     FunctionMetrics, SymbolVisibility, TestFunctionInfo,
 };
+pub use diff::{HunkAstKind, HunkLineSpan};
 pub use error::{LangError, Result};
 pub use queries::{CaptureKind, QueryPack, SymbolKind};
 pub use registry::LanguageRegistry;

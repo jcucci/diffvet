@@ -5,10 +5,16 @@
 //! mechanical churn classifiers, risk-lane ordering, checkpoints, layered TOML
 //! configuration, and the AIDLC prompt compiler.
 
+pub mod analysis;
 pub mod config;
 pub mod diff;
 pub mod error;
 pub mod rules;
+
+pub use analysis::{
+    AnalysisReport, FileAnalysis, FlagReason, HunkAnalysis, MechanicalReason, ReviewBudget,
+    ReviewLane, build_analysis_report,
+};
 
 pub use config::{
     AidlcConfig, AnsiColor, CliOverrides, ColorSpec, Config, ConfigError, ConfigLoadOptions,

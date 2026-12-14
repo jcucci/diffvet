@@ -20,6 +20,7 @@ use std::path::{Path, PathBuf};
 use diffvet_langs::{AstAnalysisOptions, LanguageRegistry};
 use serde::Serialize;
 
+use crate::analysis::{AnalysisReport, build_analysis_report};
 use crate::config::glob::{GlobSet, matches_any_glob};
 use crate::config::rules::{DEFAULT_DUPLICATE_MIN_LINES, DEFAULT_DUPLICATE_MIN_TOKENS};
 use crate::config::{Config, RuleConfig, RuleId, RuleSeverity, RuleThresholds};
@@ -427,8 +428,26 @@ impl RuleEngine {
     /// `(path, line_start, line_end, severity desc, rule_id, title)`.
     #[must_use]
     pub fn analyze(&self, diff: &DiffSet, config: &Config) -> Vec<Finding> {
+        self.run_rules(diff, config, false).0
+    }
+
+    /// Runs a complete single-pass analysis of `diff` using `config`, combining all enabled
+    /// Tier 1 & Tier 2 smell rules with mechanical churn classification, risk-based review
+    /// lanes (`Flagged`, `CoreLogic`, `Mechanical`), and [`crate::ReviewBudget`] summary metrics.
+    #[must_use]
+    pub fn analyze_report(&self, diff: &DiffSet, config: &Config) -> AnalysisReport {
+        let (findings, ast_diff) = self.run_rules(diff, config, true);
+        build_analysis_report(diff, config, findings, ast_diff.as_ref(), &self.heuristics)
+    }
+
+    fn run_rules(
+        &self,
+        diff: &DiffSet,
+        config: &Config,
+        force_ast: bool,
+    ) -> (Vec<Finding>, Option<AstDiffSet>) {
         let mut compiled_ignores = BTreeMap::new();
-        let mut needs_ast = false;
+        let mut needs_ast = force_ast;
         let mut needs_fingerprints = false;
 
         for rule in &self.rules {
@@ -450,7 +469,7 @@ impl RuleEngine {
             }
         }
 
-        let ast_diff = if needs_ast {
+        let ast_diff = if needs_ast && !diff.is_empty() {
             let registry = self
                 .custom_languages
                 .as_ref()
@@ -513,6 +532,6 @@ impl RuleEngine {
                 .then_with(|| a.title.cmp(&b.title))
         });
 
-        findings
+        (findings, ast_diff)
     }
 }

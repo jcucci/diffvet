@@ -18,6 +18,7 @@ crates/diffvet-langs/
 ├── src/
 │   ├── analysis.rs             # ParsedFile, TextSpan, SemanticCapture, EnclosingSymbol
 │   ├── ast.rs                  # Tier 2 AST extraction (tests, catches, visibility, metrics, fingerprints)
+│   ├── diff.rs                 # Before/after AST equivalence (formatting-only & import-only classification)
 │   ├── error.rs                # LangError (thiserror)
 │   ├── queries.rs              # CaptureKind, SymbolKind, QueryPack
 │   ├── registry.rs             # LanguageRegistry (precompiled query cache & path lookup)
@@ -180,13 +181,14 @@ Example (`queries/ruby/symbols.scm`):
                },
                broad_catch_types: &["StandardError", "Exception"],
                noop_statement_kinds: &["empty_statement"],
+               import_node_kinds: &[],
                has_cfg_test_modules: false,
            }
        }
    }
    ```
 
-   > **Tier 2 automatic wiring:** All five Tier 2 AST smell rules in `diffvet-core` (`test.assertion-drop`, `err.swallowed-catch`, `api.visibility-widened`, `code.complexity-spike`, `code.duplicate-block`) consume `ParsedFile::analyze(...)` driven strictly by your `.scm` queries and [`LanguageSemantics`](../crates/diffvet-langs/src/support.rs). Implementing `semantics(&self)` is optional (defaults cover standard modifier-based languages) and unlocks Tier 2 rules automatically with zero changes to `diffvet-core`.
+   > **Tier 2 & mechanical classifier automatic wiring:** All five Tier 2 AST smell rules (`test.assertion-drop`, `err.swallowed-catch`, `api.visibility-widened`, `code.complexity-spike`, `code.duplicate-block`), public API lane detection, and formatting-only / import-only mechanical classifiers in `diffvet-core` consume `ParsedFile::analyze(...)` and `ParsedFile::classify_hunks_against(...)` driven strictly by your `.scm` queries and [`LanguageSemantics`](../crates/diffvet-langs/src/support.rs) (including `import_node_kinds`). Implementing `semantics(&self)` is optional (defaults cover standard modifier-based languages and common import node kinds) and unlocks Tier 2 rules and AST mechanical classifiers automatically with zero changes to `diffvet-core`.
 
    > **Multi-dialect grammars:** If a language ships separate grammars by extension (like TypeScript's `LANGUAGE_TYPESCRIPT` and `LANGUAGE_TSX`), override both `language_for_path(&self, path: &Path)` and `all_languages(&self)` so `LanguageRegistry` precompiles and validates the `.scm` queries against every dialect. See [`crates/diffvet-langs/src/packs/typescript.rs`](../crates/diffvet-langs/src/packs/typescript.rs) for a complete example.
 

@@ -41,6 +41,7 @@ impl LanguageSupport for RustLanguage {
             },
             broad_catch_types: &[],
             noop_statement_kinds: &["empty_statement"],
+            import_node_kinds: &["use_declaration"],
             has_cfg_test_modules: true,
         }
     }

@@ -70,6 +70,7 @@ impl LanguageSupport for TypeScriptLanguage {
             visibility_model: VisibilityModel::ExportAndMemberModifiers,
             broad_catch_types: &["Error", "unknown", "any"],
             noop_statement_kinds: &["empty_statement"],
+            import_node_kinds: &["import_statement", "import_alias"],
             has_cfg_test_modules: false,
         }
     }

@@ -38,6 +38,11 @@ impl LanguageSupport for PythonLanguage {
             visibility_model: VisibilityModel::LeadingUnderscorePrivate,
             broad_catch_types: &["Exception", "BaseException"],
             noop_statement_kinds: &["pass_statement", "ellipsis"],
+            import_node_kinds: &[
+                "import_statement",
+                "import_from_statement",
+                "future_import_statement",
+            ],
             has_cfg_test_modules: false,
         }
     }

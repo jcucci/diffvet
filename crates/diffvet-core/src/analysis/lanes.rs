@@ -1,0 +1,765 @@
+//! Risk-based review lane bucketing, ordering, and [`ReviewBudget`] calculation.
+
+use std::cmp::Reverse;
+use std::collections::{HashMap, HashSet};
+use std::path::Path;
+
+use diffvet_langs::VisibilityLevel;
+
+use crate::config::{Config, RuleId, RuleSeverity};
+use crate::diff::{DiffLineKind, DiffSet, FileDiff, Hunk, HunkId};
+use crate::rules::helpers::{
+    contains_word, hunk_header_looks_like_rust_tests, hunk_line_starts_cfg_test_mod,
+    is_rust_test_line, is_test_file, rust_cfg_test_start_line, single_quote_mode,
+    split_line_code_and_comments,
+};
+use crate::rules::tier1::is_sensitive_env_file;
+use crate::rules::tier2::match_symbols;
+use crate::rules::{AstDiffSet, AstFileDiff, Finding, HeuristicRegistry};
+
+use super::mechanical::{FileMechanicalState, MechanicalClassifier};
+use super::{AnalysisReport, FileAnalysis, FlagReason, HunkAnalysis, ReviewBudget, ReviewLane};
+
+/// Classifies every [`FileDiff`] and [`Hunk`] in `diff` into [`ReviewLane`] buckets,
+/// orders files by review risk and module proximity, and computes [`ReviewBudget`] metrics.
+#[must_use]
+pub fn build_analysis_report(
+    diff: &DiffSet,
+    config: &Config,
+    findings: Vec<Finding>,
+    ast: Option<&AstDiffSet>,
+    heuristics: &HeuristicRegistry,
+) -> AnalysisReport {
+    let mechanical = MechanicalClassifier::new(&config.mechanical);
+
+    // Index findings by file path and by hunk ID in a single O(F) pass.
+    let mut file_findings: HashMap<&Path, Vec<usize>> = HashMap::new();
+    let mut hunk_findings: HashMap<&HunkId, Vec<usize>> = HashMap::new();
+    for (idx, finding) in findings.iter().enumerate() {
+        file_findings
+            .entry(finding.path.as_path())
+            .or_default()
+            .push(idx);
+        if let Some(hunk_id) = &finding.hunk_id {
+            hunk_findings.entry(hunk_id).or_default().push(idx);
+        }
+    }
+
+    // Index AST files by `file_index` in a single O(F) pass.
+    let ast_by_index: HashMap<usize, &AstFileDiff> = ast
+        .map(|set| set.files.iter().map(|af| (af.file_index, af)).collect())
+        .unwrap_or_default();
+
+    let mut files = Vec::with_capacity(diff.files.len());
+    for (file_index, file) in diff.files.iter().enumerate() {
+        let ast_file = ast_by_index.get(&file_index).copied();
+        let file_finding_indices = file_findings
+            .get(file.path.as_path())
+            .cloned()
+            .unwrap_or_default();
+
+        let analysis = classify_file(
+            file_index,
+            file,
+            &diff.files,
+            &findings,
+            file_finding_indices,
+            &hunk_findings,
+            ast_file,
+            heuristics,
+            &mechanical,
+        );
+        files.push(analysis);
+    }
+
+    sort_files_by_review_priority(&mut files);
+    let budget = compute_review_budget(&files, &findings);
+
+    AnalysisReport {
+        source_label: diff.source_label.clone(),
+        findings,
+        files,
+        budget,
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Internal file classification pass receives pre-indexed findings, AST, and classifiers without allocating a wrapper struct"
+)]
+fn classify_file(
+    file_index: usize,
+    file: &FileDiff,
+    all_files: &[FileDiff],
+    findings: &[Finding],
+    file_finding_indices: Vec<usize>,
+    hunk_findings: &HashMap<&HunkId, Vec<usize>>,
+    ast_file: Option<&AstFileDiff>,
+    heuristics: &HeuristicRegistry,
+    mechanical: &MechanicalClassifier,
+) -> FileAnalysis {
+    let profile = heuristics.language_for_path(&file.path);
+    let file_is_test = is_test_file(&file.path, profile);
+    let file_is_security = is_security_sensitive_file(&file.path);
+    let file_mechanical_state = mechanical.prepare_file(file, all_files, heuristics);
+    let file_mechanical = file_mechanical_state.file_level();
+    let cfg_test_start = if file_is_test {
+        None
+    } else {
+        rust_cfg_test_start_line(file, profile)
+    };
+
+    let public_api_hunks = if file_is_test {
+        HashSet::new()
+    } else {
+        ast_file.map_or_else(HashSet::new, |af| {
+            collect_public_api_hunks(file, af, profile)
+        })
+    };
+
+    // File-level findings without a specific HunkId promote the entire file and its hunks so
+    // `FileAnalysis.lane`, `HunkAnalysis.lane`, `ReviewBudget`, and `review_queue()` stay aligned.
+    let unanchored_file_flag_reasons =
+        collect_unanchored_file_flag_reasons(file_is_security, findings, &file_finding_indices);
+
+    let hunk_ctx = HunkClassificationContext {
+        findings,
+        profile,
+        file_is_test,
+        file_mechanical_state: &file_mechanical_state,
+        unanchored_flag_reasons: &unanchored_file_flag_reasons,
+        cfg_test_start,
+        ast_file,
+        public_api_hunks: &public_api_hunks,
+    };
+
+    let mut hunks = Vec::with_capacity(file.hunks.len());
+    for (hunk_index, hunk) in file.hunks.iter().enumerate() {
+        let finding_indices = hunk_findings.get(&hunk.id).cloned().unwrap_or_default();
+        hunks.push(classify_hunk(hunk_index, hunk, finding_indices, &hunk_ctx));
+    }
+
+    // Aggregate file-level lane, flag reasons, and primary mechanical reason.
+    let mut file_flag_reasons = unanchored_file_flag_reasons;
+    for hunk in &hunks {
+        for &reason in &hunk.flag_reasons {
+            push_unique(&mut file_flag_reasons, reason);
+        }
+    }
+
+    // Handle 0-hunk files (e.g., binary files, pure renames, newly added empty files).
+    if hunks.is_empty() && file_flag_reasons.is_empty() && file_mechanical.is_none() && file_is_test
+    {
+        push_unique(&mut file_flag_reasons, FlagReason::TestModification);
+    }
+
+    file_flag_reasons.sort_unstable();
+
+    let lane = if !file_flag_reasons.is_empty() {
+        ReviewLane::Flagged
+    } else if !hunks.is_empty() {
+        // Highest-priority lane among hunks (`Flagged < CoreLogic < Mechanical`).
+        hunks
+            .iter()
+            .map(|h| h.lane)
+            .min()
+            .unwrap_or(ReviewLane::CoreLogic)
+    } else if file_mechanical.is_some() {
+        ReviewLane::Mechanical
+    } else {
+        ReviewLane::CoreLogic
+    };
+
+    let mechanical_reason = file_mechanical.or_else(|| {
+        if !hunks.is_empty() && hunks.iter().all(|h| h.mechanical_reason.is_some()) {
+            hunks.iter().filter_map(|h| h.mechanical_reason).min()
+        } else {
+            None
+        }
+    });
+
+    let max_severity = max_severity_for_indices(findings, &file_finding_indices);
+
+    FileAnalysis {
+        file_index,
+        path: file.path.clone(),
+        old_path: file.old_path.clone(),
+        status: file.status,
+        lane,
+        flag_reasons: file_flag_reasons,
+        mechanical_reason,
+        finding_indices: file_finding_indices,
+        max_severity,
+        additions: file.additions(),
+        deletions: file.deletions(),
+        hunks,
+    }
+}
+
+fn collect_unanchored_file_flag_reasons(
+    file_is_security: bool,
+    findings: &[Finding],
+    file_finding_indices: &[usize],
+) -> Vec<FlagReason> {
+    let mut reasons = Vec::new();
+    if file_is_security {
+        push_unique(&mut reasons, FlagReason::SecurityTouch);
+    }
+    for &idx in file_finding_indices {
+        let Some(finding) = findings.get(idx) else {
+            continue;
+        };
+        if finding.hunk_id.is_some() {
+            continue;
+        }
+        push_unique(&mut reasons, FlagReason::SmellFinding);
+        if finding.rule_id == RuleId::SecEnvOrSecret {
+            push_unique(&mut reasons, FlagReason::SecurityTouch);
+        }
+        if finding.rule_id == RuleId::ApiVisibilityWidened {
+            push_unique(&mut reasons, FlagReason::PublicApiChange);
+        }
+    }
+    reasons
+}
+
+struct HunkClassificationContext<'a> {
+    findings: &'a [Finding],
+    profile: Option<&'a crate::rules::LanguageHeuristics>,
+    file_is_test: bool,
+    file_mechanical_state: &'a FileMechanicalState,
+    unanchored_flag_reasons: &'a [FlagReason],
+    cfg_test_start: Option<u32>,
+    ast_file: Option<&'a AstFileDiff>,
+    public_api_hunks: &'a HashSet<HunkId>,
+}
+
+fn classify_hunk(
+    hunk_index: usize,
+    hunk: &Hunk,
+    finding_indices: Vec<usize>,
+    ctx: &HunkClassificationContext<'_>,
+) -> HunkAnalysis {
+    let max_severity = max_severity_for_indices(ctx.findings, &finding_indices);
+    let mechanical_reason = ctx.file_mechanical_state.classify_hunk(hunk, ctx.ast_file);
+
+    let mut flag_reasons = ctx.unanchored_flag_reasons.to_vec();
+    if !finding_indices.is_empty() {
+        push_unique(&mut flag_reasons, FlagReason::SmellFinding);
+    }
+    for &idx in &finding_indices {
+        if let Some(finding) = ctx.findings.get(idx) {
+            if finding.rule_id == RuleId::SecEnvOrSecret {
+                push_unique(&mut flag_reasons, FlagReason::SecurityTouch);
+            }
+            if finding.rule_id == RuleId::ApiVisibilityWidened {
+                push_unique(&mut flag_reasons, FlagReason::PublicApiChange);
+            }
+        }
+    }
+
+    // Substantive (non-mechanical) test modifications and public API changes promote to Flagged.
+    // Purely mechanical hunks (e.g., formatting-only, import-only, or generated snapshots) stay
+    // Mechanical unless overridden by an active smell finding or security touch.
+    if mechanical_reason.is_none() {
+        if ctx.file_is_test
+            || hunk_touches_inline_test(hunk, ctx.profile, ctx.cfg_test_start, ctx.ast_file)
+        {
+            push_unique(&mut flag_reasons, FlagReason::TestModification);
+        }
+        if ctx.public_api_hunks.contains(&hunk.id) {
+            push_unique(&mut flag_reasons, FlagReason::PublicApiChange);
+        }
+    }
+
+    flag_reasons.sort_unstable();
+    let lane = if !flag_reasons.is_empty() {
+        ReviewLane::Flagged
+    } else if mechanical_reason.is_some() {
+        ReviewLane::Mechanical
+    } else {
+        ReviewLane::CoreLogic
+    };
+
+    HunkAnalysis {
+        hunk_index,
+        hunk_id: hunk.id.clone(),
+        lane,
+        flag_reasons,
+        mechanical_reason,
+        finding_indices,
+        max_severity,
+        additions: hunk.additions(),
+        deletions: hunk.deletions(),
+    }
+}
+
+/// Returns the set of [`HunkId`]s in `file` that introduce, remove, widen/narrow, or alter
+/// the signature/header of a public API symbol (excluding test scopes and body-only edits).
+fn collect_public_api_hunks(
+    file: &FileDiff,
+    ast_file: &AstFileDiff,
+    profile: Option<&crate::rules::LanguageHeuristics>,
+) -> HashSet<HunkId> {
+    let mut flagged = HashSet::new();
+    let after_syms = &ast_file.after.symbol_visibilities;
+
+    let Some(before) = &ast_file.before else {
+        // Newly added production file: any newly introduced public symbol marks its overlapping hunks.
+        for sym in after_syms {
+            if sym.visibility == VisibilityLevel::Public && !sym.in_test_scope && !sym.has_errors {
+                ast_file
+                    .hunks
+                    .collect_hunks_overlapping_added(sym.header_span, &mut flagged);
+            }
+        }
+        return flagged;
+    };
+
+    let before_syms = &before.symbol_visibilities;
+    let pairs = match_symbols(ast_file, before_syms, after_syms);
+    let mut matched_before = vec![false; before_syms.len()];
+    let mut matched_after = vec![false; after_syms.len()];
+
+    for (b_idx, a_idx) in pairs {
+        matched_before[b_idx] = true;
+        matched_after[a_idx] = true;
+
+        let before_sym = &before_syms[b_idx];
+        let after_sym = &after_syms[a_idx];
+        if before_sym.has_errors
+            || after_sym.has_errors
+            || (before_sym.in_test_scope && after_sym.in_test_scope)
+        {
+            continue;
+        }
+
+        let involves_public = before_sym.visibility == VisibilityLevel::Public
+            || after_sym.visibility == VisibilityLevel::Public;
+        if !involves_public {
+            continue;
+        }
+
+        let visibility_changed = before_sym.visibility != after_sym.visibility;
+        let header_modified = ast_file.hunks.overlaps_added(after_sym.header_span)
+            || ast_file.hunks.overlaps_removed(before_sym.header_span);
+
+        if visibility_changed || header_modified {
+            ast_file
+                .hunks
+                .collect_hunks_overlapping_added(after_sym.header_span, &mut flagged);
+            ast_file
+                .hunks
+                .collect_hunks_overlapping_removed(before_sym.header_span, &mut flagged);
+            if visibility_changed && !header_modified {
+                // Separate-statement visibility change (e.g., TypeScript `export { foo };` in
+                // another hunk): anchor to the export hunk first so a simultaneous body edit
+                // on `foo` does not steal the flag from the export statement.
+                let matched_export =
+                    mark_hunks_exporting_symbol(file, &after_sym.name, profile, &mut flagged);
+                if !matched_export {
+                    if let Some(id) = ast_file
+                        .hunks
+                        .hunk_for_change(Some(before_sym.span), after_sym.span)
+                    {
+                        flagged.insert(id);
+                    }
+                }
+            }
+        }
+    }
+
+    for (idx, sym) in after_syms.iter().enumerate() {
+        if !matched_after[idx]
+            && sym.visibility == VisibilityLevel::Public
+            && !sym.in_test_scope
+            && !sym.has_errors
+        {
+            ast_file
+                .hunks
+                .collect_hunks_overlapping_added(sym.header_span, &mut flagged);
+        }
+    }
+
+    for (idx, sym) in before_syms.iter().enumerate() {
+        if !matched_before[idx]
+            && sym.visibility == VisibilityLevel::Public
+            && !sym.in_test_scope
+            && !sym.has_errors
+        {
+            ast_file
+                .hunks
+                .collect_hunks_overlapping_removed(sym.header_span, &mut flagged);
+        }
+    }
+
+    flagged
+}
+
+fn mark_hunks_exporting_symbol(
+    file: &FileDiff,
+    symbol_name: &str,
+    profile: Option<&crate::rules::LanguageHeuristics>,
+    out: &mut HashSet<HunkId>,
+) -> bool {
+    let quote_mode = single_quote_mode(profile);
+    let mut fallback_hunks = Vec::new();
+    let mut matched_export_hunk = false;
+
+    for hunk in &file.hunks {
+        let mut saw_export_keyword = false;
+        let mut saw_symbol_in_code = false;
+
+        for line in &hunk.lines {
+            if line.kind == DiffLineKind::Context {
+                continue;
+            }
+            let code = split_line_code_and_comments(&line.content, quote_mode).code;
+            if contains_word(code.as_ref(), "export") || contains_word(code.as_ref(), "pub") {
+                saw_export_keyword = true;
+            }
+            if contains_word(code.as_ref(), symbol_name) {
+                saw_symbol_in_code = true;
+            }
+        }
+
+        if saw_symbol_in_code && saw_export_keyword {
+            out.insert(hunk.id.clone());
+            matched_export_hunk = true;
+        } else if saw_symbol_in_code {
+            fallback_hunks.push(hunk.id.clone());
+        }
+    }
+
+    if matched_export_hunk {
+        return true;
+    }
+
+    if !fallback_hunks.is_empty() {
+        for id in fallback_hunks {
+            out.insert(id);
+        }
+        return true;
+    }
+
+    false
+}
+
+fn hunk_touches_inline_test(
+    hunk: &Hunk,
+    profile: Option<&crate::rules::LanguageHeuristics>,
+    cfg_test_start: Option<u32>,
+    ast_file: Option<&AstFileDiff>,
+) -> bool {
+    if let Some(af) = ast_file {
+        let touches_after_test = af.after.test_functions.iter().any(|tf| {
+            hunk.lines.iter().any(|line| {
+                line.kind == DiffLineKind::Added
+                    && line
+                        .new_line_no
+                        .is_some_and(|ln| ln >= tf.span.start_line && ln <= tf.span.end_line)
+            })
+        });
+        if touches_after_test {
+            return true;
+        }
+        let touches_before_test = af.before.as_ref().is_some_and(|before| {
+            before.test_functions.iter().any(|tf| {
+                hunk.lines.iter().any(|line| {
+                    line.kind == DiffLineKind::Removed
+                        && line
+                            .old_line_no
+                            .is_some_and(|ln| ln >= tf.span.start_line && ln <= tf.span.end_line)
+                })
+            })
+        });
+        if touches_before_test {
+            return true;
+        }
+    }
+
+    if hunk_header_looks_like_rust_tests(profile, hunk) {
+        return true;
+    }
+
+    let mut saw_cfg_test = false;
+    for (idx, line) in hunk.lines.iter().enumerate() {
+        if line.kind != DiffLineKind::Removed && hunk_line_starts_cfg_test_mod(profile, hunk, idx) {
+            saw_cfg_test = true;
+        }
+        if line.kind != DiffLineKind::Context
+            && is_rust_test_line(
+                profile,
+                hunk,
+                cfg_test_start,
+                line.new_line_no,
+                saw_cfg_test,
+            )
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Returns `true` when `path` is a sensitive environment, private key, or credential file.
+#[must_use]
+fn is_security_sensitive_file(path: &Path) -> bool {
+    const SENSITIVE_FILENAMES: &[&str] = &[
+        "id_rsa",
+        "id_ed25519",
+        "id_ecdsa",
+        "id_dsa",
+        ".npmrc",
+        ".pypirc",
+        ".netrc",
+        ".htpasswd",
+        "secrets.yml",
+        "secrets.yaml",
+        "secrets.json",
+        "secrets.toml",
+        "credentials.json",
+        "service-account.json",
+        "master.key",
+    ];
+    const SENSITIVE_EXTENSIONS: &[&str] =
+        &["pem", "key", "p12", "pfx", "jks", "keystore", "kdbx", "p8"];
+
+    if is_sensitive_env_file(path) {
+        return true;
+    }
+
+    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+        let lower = name.to_ascii_lowercase();
+        if SENSITIVE_FILENAMES.contains(&lower.as_str()) {
+            return true;
+        }
+    }
+
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| SENSITIVE_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()))
+}
+
+fn max_severity_for_indices(findings: &[Finding], indices: &[usize]) -> Option<RuleSeverity> {
+    indices
+        .iter()
+        .filter_map(|&idx| findings.get(idx).map(|f| f.severity))
+        .max()
+}
+
+fn push_unique<T: PartialEq>(vec: &mut Vec<T>, item: T) {
+    if !vec.contains(&item) {
+        vec.push(item);
+    }
+}
+
+/// Orders files across lanes (`Flagged` -> `CoreLogic` -> `Mechanical`), and within each lane:
+/// - `Flagged`: highest finding severity desc -> highest-priority flag reason -> finding count desc -> module proximity
+/// - `CoreLogic`: module/directory proximity (directory segments, module entrypoints first, stem, filename)
+/// - `Mechanical`: grouped by [`MechanicalReason`], then module/directory proximity
+fn sort_files_by_review_priority(files: &mut Vec<FileAnalysis>) {
+    let mut keyed: Vec<(FileAnalysis, ModuleProximityKey)> = files
+        .drain(..)
+        .map(|file| {
+            let key = module_proximity_key(&file.path);
+            (file, key)
+        })
+        .collect();
+
+    keyed.sort_by(|(a, a_key), (b, b_key)| {
+        a.lane.cmp(&b.lane).then_with(|| match a.lane {
+            ReviewLane::Flagged => Reverse(a.max_severity)
+                .cmp(&Reverse(b.max_severity))
+                .then_with(|| a.flag_reasons.first().cmp(&b.flag_reasons.first()))
+                .then_with(|| {
+                    Reverse(a.finding_indices.len()).cmp(&Reverse(b.finding_indices.len()))
+                })
+                .then_with(|| a_key.cmp(b_key)),
+            ReviewLane::CoreLogic => a_key.cmp(b_key),
+            ReviewLane::Mechanical => a
+                .mechanical_reason
+                .cmp(&b.mechanical_reason)
+                .then_with(|| a_key.cmp(b_key)),
+        })
+    });
+
+    files.extend(keyed.into_iter().map(|(file, _)| file));
+}
+
+/// Deterministic sort key grouping files cleanly by module/directory proximity, placing
+/// module entrypoints (`mod.rs`, `lib.rs`, `index.ts`, `__init__.py`, etc.) first within
+/// their directory and keeping sibling files with shared primary stems adjacent.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct ModuleProximityKey {
+    dir_segments: Vec<String>,
+    is_not_entrypoint: bool,
+    primary_stem: String,
+    file_name: String,
+    full_path: String,
+}
+
+fn module_proximity_key(path: &Path) -> ModuleProximityKey {
+    let dir_segments: Vec<String> = path
+        .parent()
+        .map(|parent| {
+            parent
+                .components()
+                .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+                .filter(|seg| !seg.is_empty() && seg != ".")
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let file_name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_ascii_lowercase())
+        .unwrap_or_default();
+
+    let is_entrypoint = matches!(
+        file_name.as_str(),
+        "mod.rs"
+            | "lib.rs"
+            | "main.rs"
+            | "index.ts"
+            | "index.tsx"
+            | "index.js"
+            | "index.jsx"
+            | "__init__.py"
+            | "program.cs"
+            | "doc.go"
+    );
+
+    let primary_stem = file_name
+        .split('.')
+        .next()
+        .unwrap_or(file_name.as_str())
+        .to_owned();
+
+    ModuleProximityKey {
+        dir_segments,
+        is_not_entrypoint: !is_entrypoint,
+        primary_stem,
+        file_name,
+        full_path: path.to_string_lossy().replace('\\', "/"),
+    }
+}
+
+fn compute_review_budget(files: &[FileAnalysis], findings: &[Finding]) -> ReviewBudget {
+    let total_files = files.len();
+    let mut flagged_files = 0usize;
+    let mut core_logic_files = 0usize;
+    let mut mechanical_files = 0usize;
+
+    let mut lines_added = 0usize;
+    let mut lines_removed = 0usize;
+    let mut flagged_loc = 0usize;
+    let mut core_logic_loc = 0usize;
+    let mut mechanical_loc = 0usize;
+
+    let mut flagged_hunks = 0usize;
+    let mut core_logic_hunks = 0usize;
+    let mut mechanical_hunks = 0usize;
+
+    for file in files {
+        match file.lane {
+            ReviewLane::Flagged => flagged_files += 1,
+            ReviewLane::CoreLogic => core_logic_files += 1,
+            ReviewLane::Mechanical => mechanical_files += 1,
+        }
+
+        lines_added += file.additions;
+        lines_removed += file.deletions;
+
+        for hunk in &file.hunks {
+            let hunk_loc = hunk.additions + hunk.deletions;
+            match hunk.lane {
+                ReviewLane::Flagged => {
+                    flagged_hunks += 1;
+                    flagged_loc += hunk_loc;
+                }
+                ReviewLane::CoreLogic => {
+                    core_logic_hunks += 1;
+                    core_logic_loc += hunk_loc;
+                }
+                ReviewLane::Mechanical => {
+                    mechanical_hunks += 1;
+                    mechanical_loc += hunk_loc;
+                }
+            }
+        }
+    }
+
+    let total_loc_delta = lines_added + lines_removed;
+    let total_hunks = flagged_hunks + core_logic_hunks + mechanical_hunks;
+    let reviewable_hunks = flagged_hunks + core_logic_hunks;
+
+    let (flagged_pct, core_logic_pct, mechanical_pct) = if total_loc_delta > 0 {
+        (
+            percentage(flagged_loc, total_loc_delta),
+            percentage(core_logic_loc, total_loc_delta),
+            percentage(mechanical_loc, total_loc_delta),
+        )
+    } else if total_hunks > 0 {
+        (
+            percentage(flagged_hunks, total_hunks),
+            percentage(core_logic_hunks, total_hunks),
+            percentage(mechanical_hunks, total_hunks),
+        )
+    } else if total_files > 0 {
+        (
+            percentage(flagged_files, total_files),
+            percentage(core_logic_files, total_files),
+            percentage(mechanical_files, total_files),
+        )
+    } else {
+        (0.0, 0.0, 0.0)
+    };
+
+    let mut error_findings = 0usize;
+    let mut warn_findings = 0usize;
+    let mut info_findings = 0usize;
+    for finding in findings {
+        match finding.severity {
+            RuleSeverity::Error => error_findings += 1,
+            RuleSeverity::Warn => warn_findings += 1,
+            RuleSeverity::Info => info_findings += 1,
+            RuleSeverity::Off => {}
+        }
+    }
+
+    ReviewBudget {
+        total_files,
+        flagged_files,
+        core_logic_files,
+        mechanical_files,
+        lines_added,
+        lines_removed,
+        total_loc_delta,
+        flagged_loc,
+        core_logic_loc,
+        mechanical_loc,
+        total_hunks,
+        flagged_hunks,
+        core_logic_hunks,
+        mechanical_hunks,
+        reviewable_hunks,
+        mechanical_pct,
+        core_logic_pct,
+        flagged_pct,
+        total_findings: findings.len(),
+        error_findings,
+        warn_findings,
+        info_findings,
+    }
+}
+
+fn percentage(part: usize, total: usize) -> f64 {
+    if total == 0 {
+        return 0.0;
+    }
+    let num = f64::from(u32::try_from(part).unwrap_or(u32::MAX));
+    let den = f64::from(u32::try_from(total).unwrap_or(u32::MAX));
+    (num / den) * 100.0
+}

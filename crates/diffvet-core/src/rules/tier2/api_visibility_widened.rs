@@ -116,7 +116,7 @@ fn analyze_file(
     }
 }
 
-fn match_symbols(
+pub(crate) fn match_symbols(
     ast_file: &AstFileDiff,
     before_syms: &[SymbolVisibility],
     after_syms: &[SymbolVisibility],

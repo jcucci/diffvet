@@ -14,6 +14,7 @@ pub use lint_suppression_added::LintSuppressionAddedRule;
 pub use log_removed_logging::LogRemovedLoggingRule;
 pub use log_verbose_debug::LogVerboseDebugRule;
 pub use sec_env_or_secret::SecEnvOrSecretRule;
+pub(crate) use sec_env_or_secret::is_sensitive_env_file;
 pub use test_skipped_or_disabled::TestSkippedOrDisabledRule;
 
 use super::Rule;

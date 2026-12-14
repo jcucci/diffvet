@@ -8,6 +8,7 @@ use crate::ast::{
     extract_catch_blocks_only, extract_function_metrics_only, extract_symbol_visibilities_only,
     extract_test_functions_only,
 };
+use crate::diff::{HunkAstKind, HunkLineSpan, classify_hunks};
 use crate::queries::{CaptureKind, SymbolKind};
 use crate::support::LanguageSemantics;
 
@@ -451,6 +452,26 @@ impl<'a> ParsedFile<'a> {
             self.symbols_query,
             min_lines,
             min_tokens,
+        )
+    }
+
+    /// Classifies each diff hunk in `hunks` by comparing this parsed file (`before`) against
+    /// `after`, detecting formatting/whitespace-only and import-only edits without
+    /// language-specific branches in downstream crates.
+    #[must_use]
+    pub fn classify_hunks_against(
+        &self,
+        after: &ParsedFile<'_>,
+        hunks: &[HunkLineSpan],
+    ) -> Vec<HunkAstKind> {
+        classify_hunks(
+            self.source,
+            self.tree.root_node(),
+            self.semantics,
+            after.source,
+            after.tree.root_node(),
+            after.semantics,
+            hunks,
         )
     }
 }
