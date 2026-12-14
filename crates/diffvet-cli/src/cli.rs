@@ -29,7 +29,7 @@ pub enum Command {
     /// Manage saved local review checkpoints.
     Checkpoint(CheckpointArgs),
     /// Generate a starter `.diffvet.toml` in the current repository.
-    Init,
+    Init(InitArgs),
 }
 
 /// Arguments for `diffvet review`.
@@ -105,13 +105,21 @@ pub enum CheckpointAction {
     Clear,
 }
 
+/// Arguments for `diffvet init`.
+#[derive(Debug, Args, PartialEq, Eq)]
+pub struct InitArgs {
+    /// Overwrite an existing `.diffvet.toml` file.
+    #[arg(long)]
+    pub force: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use clap::{CommandFactory, Parser};
 
     use super::{
-        CheckArgs, CheckpointAction, CheckpointArgs, Cli, Command, OutputFormat, ReviewArgs,
-        SeverityThreshold,
+        CheckArgs, CheckpointAction, CheckpointArgs, Cli, Command, InitArgs, OutputFormat,
+        ReviewArgs, SeverityThreshold,
     };
 
     #[test]
@@ -211,6 +219,9 @@ mod tests {
         );
 
         let init = Cli::try_parse_from(["diffvet", "init"]).unwrap();
-        assert_eq!(init.command, Command::Init);
+        assert_eq!(init.command, Command::Init(InitArgs { force: false }));
+
+        let init_force = Cli::try_parse_from(["diffvet", "init", "--force"]).unwrap();
+        assert_eq!(init_force.command, Command::Init(InitArgs { force: true }));
     }
 }

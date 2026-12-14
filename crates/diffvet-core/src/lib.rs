@@ -5,9 +5,19 @@
 //! mechanical churn classifiers, risk-lane ordering, checkpoints, layered TOML
 //! configuration, and the AIDLC prompt compiler.
 
+pub mod config;
 pub mod diff;
 pub mod error;
 
+pub use config::{
+    AidlcConfig, AnsiColor, CliOverrides, ColorSpec, Config, ConfigError, ConfigLoadOptions,
+    ConfigSource, EditorMode, KeyAction, KeyChord, KeyCode, KeyConflictKind, KeyModifiers,
+    KeyStroke, KeybindingsConfig, LineNumberMode, LoadedConfig, MechanicalConfig, OutputConfig,
+    OutputTarget, REPO_CONFIG_FILE_NAME, RuleConfig, RuleId, RuleSeverity, RuleThresholds,
+    RulesConfig, ThemeConfig, ThemePreset, ThemeToken, USER_CONFIG_SUBPATH, UiConfig,
+    discover_repo_config, discover_user_config, find_repo_root, resolve_user_config_path,
+    starter_repo_config, write_starter_config,
+};
 pub use diff::{
     CommitRange, DiffLine, DiffLineKind, DiffSet, DiffSource, FileDiff, FileStatus, Hunk, HunkId,
     Staged, StdinPatch, WorkingTree, parse_unified_diff,
