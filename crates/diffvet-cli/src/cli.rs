@@ -54,8 +54,11 @@ pub struct CheckArgs {
     /// Optional git revision range to check (e.g. `origin/main...HEAD`).
     pub range: Option<String>,
     /// Check staged changes only.
-    #[arg(long, conflicts_with = "range")]
+    #[arg(long, conflicts_with_all = ["range", "since_last"])]
     pub staged: bool,
+    /// Check delta since the last saved checkpoint.
+    #[arg(long, conflicts_with_all = ["range", "staged"])]
+    pub since_last: bool,
     /// Output format for findings.
     #[arg(long, value_enum, default_value_t = OutputFormat::Human)]
     pub format: OutputFormat,
@@ -197,6 +200,8 @@ mod tests {
         assert!(Cli::try_parse_from(["diffvet", "review", "main..HEAD", "--since-last"]).is_err());
         assert!(Cli::try_parse_from(["diffvet", "review", "--staged", "--since-last"]).is_err());
         assert!(Cli::try_parse_from(["diffvet", "check", "main..HEAD", "--staged"]).is_err());
+        assert!(Cli::try_parse_from(["diffvet", "check", "main..HEAD", "--since-last"]).is_err());
+        assert!(Cli::try_parse_from(["diffvet", "check", "--staged", "--since-last"]).is_err());
     }
 
     #[test]
@@ -217,8 +222,21 @@ mod tests {
             Command::Check(CheckArgs {
                 range: None,
                 staged: true,
+                since_last: false,
                 format: OutputFormat::Json,
                 fail_on: Some(SeverityThreshold::Error),
+            })
+        );
+
+        let since_last = Cli::try_parse_from(["diffvet", "check", "--since-last"]).unwrap();
+        assert_eq!(
+            since_last.command,
+            Command::Check(CheckArgs {
+                range: None,
+                staged: false,
+                since_last: true,
+                format: OutputFormat::Human,
+                fail_on: None,
             })
         );
     }

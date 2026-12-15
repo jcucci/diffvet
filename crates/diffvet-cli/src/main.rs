@@ -3,14 +3,16 @@
 mod cli;
 mod report;
 
+use std::fmt::Write as _;
 use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
 use clap::Parser;
 use diffvet_core::{
-    CliOverrides, CommitRange, Config, ConfigLoadOptions, DeliveryOptions, DiffSet, DiffSource,
-    OutputTarget, PromptStore, RuleEngine, Staged, WorkingTree, deliver_prompt,
+    Checkpoint, CheckpointDelta, CheckpointStore, CliOverrides, CommitRange, Config,
+    ConfigLoadOptions, DeliveryOptions, DiffSet, DiffSource, OutputTarget, PromptStore, RuleEngine,
+    Staged, WorkingTree, deliver_prompt, evaluate_checkpoint_resolution_with_delta_findings,
 };
 
 use crate::cli::{CheckArgs, CheckpointAction, Cli, Command, OutputFormat, PromptArgs};
@@ -53,19 +55,15 @@ fn dispatch_in(
                 ..CliOverrides::default()
             };
             let _loaded = Config::load_with_options(&options)?;
+            if args.since_last {
+                let _delta = CheckpointDelta::latest(start_dir).load()?;
+            }
             diffvet_tui::run_review_placeholder()?;
             Ok(ExitCode::SUCCESS)
         }
         Command::Check(args) => run_check(args, start_dir, skip_user_config),
         Command::Prompt(args) => run_prompt(args, start_dir, skip_user_config),
-        Command::Checkpoint(args) => match args.action {
-            CheckpointAction::List => Err(diffvet_core::Error::NotImplemented(
-                "diffvet checkpoint list",
-            )),
-            CheckpointAction::Clear => Err(diffvet_core::Error::NotImplemented(
-                "diffvet checkpoint clear",
-            )),
-        },
+        Command::Checkpoint(args) => run_checkpoint(&args.action, start_dir),
         Command::Init(args) => {
             let path = diffvet_core::write_starter_config(start_dir, args.force)?;
             println!("Created {}", path.display());
@@ -89,14 +87,29 @@ fn run_check(
         ));
     }
 
-    let diff = load_check_diff(args, start_dir)?;
     let engine = RuleEngine::with_all_defaults();
-    let analysis = engine.analyze_report(&diff, &loaded.config);
+    let (analysis, resolution) = if args.since_last {
+        let (checkpoint, delta_diff) = CheckpointDelta::latest(start_dir).load_with_checkpoint()?;
+        let analysis = engine.analyze_report(&delta_diff, &loaded.config);
+        let repo_root = delta_diff.repo_root.as_deref().unwrap_or(start_dir);
+        let res = evaluate_checkpoint_resolution_with_delta_findings(
+            repo_root,
+            &checkpoint,
+            &delta_diff,
+            &loaded.config,
+            &engine,
+            Some(&analysis.findings),
+        )?;
+        (analysis, Some(res))
+    } else {
+        let diff = load_check_diff(args, start_dir)?;
+        (engine.analyze_report(&diff, &loaded.config), None)
+    };
 
     let fail_on = args
         .fail_on
         .map(crate::cli::SeverityThreshold::to_rule_severity);
-    let rendered = format_check_report(&analysis, args.format, fail_on)?;
+    let rendered = format_check_report(&analysis, args.format, fail_on, resolution.as_ref())?;
 
     write_stdout_ignoring_broken_pipe(rendered.as_bytes())?;
 
@@ -177,6 +190,61 @@ fn run_prompt(
     Ok(ExitCode::SUCCESS)
 }
 
+fn run_checkpoint(action: &CheckpointAction, start_dir: &Path) -> diffvet_core::Result<ExitCode> {
+    let store = CheckpointStore::resolve(start_dir)?;
+    match action {
+        CheckpointAction::List => {
+            let checkpoints = store.list()?;
+            let rendered = format_checkpoint_list(&checkpoints);
+            write_stdout_ignoring_broken_pipe(rendered.as_bytes())?;
+            Ok(ExitCode::SUCCESS)
+        }
+        CheckpointAction::Clear => {
+            let removed = store.clear()?;
+            let message = match removed {
+                0 => "No saved checkpoints to clear.\n".to_owned(),
+                1 => "Cleared 1 saved checkpoint.\n".to_owned(),
+                count => format!("Cleared {count} saved checkpoints.\n"),
+            };
+            write_stdout_ignoring_broken_pipe(message.as_bytes())?;
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+fn format_checkpoint_list(checkpoints: &[Checkpoint]) -> String {
+    if checkpoints.is_empty() {
+        return "No saved checkpoints.\n".to_owned();
+    }
+
+    let mut out = String::new();
+    let _ = writeln!(out, "Saved checkpoints ({}):", checkpoints.len());
+    for (idx, cp) in checkpoints.iter().enumerate() {
+        let marker = if idx == 0 { "[latest]" } else { "        " };
+        let branch = cp.branch.as_deref().unwrap_or("detached");
+        let finding_word = if cp.kept_findings.len() == 1 {
+            "finding"
+        } else {
+            "findings"
+        };
+        let comment_word = if cp.comments.len() == 1 {
+            "comment"
+        } else {
+            "comments"
+        };
+        let _ = writeln!(
+            out,
+            "  {}  {marker}  {}  branch={branch}  tree={}  {} {finding_word}, {} {comment_word}",
+            cp.id,
+            cp.created_at,
+            cp.short_tree_sha(),
+            cp.kept_findings.len(),
+            cp.comments.len()
+        );
+    }
+    out
+}
+
 fn write_stdout_ignoring_broken_pipe(bytes: &[u8]) -> io::Result<()> {
     let mut stdout = io::stdout().lock();
     match stdout.write_all(bytes).and_then(|()| stdout.flush()) {
@@ -216,6 +284,7 @@ mod tests {
             &Command::Check(CheckArgs {
                 range: None,
                 staged: false,
+                since_last: false,
                 format: OutputFormat::Sarif,
                 fail_on: None,
             }),
