@@ -72,6 +72,17 @@ pub enum LineNumberMode {
 }
 
 impl LineNumberMode {
+    /// Cycles to the next line-number gutter mode (`hybrid` -> `absolute` -> `relative` -> `off` -> `hybrid`).
+    #[must_use]
+    pub const fn next(self) -> Self {
+        match self {
+            Self::Hybrid => Self::Absolute,
+            Self::Absolute => Self::Relative,
+            Self::Relative => Self::Off,
+            Self::Off => Self::Hybrid,
+        }
+    }
+
     /// Parses a line-number mode string with structured config error context.
     pub(crate) fn parse_with_context(
         raw: &str,
@@ -227,4 +238,17 @@ pub(crate) struct RawUiConfig {
     pub(crate) line_numbers: Option<String>,
     pub(crate) syntax_highlighting: Option<bool>,
     pub(crate) border_style: Option<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::LineNumberMode;
+
+    #[test]
+    fn line_number_mode_cycles_through_all_four_modes() {
+        assert_eq!(LineNumberMode::Hybrid.next(), LineNumberMode::Absolute);
+        assert_eq!(LineNumberMode::Absolute.next(), LineNumberMode::Relative);
+        assert_eq!(LineNumberMode::Relative.next(), LineNumberMode::Off);
+        assert_eq!(LineNumberMode::Off.next(), LineNumberMode::Hybrid);
+    }
 }

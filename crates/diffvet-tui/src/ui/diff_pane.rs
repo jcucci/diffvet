@@ -17,6 +17,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 
 use crate::composer::{CommentEntry, format_anchor_badge};
+use crate::highlight::{FileHighlights, render_highlighted_spans};
 use crate::state::{AppState, DiffRow, FocusPane, HunkReviewState, SmellTriageState};
 use crate::theme::ResolvedTheme;
 use crate::ui::{border_type, display_width, sanitize_display_text, truncate_right};
@@ -33,8 +34,13 @@ struct GutterMetrics {
 impl GutterMetrics {
     fn for_file(mode: LineNumberMode, max_old: u32, max_new: u32, total_rows: usize) -> Self {
         let old_width = digit_count(max_old).max(3);
-        let new_width = digit_count(max_new).max(3);
         let rel_width = digit_count(u32::try_from(total_rows).unwrap_or(u32::MAX)).max(2);
+        let base_new = digit_count(max_new).max(3);
+        let new_width = if mode == LineNumberMode::Hybrid {
+            base_new.max(rel_width)
+        } else {
+            base_new
+        };
         Self {
             mode,
             old_width,
@@ -84,7 +90,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     }
 
     let gutter = GutterMetrics::for_file(
-        state.config().ui.line_numbers,
+        state.line_number_mode(),
         state.diff_view().max_old_line_no,
         state.diff_view().max_new_line_no,
         state.diff_view().rows.len(),
@@ -176,15 +182,19 @@ fn render_row(
             cursor,
             gutter,
             inner_width,
+            state.selected_file_highlights(),
             theme,
         ),
         DiffRow::DiffLine {
+            hunk_index,
+            line_index,
             kind,
             old_line_no,
             new_line_no,
             content,
-            ..
         } => render_diff_line(
+            *hunk_index,
+            *line_index,
             *kind,
             *old_line_no,
             *new_line_no,
@@ -193,6 +203,7 @@ fn render_row(
             cursor,
             gutter,
             inner_width,
+            state.selected_file_highlights(),
             theme,
         ),
         DiffRow::InlineFinding { finding_index, .. } => {
@@ -369,44 +380,77 @@ fn render_expanded_context_line(
     cursor_row: usize,
     gutter: GutterMetrics,
     inner_width: usize,
+    highlights: Option<&FileHighlights>,
     theme: &ResolvedTheme,
 ) -> Line<'static> {
     let is_cursor = row_idx == cursor_row;
     let cursor_glyph = if is_cursor { "▸" } else { " " };
-    let gutter_text = format_gutter(old_line_no, new_line_no, row_idx, cursor_row, gutter);
-
-    let prefix_width = 1 + display_width(&gutter_text) + 1;
-    let content_budget = inner_width.saturating_sub(prefix_width);
-    let sanitized = sanitize_display_text(content);
-    let visible_content = truncate_right(&sanitized, content_budget);
-
-    let mut content_style = theme.muted_style();
-    if is_cursor {
-        content_style = theme.text_style().add_modifier(Modifier::BOLD);
-    }
 
     let mut spans = vec![Span::styled(
         cursor_glyph,
         theme.line_number_style(is_cursor),
     )];
+    let gutter_width = append_gutter_spans(
+        &mut spans,
+        old_line_no,
+        new_line_no,
+        row_idx,
+        cursor_row,
+        gutter,
+        theme,
+    );
 
-    if !gutter_text.is_empty() {
-        spans.push(Span::styled(
-            gutter_text,
-            theme.line_number_style(is_cursor),
-        ));
+    let prefix_width = 1 + gutter_width + 1;
+    let content_budget = inner_width.saturating_sub(prefix_width);
+    let row_bg = theme.diff_row_bg(DiffLineKind::Context, is_cursor);
+
+    let mut marker_style = theme.muted_style();
+    if let Some(bg) = row_bg {
+        marker_style = marker_style.bg(bg);
+    }
+    spans.push(Span::styled("·", marker_style));
+
+    let syntax_active =
+        highlights.is_some_and(|h| h.is_active_for_expanded(old_line_no, new_line_no));
+    let line_spans = highlights.map_or(&[][..], |h| {
+        h.for_expanded_context(old_line_no, new_line_no)
+    });
+
+    let base_style = if is_cursor {
+        theme.diff_code_base_style(DiffLineKind::Context, true, syntax_active)
+    } else if syntax_active {
+        theme
+            .diff_code_base_style(DiffLineKind::Context, false, true)
+            .add_modifier(Modifier::DIM)
+    } else {
+        theme.muted_style()
+    };
+
+    let (code_spans, used_width) =
+        render_highlighted_spans(content, line_spans, content_budget, base_style, |hk| {
+            theme.expanded_context_syntax_style(hk, is_cursor)
+        });
+    spans.extend(code_spans);
+
+    if let Some(bg) = row_bg {
+        if used_width < content_budget {
+            spans.push(Span::styled(
+                " ".repeat(content_budget - used_width),
+                Style::default().bg(bg),
+            ));
+        }
     }
 
-    spans.push(Span::styled("·", theme.muted_style()));
-    spans.push(Span::styled(visible_content, content_style));
     Line::from(spans)
 }
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Pure diff-line formatter keeps gutter and content rendering composable for #17 syntax highlighting"
+    reason = "Pure diff-line formatter keeps gutter, signifier, and Tree-sitter syntax spans composable"
 )]
 fn render_diff_line(
+    hunk_index: usize,
+    line_index: usize,
     kind: DiffLineKind,
     old_line_no: Option<u32>,
     new_line_no: Option<u32>,
@@ -415,84 +459,114 @@ fn render_diff_line(
     cursor_row: usize,
     gutter: GutterMetrics,
     inner_width: usize,
+    highlights: Option<&FileHighlights>,
     theme: &ResolvedTheme,
 ) -> Line<'static> {
     let is_cursor = row_idx == cursor_row;
     let cursor_glyph = if is_cursor { "▸" } else { " " };
-    let gutter_text = format_gutter(old_line_no, new_line_no, row_idx, cursor_row, gutter);
     let sign = match kind {
         DiffLineKind::Added => "+",
         DiffLineKind::Removed => "-",
         DiffLineKind::Context => " ",
     };
 
-    let prefix_width = 1 + display_width(&gutter_text) + 1;
-    let content_budget = inner_width.saturating_sub(prefix_width);
-    let sanitized = sanitize_display_text(content);
-    let visible_content = truncate_right(&sanitized, content_budget);
-
-    let mut line_style = theme.diff_line_style(kind);
-    if is_cursor {
-        line_style = line_style.add_modifier(Modifier::BOLD);
-    }
-
     let mut spans = vec![Span::styled(
         cursor_glyph,
         theme.line_number_style(is_cursor),
     )];
+    let gutter_width = append_gutter_spans(
+        &mut spans,
+        old_line_no,
+        new_line_no,
+        row_idx,
+        cursor_row,
+        gutter,
+        theme,
+    );
 
-    if !gutter_text.is_empty() {
-        spans.push(Span::styled(
-            gutter_text,
-            theme.line_number_style(is_cursor),
-        ));
+    let prefix_width = 1 + gutter_width + 1;
+    let content_budget = inner_width.saturating_sub(prefix_width);
+
+    let sign_style = theme.diff_sign_style(kind, is_cursor);
+    spans.push(Span::styled(sign, sign_style));
+
+    let syntax_active = highlights.is_some_and(|h| h.is_active_for(kind));
+    let line_spans = highlights.map_or(&[][..], |h| {
+        h.for_diff_line(hunk_index, line_index, kind, old_line_no, new_line_no)
+    });
+    let base_code_style = theme.diff_code_base_style(kind, is_cursor, syntax_active);
+
+    let (code_spans, used_width) =
+        render_highlighted_spans(content, line_spans, content_budget, base_code_style, |hk| {
+            theme.syntax_style(hk, kind, is_cursor)
+        });
+    spans.extend(code_spans);
+
+    if let Some(bg) = theme.diff_row_bg(kind, is_cursor) {
+        if used_width < content_budget {
+            spans.push(Span::styled(
+                " ".repeat(content_budget - used_width),
+                Style::default().bg(bg),
+            ));
+        }
     }
-
-    spans.push(Span::styled(sign, line_style));
-    spans.extend(render_diff_line_content(&visible_content, line_style));
 
     Line::from(spans)
 }
 
-/// Extension seam for #17 (Tree-sitter syntax highlighting) and #18 (in-diff search highlighting).
-///
-/// Currently returns a single themed [`Span`]; future milestones can emit syntax-tokenized spans
-/// layered cleanly over `base_style`.
-fn render_diff_line_content(content: &str, base_style: Style) -> Vec<Span<'static>> {
-    vec![Span::styled(content.to_owned(), base_style)]
-}
-
-fn format_gutter(
+/// Appends aligned dual line-number gutter spans and returns the exact rendered cell width.
+fn append_gutter_spans(
+    spans: &mut Vec<Span<'static>>,
     old_line_no: Option<u32>,
     new_line_no: Option<u32>,
     row_idx: usize,
     cursor_row: usize,
     gutter: GutterMetrics,
-) -> String {
-    let old_str = format_opt_line_no(old_line_no, gutter.old_width);
-    let new_str = format_opt_line_no(new_line_no, gutter.new_width);
+    theme: &ResolvedTheme,
+) -> usize {
+    let is_cursor = row_idx == cursor_row;
+    let num_style = theme.line_number_style(is_cursor);
+    let div_style = theme.gutter_divider_style(is_cursor);
 
     match gutter.mode {
-        LineNumberMode::Off => String::new(),
-        LineNumberMode::Absolute => format!("{old_str} {new_str} │"),
+        LineNumberMode::Off => 0,
+        LineNumberMode::Absolute => {
+            let old_str = format_opt_line_no(old_line_no, gutter.old_width);
+            let new_str = format_opt_line_no(new_line_no, gutter.new_width);
+            spans.push(Span::styled(old_str, num_style));
+            spans.push(Span::styled("│", div_style));
+            spans.push(Span::styled(new_str, num_style));
+            spans.push(Span::styled("│", div_style));
+            gutter.old_width + 1 + gutter.new_width + 1
+        }
         LineNumberMode::Relative => {
             let rel = row_idx.abs_diff(cursor_row);
-            format!("{rel:>width$} │", width = gutter.rel_width)
+            spans.push(Span::styled(
+                format!("{rel:>width$}", width = gutter.rel_width),
+                num_style,
+            ));
+            spans.push(Span::styled("│", div_style));
+            gutter.rel_width + 1
         }
         LineNumberMode::Hybrid => {
-            if row_idx == cursor_row {
-                format!(
-                    "{:>width$} {old_str} {new_str} │",
-                    "·",
-                    width = gutter.rel_width
-                )
+            if is_cursor {
+                let old_str = format_opt_line_no(old_line_no, gutter.old_width);
+                let new_str = format_opt_line_no(new_line_no, gutter.new_width);
+                spans.push(Span::styled(old_str, num_style));
+                spans.push(Span::styled("│", div_style));
+                spans.push(Span::styled(new_str, num_style));
+                spans.push(Span::styled("│", div_style));
             } else {
                 let rel = row_idx.abs_diff(cursor_row);
-                format!(
-                    "{rel:>width$} {old_str} {new_str} │",
-                    width = gutter.rel_width
-                )
+                spans.push(Span::styled(" ".repeat(gutter.old_width), num_style));
+                spans.push(Span::styled("│", div_style));
+                spans.push(Span::styled(
+                    format!("{rel:>width$}", width = gutter.new_width),
+                    num_style,
+                ));
+                spans.push(Span::styled("│", div_style));
             }
+            gutter.old_width + 1 + gutter.new_width + 1
         }
     }
 }

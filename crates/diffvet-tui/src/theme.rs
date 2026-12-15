@@ -8,6 +8,7 @@ use diffvet_core::{
     AnsiColor, ColorSpec, DiffLineKind, ReviewLane, RuleSeverity, ThemeConfig, ThemePreset,
     ThemeToken,
 };
+use diffvet_langs::HighlightKind;
 use ratatui::style::{Color, Modifier, Style};
 
 const TOKEN_COUNT: usize = 30;
@@ -86,6 +87,7 @@ pub const fn ansi_color_to_ratatui(ansi: AnsiColor) -> Color {
 pub struct ResolvedTheme {
     preset: ThemePreset,
     tokens: [Color; TOKEN_COUNT],
+    selection_bg_overridden: bool,
 }
 
 impl Default for ResolvedTheme {
@@ -102,6 +104,7 @@ impl ResolvedTheme {
         for (&token, &color_spec) in &config.overrides {
             theme.tokens[token_index(token)] = color_spec_to_ratatui(color_spec);
         }
+        theme.selection_bg_overridden = config.overrides.contains_key(&ThemeToken::SelectionBg);
         theme
     }
 
@@ -115,7 +118,11 @@ impl ResolvedTheme {
             ThemePreset::Catppuccin => catppuccin_palette(),
             ThemePreset::TokyoNight => tokyo_night_palette(),
         };
-        Self { preset, tokens }
+        Self {
+            preset,
+            tokens,
+            selection_bg_overridden: false,
+        }
     }
 
     /// Returns the base [`ThemePreset`] used to construct this theme.
@@ -241,6 +248,164 @@ impl ResolvedTheme {
         } else {
             Style::default().fg(self.color(ThemeToken::LineNumberFg))
         }
+    }
+
+    /// Style for vertical column dividers inside the line-number gutter.
+    #[must_use]
+    pub fn gutter_divider_style(&self, active: bool) -> Style {
+        if active {
+            self.line_number_style(true)
+        } else {
+            Style::default().fg(self.color(ThemeToken::Border))
+        }
+    }
+
+    /// Maps a [`HighlightKind`] from `diffvet-langs` to its corresponding [`ThemeToken`].
+    #[must_use]
+    pub const fn syntax_token(kind: HighlightKind) -> ThemeToken {
+        match kind {
+            HighlightKind::Keyword => ThemeToken::SyntaxKeyword,
+            HighlightKind::String => ThemeToken::SyntaxString,
+            HighlightKind::Comment => ThemeToken::SyntaxComment,
+            HighlightKind::Function => ThemeToken::SyntaxFunction,
+            HighlightKind::Type => ThemeToken::SyntaxType,
+            HighlightKind::Number => ThemeToken::SyntaxNumber,
+            HighlightKind::Operator => ThemeToken::SyntaxOperator,
+        }
+    }
+
+    /// Returns the resolved syntax foreground [`Color`] for `kind`.
+    #[must_use]
+    pub const fn syntax_color(&self, kind: HighlightKind) -> Color {
+        self.color(Self::syntax_token(kind))
+    }
+
+    const fn should_apply_context_cursor_bg(&self) -> bool {
+        !matches!(self.preset, ThemePreset::Ansi) || self.selection_bg_overridden
+    }
+
+    /// Returns the effective row background color for a diff line, preserving terminal-native
+    /// `ansi` legibility by avoiding opaque default cursor backgrounds behind syntax colors
+    /// unless the user explicitly overrides `[theme].selection_bg`.
+    #[must_use]
+    pub fn diff_row_bg(&self, diff_kind: DiffLineKind, is_cursor: bool) -> Option<Color> {
+        let bg = match diff_kind {
+            DiffLineKind::Added => self.color(ThemeToken::DiffAddBg),
+            DiffLineKind::Removed => self.color(ThemeToken::DiffDelBg),
+            DiffLineKind::Context => {
+                if is_cursor && self.should_apply_context_cursor_bg() {
+                    self.color(ThemeToken::SelectionBg)
+                } else {
+                    Color::Reset
+                }
+            }
+        };
+        (bg != Color::Reset).then_some(bg)
+    }
+
+    /// Style for the `+` / `-` / ` ` diff gutter signifier on a diff row.
+    #[must_use]
+    pub fn diff_sign_style(&self, diff_kind: DiffLineKind, is_cursor: bool) -> Style {
+        let mut style = self.diff_line_style(diff_kind);
+        if let Some(bg) = self.diff_row_bg(diff_kind, is_cursor) {
+            style = style.bg(bg);
+        }
+        if is_cursor {
+            style = style.add_modifier(Modifier::BOLD);
+        }
+        style
+    }
+
+    /// Base style for unhighlighted code tokens on a diff line.
+    ///
+    /// When `syntax_active` is `true` and the active theme defines a subtle `DiffAddBg` /
+    /// `DiffDelBg` tint, plain identifiers render in `DiffContextFg` so syntax foreground colors
+    /// stay crisp over the tinted background. In terminal-native `ansi` mode (where diff
+    /// backgrounds default to `Color::Reset`), plain tokens retain `DiffAddFg` / `DiffDelFg`
+    /// alongside the `+` / `-` signifier.
+    #[must_use]
+    pub fn diff_code_base_style(
+        &self,
+        diff_kind: DiffLineKind,
+        is_cursor: bool,
+        syntax_active: bool,
+    ) -> Style {
+        let row_bg = self.diff_row_bg(diff_kind, is_cursor);
+        let fg = match diff_kind {
+            DiffLineKind::Added => {
+                if syntax_active && row_bg.is_some() {
+                    self.color(ThemeToken::DiffContextFg)
+                } else {
+                    self.color(ThemeToken::DiffAddFg)
+                }
+            }
+            DiffLineKind::Removed => {
+                if syntax_active && row_bg.is_some() {
+                    self.color(ThemeToken::DiffContextFg)
+                } else {
+                    self.color(ThemeToken::DiffDelFg)
+                }
+            }
+            DiffLineKind::Context => {
+                if is_cursor && self.should_apply_context_cursor_bg() {
+                    self.color(ThemeToken::SelectionFg)
+                } else {
+                    self.color(ThemeToken::DiffContextFg)
+                }
+            }
+        };
+
+        let mut style = Style::default().fg(self.legible_fg(fg, row_bg));
+        if let Some(bg) = row_bg {
+            style = style.bg(bg);
+        }
+        if is_cursor {
+            style = style.add_modifier(Modifier::BOLD);
+        }
+        style
+    }
+
+    /// Layered style for a syntax-highlighted token on a diff line, combining the syntax
+    /// foreground with the row's diff or selection background while guaranteeing `fg != bg`.
+    #[must_use]
+    pub fn syntax_style(
+        &self,
+        kind: HighlightKind,
+        diff_kind: DiffLineKind,
+        is_cursor: bool,
+    ) -> Style {
+        let row_bg = self.diff_row_bg(diff_kind, is_cursor);
+        let fg = self.legible_fg(self.syntax_color(kind), row_bg);
+        let mut style = Style::default().fg(fg);
+        if let Some(bg) = row_bg {
+            style = style.bg(bg);
+        }
+        if is_cursor {
+            style = style.add_modifier(Modifier::BOLD);
+        }
+        style
+    }
+
+    /// Layered style for a syntax-highlighted token inside on-demand expanded context (`e`).
+    #[must_use]
+    pub fn expanded_context_syntax_style(&self, kind: HighlightKind, is_cursor: bool) -> Style {
+        let style = self.syntax_style(kind, DiffLineKind::Context, is_cursor);
+        if is_cursor {
+            style
+        } else {
+            style.add_modifier(Modifier::DIM)
+        }
+    }
+
+    fn legible_fg(&self, fg: Color, row_bg: Option<Color>) -> Color {
+        let effective_bg = row_bg.unwrap_or_else(|| self.color(ThemeToken::Background));
+        if effective_bg != Color::Reset && fg == effective_bg {
+            let fallback = self.color(ThemeToken::TextFg);
+            if fallback != effective_bg {
+                return fallback;
+            }
+        }
+        fg
     }
 
     /// Style for approved hunks, completed files, and positive progress indicators.
@@ -575,6 +740,29 @@ border_focused = "208"
         assert_eq!(
             theme.severity_style(RuleSeverity::Warn).fg,
             Some(Color::Yellow)
+        );
+    }
+
+    #[test]
+    fn ansi_preset_suppresses_default_cursor_bg_but_respects_explicit_selection_bg_override() {
+        let default_ansi = ResolvedTheme::from_config(&ThemeConfig::default());
+        assert_eq!(default_ansi.diff_row_bg(DiffLineKind::Context, true), None);
+
+        let overridden_cfg = Config::from_toml_str(
+            "[theme]\npreset = \"ansi\"\nselection_bg = \"#1f3a5f\"\nselection_fg = \"#ffffff\"\n",
+            Path::new("ansi-sel.toml"),
+        )
+        .unwrap();
+        let overridden_ansi = ResolvedTheme::from_config(&overridden_cfg.theme);
+        assert_eq!(
+            overridden_ansi.diff_row_bg(DiffLineKind::Context, true),
+            Some(Color::Rgb(0x1f, 0x3a, 0x5f))
+        );
+        assert_eq!(
+            overridden_ansi
+                .diff_code_base_style(DiffLineKind::Context, true, true)
+                .fg,
+            Some(Color::Rgb(0xff, 0xff, 0xff))
         );
     }
 }

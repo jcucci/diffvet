@@ -1,5 +1,7 @@
 //! Parsed Tree-sitter syntax tree wrappers, semantic capture execution, and enclosing-symbol lookup.
 
+use std::collections::HashMap;
+
 use tree_sitter::{Node, Point, Query, QueryCursor, StreamingIterator, Tree};
 
 use crate::ast::{
@@ -9,6 +11,9 @@ use crate::ast::{
     extract_test_functions_only,
 };
 use crate::diff::{HunkAstKind, HunkLineSpan, classify_hunks};
+use crate::highlight::{
+    HighlightSpan, LineHighlightSpan, extract_highlight_line_ranges, extract_highlight_spans,
+};
 use crate::queries::{CaptureKind, SymbolKind};
 use crate::support::LanguageSemantics;
 
@@ -152,6 +157,7 @@ pub struct ParsedFile<'a> {
     tree: Tree,
     semantic_query: &'a Query,
     symbols_query: &'a Query,
+    highlights_query: Option<&'a Query>,
     semantics: LanguageSemantics,
 }
 
@@ -162,6 +168,7 @@ impl<'a> ParsedFile<'a> {
         tree: Tree,
         semantic_query: &'a Query,
         symbols_query: &'a Query,
+        highlights_query: Option<&'a Query>,
         semantics: LanguageSemantics,
     ) -> Self {
         Self {
@@ -170,6 +177,7 @@ impl<'a> ParsedFile<'a> {
             tree,
             semantic_query,
             symbols_query,
+            highlights_query,
             semantics,
         }
     }
@@ -453,6 +461,40 @@ impl<'a> ParsedFile<'a> {
             min_lines,
             min_tokens,
         )
+    }
+
+    /// Returns `true` if this language pack includes a compiled syntax-highlighting query.
+    #[must_use]
+    pub const fn has_highlights(&self) -> bool {
+        self.highlights_query.is_some()
+    }
+
+    /// Executes the pack's `highlights.scm` query over the full file and returns sorted,
+    /// non-overlapping [`HighlightSpan`]s.
+    ///
+    /// Returns an empty vector if the pack does not define a syntax-highlighting query.
+    #[must_use]
+    pub fn highlight_spans(&self) -> Vec<HighlightSpan> {
+        let Some(query) = self.highlights_query else {
+            return Vec::new();
+        };
+        extract_highlight_spans(self.source, self.tree.root_node(), query)
+    }
+
+    /// Executes the pack's `highlights.scm` query restricted to the inclusive 1-based line
+    /// `ranges` and projects each capture onto 0-based line-relative [`LineHighlightSpan`]s
+    /// keyed by 1-based line number.
+    ///
+    /// Returns an empty map if the pack does not define a syntax-highlighting query.
+    #[must_use]
+    pub fn highlight_line_ranges(
+        &self,
+        ranges: &[(u32, u32)],
+    ) -> HashMap<u32, Vec<LineHighlightSpan>> {
+        let Some(query) = self.highlights_query else {
+            return HashMap::new();
+        };
+        extract_highlight_line_ranges(self.source, self.tree.root_node(), query, ranges)
     }
 
     /// Classifies each diff hunk in `hunks` by comparing this parsed file (`before`) against

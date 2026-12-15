@@ -130,7 +130,10 @@ pub(crate) fn display_width(text: &str) -> usize {
 
 /// Returns the terminal cell display width of a single Unicode scalar `ch`.
 #[must_use]
-fn char_display_width(ch: char) -> usize {
+pub(crate) fn char_display_width(ch: char) -> usize {
+    if ch.is_ascii() && !ch.is_ascii_control() {
+        return 1;
+    }
     let mut buf = [0u8; 4];
     display_width(ch.encode_utf8(&mut buf))
 }

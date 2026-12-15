@@ -9,6 +9,7 @@ use tree_sitter::{Language, Parser, Query};
 
 use crate::analysis::{EnclosingSymbol, ParsedFile};
 use crate::error::{LangError, Result};
+use crate::highlight::HighlightSpan;
 use crate::packs;
 use crate::support::LanguageSupport;
 
@@ -16,6 +17,7 @@ struct CompiledDialect {
     language: Language,
     semantic_query: Query,
     symbols_query: Query,
+    highlights_query: Option<Query>,
 }
 
 impl fmt::Debug for CompiledDialect {
@@ -132,11 +134,24 @@ impl LanguageRegistry {
                     message: err.to_string(),
                 }
             })?;
+            let highlights_query = match query_pack.highlights {
+                Some(src) => {
+                    Some(
+                        Query::new(&language, src).map_err(|err| LangError::QueryCompile {
+                            language_id: id,
+                            query_name: "highlights",
+                            message: err.to_string(),
+                        })?,
+                    )
+                }
+                None => None,
+            };
 
             dialects.push(CompiledDialect {
                 language,
                 semantic_query,
                 symbols_query,
+                highlights_query,
             });
         }
 
@@ -308,6 +323,22 @@ impl LanguageRegistry {
         Ok(parsed.enclosing_type(line))
     }
 
+    /// Convenience helper returning flat syntax highlight spans for `source` using the language
+    /// pack matching `path`.
+    ///
+    /// Returns an empty vector if no pack matches `path` or if the matching pack does not define
+    /// a `highlights.scm` query.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LangError`] if Tree-sitter fails to parse `source`.
+    pub fn highlight_for_path(&self, path: &Path, source: &str) -> Result<Vec<HighlightSpan>> {
+        let Some(parsed) = self.parse_for_path(path, source)? else {
+            return Ok(Vec::new());
+        };
+        Ok(parsed.highlight_spans())
+    }
+
     fn resolve_pack_for_path(&self, path: &Path) -> Option<&RegisteredPack> {
         if let Some(filename) = path.file_name().and_then(|name| name.to_str()) {
             if let Some(&idx) = self.by_filename.get(filename) {
@@ -355,6 +386,7 @@ fn parse_with_pack<'a>(
         tree,
         &dialect.semantic_query,
         &dialect.symbols_query,
+        dialect.highlights_query.as_ref(),
         pack.support.semantics(),
     ))
 }

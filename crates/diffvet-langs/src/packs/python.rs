@@ -7,6 +7,7 @@ use crate::support::{LanguageSemantics, LanguageSupport, VisibilityModel};
 
 const SEMANTIC_QUERY: &str = include_str!("../../queries/python/semantic.scm");
 const SYMBOLS_QUERY: &str = include_str!("../../queries/python/symbols.scm");
+const HIGHLIGHTS_QUERY: &str = include_str!("../../queries/python/highlights.scm");
 
 /// Built-in Tree-sitter language pack for Python (`.py`, `.pyi`).
 #[derive(Debug, Default, Clone, Copy)]
@@ -30,7 +31,7 @@ impl LanguageSupport for PythonLanguage {
     }
 
     fn queries(&self) -> QueryPack {
-        QueryPack::new(SEMANTIC_QUERY, SYMBOLS_QUERY)
+        QueryPack::new(SEMANTIC_QUERY, SYMBOLS_QUERY).with_highlights(HIGHLIGHTS_QUERY)
     }
 
     fn semantics(&self) -> LanguageSemantics {

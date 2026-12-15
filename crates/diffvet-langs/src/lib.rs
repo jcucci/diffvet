@@ -7,6 +7,7 @@ pub mod analysis;
 pub mod ast;
 pub mod diff;
 pub mod error;
+pub mod highlight;
 pub mod packs;
 pub mod queries;
 pub mod registry;
@@ -20,7 +21,8 @@ pub use ast::{
 };
 pub use diff::{HunkAstKind, HunkLineSpan};
 pub use error::{LangError, Result};
-pub use queries::{CaptureKind, QueryPack, SymbolKind};
+pub use highlight::{HighlightSpan, LineHighlightSpan};
+pub use queries::{CaptureKind, HighlightKind, QueryPack, SymbolKind};
 pub use registry::LanguageRegistry;
 pub use support::{LanguageSemantics, LanguageSupport, VisibilityLevel, VisibilityModel};
 pub use tree_sitter::Language;
