@@ -9,6 +9,7 @@ pub mod analysis;
 pub mod config;
 pub mod diff;
 pub mod error;
+pub mod prompt;
 pub mod rules;
 
 pub use analysis::{
@@ -30,6 +31,12 @@ pub use diff::{
     Staged, StdinPatch, WorkingTree, parse_unified_diff,
 };
 pub use error::{Error, Result};
+pub use prompt::{
+    ClipboardProvider, CommentAnchor, CompiledPrompt, DeliveryOptions, DeliveryReport,
+    DiffScopeSummary, GateVerdict, LAST_PROMPT_JSON_FILE, LAST_PROMPT_MARKDOWN_FILE, PromptInput,
+    PromptStore, ReviewComment, SystemClipboard, compile_prompt, deliver_prompt,
+    deliver_prompt_with, format_line_anchor, normalize_display_path, normalize_line_span,
+};
 pub use rules::{
     AnalysisContext, ApiVisibilityWidenedRule, AstDiffRunner, AstDiffSet, AstFileDiff,
     AstSkipReason, CodeComplexitySpikeRule, CodeDuplicateBlockRule, CodeMatchKind, CodePattern,

@@ -1,0 +1,16 @@
+diffvet check (working tree)
+Files: 4 (2 Flagged, 1 Core Logic, 1 Mechanical) | LOC: +13 / -3 (12.5% mechanical)
+Findings: 3 total (1 error, 2 warn, 0 info)
+
+src/service.rs [Flagged: smell finding, security touch]
+  ERROR  src/service.rs:L1-L1  [sec.env-or-secret]  Potential Stripe API key detected
+         Added line 1 in `src/service.rs` matches a Stripe API key pattern.
+         Hint: Remove sensitive values and environment files from the diff, load secrets from environment variables or a secret manager, and rotate any exposed credentials.
+  WARN   src/service.rs:L4-L4  [code.stub-or-sleep]  Stub or placeholder `TODO` added
+         Added incomplete stub/marker `TODO` at line 4 in `src/service.rs`.
+         Hint: Complete the stubbed implementation or track deferred work in an issue rather than leaving placeholder code in the diff.
+
+src/worker.ts [Flagged: smell finding]
+  WARN   src/worker.ts:L4-L5  [err.swallowed-catch]  Empty error handler swallows exceptions silently
+         A newly introduced catch/error handler block has no executable statements, silently hiding runtime failures.
+         Hint: Log the error with context, handle a specific expected failure case, or rethrow/propagate the error instead of swallowing it silently.

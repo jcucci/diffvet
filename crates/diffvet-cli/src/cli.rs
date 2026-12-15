@@ -25,7 +25,7 @@ pub enum Command {
     /// Run deterministic smell analysis headlessly (CI / agent self-check).
     Check(CheckArgs),
     /// Print or copy the last compiled gate prompt.
-    Prompt,
+    Prompt(PromptArgs),
     /// Manage saved local review checkpoints.
     Checkpoint(CheckpointArgs),
     /// Generate a starter `.diffvet.toml` in the current repository.
@@ -88,6 +88,32 @@ pub enum SeverityThreshold {
     Error,
 }
 
+impl SeverityThreshold {
+    /// Converts this CLI threshold into the corresponding [`diffvet_core::RuleSeverity`].
+    #[must_use]
+    pub const fn to_rule_severity(self) -> diffvet_core::RuleSeverity {
+        match self {
+            Self::Info => diffvet_core::RuleSeverity::Info,
+            Self::Warn => diffvet_core::RuleSeverity::Warn,
+            Self::Error => diffvet_core::RuleSeverity::Error,
+        }
+    }
+}
+
+/// Arguments for `diffvet prompt`.
+#[derive(Debug, Args, PartialEq, Eq, Default)]
+pub struct PromptArgs {
+    /// Copy the last compiled gate prompt to the system clipboard instead of printing to stdout.
+    #[arg(long, conflicts_with = "output")]
+    pub copy: bool,
+    /// Deliver the last compiled gate prompt to an explicit target (`clipboard`, `stdout`, `file:<path>`, or `none`).
+    #[arg(long, value_name = "TARGET", conflicts_with = "copy")]
+    pub output: Option<String>,
+    /// Also execute the configured user `[aidlc].command_hook` after delivering the prompt.
+    #[arg(long)]
+    pub run_hook: bool,
+}
+
 /// Arguments for `diffvet checkpoint`.
 #[derive(Debug, Args, PartialEq, Eq)]
 pub struct CheckpointArgs {
@@ -119,7 +145,7 @@ mod tests {
 
     use super::{
         CheckArgs, CheckpointAction, CheckpointArgs, Cli, Command, InitArgs, OutputFormat,
-        ReviewArgs, SeverityThreshold,
+        PromptArgs, ReviewArgs, SeverityThreshold,
     };
 
     #[test]
@@ -200,7 +226,33 @@ mod tests {
     #[test]
     fn parses_prompt_checkpoint_and_init_subcommands() {
         let prompt = Cli::try_parse_from(["diffvet", "prompt"]).unwrap();
-        assert_eq!(prompt.command, Command::Prompt);
+        assert_eq!(prompt.command, Command::Prompt(PromptArgs::default()));
+
+        let prompt_copy = Cli::try_parse_from(["diffvet", "prompt", "--copy"]).unwrap();
+        assert_eq!(
+            prompt_copy.command,
+            Command::Prompt(PromptArgs {
+                copy: true,
+                output: None,
+                run_hook: false,
+            })
+        );
+
+        let prompt_file =
+            Cli::try_parse_from(["diffvet", "prompt", "--output", "file:out.md", "--run-hook"])
+                .unwrap();
+        assert_eq!(
+            prompt_file.command,
+            Command::Prompt(PromptArgs {
+                copy: false,
+                output: Some("file:out.md".to_owned()),
+                run_hook: true,
+            })
+        );
+
+        assert!(
+            Cli::try_parse_from(["diffvet", "prompt", "--copy", "--output", "stdout"]).is_err()
+        );
 
         let list = Cli::try_parse_from(["diffvet", "checkpoint", "list"]).unwrap();
         assert_eq!(

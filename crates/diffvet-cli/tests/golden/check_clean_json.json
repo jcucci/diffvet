@@ -1,0 +1,59 @@
+{
+  "schema_version": 1,
+  "source_label": "working tree",
+  "passed": true,
+  "fail_on": "info",
+  "budget": {
+    "total_files": 1,
+    "flagged_files": 0,
+    "core_logic_files": 1,
+    "mechanical_files": 0,
+    "lines_added": 4,
+    "lines_removed": 0,
+    "total_loc_delta": 4,
+    "flagged_loc": 0,
+    "core_logic_loc": 4,
+    "mechanical_loc": 0,
+    "total_hunks": 1,
+    "flagged_hunks": 0,
+    "core_logic_hunks": 1,
+    "mechanical_hunks": 0,
+    "reviewable_hunks": 1,
+    "mechanical_pct": 0.0,
+    "core_logic_pct": 100.0,
+    "flagged_pct": 0.0,
+    "total_findings": 0,
+    "error_findings": 0,
+    "warn_findings": 0,
+    "info_findings": 0
+  },
+  "files": [
+    {
+      "file_index": 0,
+      "path": "src/math.rs",
+      "old_path": null,
+      "status": "modified",
+      "lane": "core_logic",
+      "flag_reasons": [],
+      "mechanical_reason": null,
+      "finding_indices": [],
+      "max_severity": null,
+      "additions": 4,
+      "deletions": 0,
+      "hunks": [
+        {
+          "hunk_index": 0,
+          "hunk_id": "c09f9b000e8d8d0cfecec979b341e20b",
+          "lane": "core_logic",
+          "flag_reasons": [],
+          "mechanical_reason": null,
+          "finding_indices": [],
+          "max_severity": null,
+          "additions": 4,
+          "deletions": 0
+        }
+      ]
+    }
+  ],
+  "findings": []
+}

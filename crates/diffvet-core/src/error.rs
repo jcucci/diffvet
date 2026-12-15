@@ -58,6 +58,42 @@ pub enum Error {
     /// Failed to initialize a Tree-sitter language pack or query.
     #[error("{0}")]
     Lang(#[from] diffvet_langs::LangError),
+
+    /// No previously compiled gate prompt was found in local storage.
+    #[error("no saved gate prompt found at {path}; run a review gate first to compile one")]
+    NoSavedPrompt {
+        /// Path checked for the last compiled prompt.
+        path: PathBuf,
+    },
+
+    /// Failed to persist or load a compiled gate prompt from local storage.
+    #[error("prompt storage error at {path}: {message}")]
+    PromptStorage {
+        /// File path involved in the storage failure.
+        path: PathBuf,
+        /// Explanation of why reading or writing failed.
+        message: String,
+    },
+
+    /// Failed to deliver a compiled gate prompt to the requested target.
+    #[error("failed to deliver prompt to `{target}`: {message}")]
+    DeliveryFailed {
+        /// Target description (e.g. `clipboard`, `stdout`, `file:<path>`).
+        target: String,
+        /// Explanation of why delivery failed.
+        message: String,
+    },
+
+    /// A configured `[aidlc].command_hook` failed to spawn or exited non-zero.
+    #[error("prompt command hook failed (`{command}`): {stderr}")]
+    CommandHookFailed {
+        /// Human-readable command summary.
+        command: String,
+        /// Process exit code if available.
+        exit_code: Option<i32>,
+        /// Captured stderr output (trimmed).
+        stderr: String,
+    },
 }
 
 /// Convenience result alias using [`Error`].

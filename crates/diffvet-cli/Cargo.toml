@@ -20,6 +20,8 @@ clap.workspace = true
 diffvet-core.workspace = true
 diffvet-langs.workspace = true
 diffvet-tui.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 
 [lints]
 workspace = true

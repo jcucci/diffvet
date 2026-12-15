@@ -1,0 +1,453 @@
+//! Deterministic `diffvet check` report formatters (`human`, `json`, `markdown`) and
+//! `--fail-on` severity threshold evaluation.
+
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
+
+use diffvet_core::{
+    AnalysisReport, FileStatus, Finding, FlagReason, HunkId, MechanicalReason, ReviewBudget,
+    ReviewLane, RuleId, RuleSeverity, format_line_anchor, normalize_display_path,
+};
+use serde::Serialize;
+
+use crate::cli::OutputFormat;
+
+/// Version identifier stamped onto `diffvet check --format json` payloads.
+pub const CHECK_JSON_SCHEMA_VERSION: u32 = 1;
+
+/// Returns `true` if any active finding in `report` meets or exceeds `fail_on`.
+#[must_use]
+pub fn exceeds_threshold(report: &AnalysisReport, fail_on: Option<RuleSeverity>) -> bool {
+    let Some(threshold) = fail_on else {
+        return false;
+    };
+    report
+        .findings
+        .iter()
+        .any(|finding| finding.severity >= threshold)
+}
+
+/// Formats `report` according to `format`.
+///
+/// # Errors
+/// Returns [`diffvet_core::Error::NotImplemented`] for `OutputFormat::Sarif` (planned for v0.2.0)
+/// or an I/O/serialization error if JSON rendering fails.
+pub fn format_check_report(
+    report: &AnalysisReport,
+    format: OutputFormat,
+    fail_on: Option<RuleSeverity>,
+) -> diffvet_core::Result<String> {
+    match format {
+        OutputFormat::Human => Ok(format_human(report)),
+        OutputFormat::Json => format_json(report, fail_on),
+        OutputFormat::Markdown => Ok(format_markdown(report)),
+        OutputFormat::Sarif => Err(diffvet_core::Error::NotImplemented(
+            "SARIF output format (planned for v0.2.0)",
+        )),
+    }
+}
+
+/// Renders a clean, deterministic plain-text report for terminal and CI log consumption.
+#[must_use]
+pub fn format_human(report: &AnalysisReport) -> String {
+    let budget = &report.budget;
+    let mut out = String::new();
+
+    let _ = writeln!(out, "diffvet check ({})", report.source_label);
+    let _ = writeln!(
+        out,
+        "Files: {} ({} Flagged, {} Core Logic, {} Mechanical) | LOC: +{} / -{} ({:.1}% mechanical)",
+        budget.total_files,
+        budget.flagged_files,
+        budget.core_logic_files,
+        budget.mechanical_files,
+        budget.lines_added,
+        budget.lines_removed,
+        budget.mechanical_pct
+    );
+    let _ = writeln!(
+        out,
+        "Findings: {} total ({} error, {} warn, {} info)",
+        budget.total_findings, budget.error_findings, budget.warn_findings, budget.info_findings
+    );
+
+    if report.findings.is_empty() {
+        out.push_str("\nNo agent-smell findings detected.\n");
+        return out;
+    }
+
+    for group in ordered_finding_groups(report) {
+        out.push('\n');
+        match &group.lane_header {
+            Some(header) => {
+                let _ = writeln!(out, "{} [{header}]", group.path);
+            }
+            None => {
+                let _ = writeln!(out, "{}", group.path);
+            }
+        }
+
+        for finding in group.findings {
+            let sev_label = severity_upper_padded(finding.severity);
+            let anchor = format_line_anchor(&finding.path, finding.line_start, finding.line_end);
+            let _ = writeln!(
+                out,
+                "  {sev_label}  {anchor}  [{}]  {}",
+                finding.rule_id, finding.title
+            );
+            let explanation = finding.explanation.trim();
+            if !explanation.is_empty() {
+                let _ = writeln!(out, "         {explanation}");
+            }
+            let hint = finding.remediation_hint.trim();
+            if !hint.is_empty() {
+                let _ = writeln!(out, "         Hint: {hint}");
+            }
+        }
+    }
+
+    out
+}
+
+/// Renders a deterministic, pretty-printed JSON report for CI pipelines and scripting.
+///
+/// # Errors
+/// Returns [`diffvet_core::Error::Io`] if JSON serialization unexpectedly fails.
+pub fn format_json(
+    report: &AnalysisReport,
+    fail_on: Option<RuleSeverity>,
+) -> diffvet_core::Result<String> {
+    let passed = !exceeds_threshold(report, fail_on);
+
+    let files: Vec<JsonFileAnalysis<'_>> = report
+        .files
+        .iter()
+        .map(|file| JsonFileAnalysis {
+            file_index: file.file_index,
+            path: normalize_display_path(&file.path),
+            old_path: file.old_path.as_deref().map(normalize_display_path),
+            status: file.status,
+            lane: file.lane,
+            flag_reasons: &file.flag_reasons,
+            mechanical_reason: file.mechanical_reason,
+            finding_indices: &file.finding_indices,
+            max_severity: file.max_severity,
+            additions: file.additions,
+            deletions: file.deletions,
+            hunks: file
+                .hunks
+                .iter()
+                .map(|hunk| JsonHunkAnalysis {
+                    hunk_index: hunk.hunk_index,
+                    hunk_id: &hunk.hunk_id,
+                    lane: hunk.lane,
+                    flag_reasons: &hunk.flag_reasons,
+                    mechanical_reason: hunk.mechanical_reason,
+                    finding_indices: &hunk.finding_indices,
+                    max_severity: hunk.max_severity,
+                    additions: hunk.additions,
+                    deletions: hunk.deletions,
+                })
+                .collect(),
+        })
+        .collect();
+
+    let findings: Vec<JsonFinding<'_>> = report
+        .findings
+        .iter()
+        .map(|finding| JsonFinding {
+            rule_id: finding.rule_id,
+            severity: finding.severity,
+            path: normalize_display_path(&finding.path),
+            line_start: finding.line_start,
+            line_end: finding.line_end,
+            anchor: format_line_anchor(&finding.path, finding.line_start, finding.line_end),
+            title: &finding.title,
+            explanation: &finding.explanation,
+            remediation_hint: &finding.remediation_hint,
+            hunk_id: finding.hunk_id.as_ref(),
+        })
+        .collect();
+
+    let payload = CheckJsonReport {
+        schema_version: CHECK_JSON_SCHEMA_VERSION,
+        source_label: &report.source_label,
+        passed,
+        fail_on,
+        budget: &report.budget,
+        files,
+        findings,
+    };
+
+    let mut json = serde_json::to_string_pretty(&payload)
+        .map_err(|err| diffvet_core::Error::Io(std::io::Error::other(err.to_string())))?;
+    json.push('\n');
+    Ok(json)
+}
+
+/// Renders a GitHub-Flavored Markdown report suited for PR comments and CI job summaries.
+#[must_use]
+pub fn format_markdown(report: &AnalysisReport) -> String {
+    let budget = &report.budget;
+    let mut out = String::new();
+
+    out.push_str("# diffvet Check Report\n\n");
+    let _ = writeln!(out, "- **Scope:** `{}`", report.source_label);
+    let _ = writeln!(
+        out,
+        "- **Files:** {} ({} Flagged, {} Core Logic, {} Mechanical) · **LOC:** +{} / -{} ({:.1}% mechanical)",
+        budget.total_files,
+        budget.flagged_files,
+        budget.core_logic_files,
+        budget.mechanical_files,
+        budget.lines_added,
+        budget.lines_removed,
+        budget.mechanical_pct
+    );
+    let _ = writeln!(
+        out,
+        "- **Findings:** {} total ({} error, {} warn, {} info)",
+        budget.total_findings, budget.error_findings, budget.warn_findings, budget.info_findings
+    );
+
+    if report.findings.is_empty() {
+        out.push_str("\nNo agent-smell findings detected.\n");
+        return out;
+    }
+
+    out.push_str("\n## Findings");
+
+    for group in ordered_finding_groups(report) {
+        let _ = writeln!(out, "\n\n### `{}`\n", group.path);
+        out.push_str("| Severity | Location | Rule | Summary |\n");
+        out.push_str("| :--- | :--- | :--- | :--- |\n");
+
+        for finding in &group.findings {
+            let anchor = format_line_anchor(&finding.path, finding.line_start, finding.line_end);
+            let title = escape_markdown_table_cell(&finding.title);
+            let _ = writeln!(
+                out,
+                "| `{}` | `{anchor}` | `{}` | {title} |",
+                finding.severity, finding.rule_id
+            );
+        }
+
+        let remediations: Vec<(&Finding, &str)> = group
+            .findings
+            .iter()
+            .filter_map(|&finding| {
+                let hint = finding.remediation_hint.trim();
+                (!hint.is_empty()).then_some((finding, hint))
+            })
+            .collect();
+
+        if !remediations.is_empty() {
+            out.push_str("\n#### Remediation Guidance");
+            for (finding, hint) in remediations {
+                let anchor =
+                    format_line_anchor(&finding.path, finding.line_start, finding.line_end);
+                let _ = write!(out, "\n- `{anchor}` (`{}`): {hint}", finding.rule_id);
+            }
+        }
+    }
+
+    out.push('\n');
+    out
+}
+
+struct FileFindingGroup<'a> {
+    path: String,
+    lane_header: Option<String>,
+    findings: Vec<&'a Finding>,
+}
+
+fn ordered_finding_groups(report: &AnalysisReport) -> Vec<FileFindingGroup<'_>> {
+    let mut groups = Vec::new();
+    let mut covered = vec![false; report.findings.len()];
+
+    for file in &report.files {
+        if file.finding_indices.is_empty() {
+            continue;
+        }
+        let mut findings = Vec::with_capacity(file.finding_indices.len());
+        for &idx in &file.finding_indices {
+            if let Some(finding) = report.findings.get(idx) {
+                covered[idx] = true;
+                findings.push(finding);
+            }
+        }
+        if findings.is_empty() {
+            continue;
+        }
+
+        let lane_header = if file.flag_reasons.is_empty() {
+            Some(file.lane.as_str().to_owned())
+        } else {
+            let reasons: Vec<&str> = file.flag_reasons.iter().map(|r| r.as_str()).collect();
+            Some(format!("{}: {}", file.lane, reasons.join(", ")))
+        };
+
+        groups.push(FileFindingGroup {
+            path: normalize_display_path(&file.path),
+            lane_header,
+            findings,
+        });
+    }
+
+    let mut ungrouped: BTreeMap<String, Vec<&Finding>> = BTreeMap::new();
+    for (idx, finding) in report.findings.iter().enumerate() {
+        if !covered[idx] {
+            ungrouped
+                .entry(normalize_display_path(&finding.path))
+                .or_default()
+                .push(finding);
+        }
+    }
+    for (path, findings) in ungrouped {
+        groups.push(FileFindingGroup {
+            path,
+            lane_header: None,
+            findings,
+        });
+    }
+
+    groups
+}
+
+const fn severity_upper_padded(severity: RuleSeverity) -> &'static str {
+    match severity {
+        RuleSeverity::Error => "ERROR",
+        RuleSeverity::Warn => "WARN ",
+        RuleSeverity::Info => "INFO ",
+        RuleSeverity::Off => "OFF  ",
+    }
+}
+
+fn escape_markdown_table_cell(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .replace('|', "\\|")
+}
+
+#[derive(Debug, Serialize)]
+struct CheckJsonReport<'a> {
+    schema_version: u32,
+    source_label: &'a str,
+    passed: bool,
+    fail_on: Option<RuleSeverity>,
+    budget: &'a ReviewBudget,
+    files: Vec<JsonFileAnalysis<'a>>,
+    findings: Vec<JsonFinding<'a>>,
+}
+
+#[derive(Debug, Serialize)]
+struct JsonFileAnalysis<'a> {
+    file_index: usize,
+    path: String,
+    old_path: Option<String>,
+    status: FileStatus,
+    lane: ReviewLane,
+    flag_reasons: &'a [FlagReason],
+    mechanical_reason: Option<MechanicalReason>,
+    finding_indices: &'a [usize],
+    max_severity: Option<RuleSeverity>,
+    additions: usize,
+    deletions: usize,
+    hunks: Vec<JsonHunkAnalysis<'a>>,
+}
+
+#[derive(Debug, Serialize)]
+struct JsonHunkAnalysis<'a> {
+    hunk_index: usize,
+    hunk_id: &'a HunkId,
+    lane: ReviewLane,
+    flag_reasons: &'a [FlagReason],
+    mechanical_reason: Option<MechanicalReason>,
+    finding_indices: &'a [usize],
+    max_severity: Option<RuleSeverity>,
+    additions: usize,
+    deletions: usize,
+}
+
+#[derive(Debug, Serialize)]
+struct JsonFinding<'a> {
+    rule_id: RuleId,
+    severity: RuleSeverity,
+    path: String,
+    line_start: u32,
+    line_end: u32,
+    anchor: String,
+    title: &'a str,
+    explanation: &'a str,
+    remediation_hint: &'a str,
+    hunk_id: Option<&'a HunkId>,
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use diffvet_core::{AnalysisReport, Finding, ReviewBudget, RuleId, RuleSeverity};
+
+    use super::{escape_markdown_table_cell, exceeds_threshold, format_markdown};
+
+    fn empty_budget(total_findings: usize, error: usize, warn: usize, info: usize) -> ReviewBudget {
+        ReviewBudget {
+            total_files: 0,
+            flagged_files: 0,
+            core_logic_files: 0,
+            mechanical_files: 0,
+            lines_added: 0,
+            lines_removed: 0,
+            total_loc_delta: 0,
+            flagged_loc: 0,
+            core_logic_loc: 0,
+            mechanical_loc: 0,
+            total_hunks: 0,
+            flagged_hunks: 0,
+            core_logic_hunks: 0,
+            mechanical_hunks: 0,
+            reviewable_hunks: 0,
+            mechanical_pct: 0.0,
+            core_logic_pct: 0.0,
+            flagged_pct: 0.0,
+            total_findings,
+            error_findings: error,
+            warn_findings: warn,
+            info_findings: info,
+        }
+    }
+
+    #[test]
+    fn threshold_evaluation_handles_all_severities() {
+        let report = AnalysisReport {
+            source_label: "working tree".to_owned(),
+            findings: vec![Finding {
+                rule_id: RuleId::CodeStubOrSleep,
+                severity: RuleSeverity::Warn,
+                path: PathBuf::from("src/lib.rs"),
+                line_start: 2,
+                line_end: 2,
+                title: "Stub | TODO\nadded".to_owned(),
+                explanation: String::new(),
+                remediation_hint: "Finish implementation.".to_owned(),
+                hunk_id: None,
+            }],
+            files: Vec::new(),
+            budget: empty_budget(1, 0, 1, 0),
+        };
+
+        assert!(!exceeds_threshold(&report, None));
+        assert!(exceeds_threshold(&report, Some(RuleSeverity::Info)));
+        assert!(exceeds_threshold(&report, Some(RuleSeverity::Warn)));
+        assert!(!exceeds_threshold(&report, Some(RuleSeverity::Error)));
+
+        // Markdown formatter escapes pipes/newlines and includes ungrouped findings.
+        assert_eq!(escape_markdown_table_cell("a | b\nc"), "a \\| b c");
+        let md = format_markdown(&report);
+        assert!(md.contains(
+            "| `warn` | `src/lib.rs:L2-L2` | `code.stub-or-sleep` | Stub \\| TODO added |"
+        ));
+    }
+}

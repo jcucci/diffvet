@@ -73,6 +73,33 @@ pub(crate) fn resolve_repo_root(dir: &Path) -> Result<PathBuf> {
     Ok(bytes_to_path(raw.to_vec()))
 }
 
+/// Resolves the git metadata directory (`.git` or the worktree-specific gitdir) for `dir`.
+pub(crate) fn resolve_git_dir(dir: &Path) -> Result<PathBuf> {
+    let output = run_git_raw(dir, &["rev-parse", "--git-dir"])?;
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_owned();
+        if stderr.contains("not a git repository") || stderr.contains("not in a git directory") {
+            return Err(Error::NotAGitRepository {
+                path: dir.to_path_buf(),
+            });
+        }
+        return Err(Error::GitCommandFailed {
+            command: "git rev-parse --git-dir".to_owned(),
+            exit_code: output.status.code(),
+            stderr,
+        });
+    }
+
+    let raw = output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout);
+    let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
+    let git_dir = bytes_to_path(raw.to_vec());
+    if git_dir.is_absolute() {
+        Ok(git_dir)
+    } else {
+        Ok(dir.join(git_dir))
+    }
+}
+
 /// Returns `true` if `HEAD` resolves to a valid commit in `repo_root`.
 pub(crate) fn has_head_commit(repo_root: &Path) -> Result<bool> {
     let output = run_git_raw(repo_root, &["rev-parse", "--verify", "--quiet", "HEAD"])?;
