@@ -1,7 +1,8 @@
 //! Compact Review Budget header widget.
 //!
 //! Displays session context, files changed, LOC `+/-`, `% mechanical`, remaining unreviewed hunk
-//! count, active smell counts, and elapsed session timer cleanly within two rows on `80x24`+.
+//! count, active smell counts, live kept-smell / comment counters, and elapsed session timer
+//! cleanly within two rows on `80x24`+.
 
 use std::time::Duration;
 
@@ -136,6 +137,29 @@ fn build_budget_row(state: &AppState) -> Line<'static> {
     ];
 
     append_finding_counts(&mut spans, budget, theme);
+
+    let kept = state.kept_smell_count();
+    let notes = state.comments().len();
+    if kept > 0 || notes > 0 {
+        spans.push(Span::styled(" │ ", theme.muted_style()));
+        if kept > 0 {
+            spans.push(Span::styled(
+                format!("{kept} kept"),
+                theme.severity_style(RuleSeverity::Warn),
+            ));
+        }
+        if kept > 0 && notes > 0 {
+            spans.push(Span::styled(" ", theme.muted_style()));
+        }
+        if notes > 0 {
+            let word = if notes == 1 { "note" } else { "notes" };
+            spans.push(Span::styled(
+                format!("{notes} {word}"),
+                theme.accent_bold_style(),
+            ));
+        }
+    }
+
     Line::from(spans)
 }
 

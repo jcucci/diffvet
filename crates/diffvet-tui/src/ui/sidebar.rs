@@ -71,7 +71,15 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
                 if let Some(file) = state.report().files.get(analysis_index) {
                     let is_selected = selected_idx == Some(analysis_index);
                     let progress = state.file_progress(file);
-                    rendered_lines.push(render_file_row(file, progress, is_selected, width, theme));
+                    let comment_count = state.comment_count_for_file(&file.path);
+                    rendered_lines.push(render_file_row(
+                        file,
+                        progress,
+                        comment_count,
+                        is_selected,
+                        width,
+                        theme,
+                    ));
                 }
             }
         }
@@ -105,6 +113,7 @@ fn render_lane_header(
 fn render_file_row(
     file: &FileAnalysis,
     (reviewed, total): (usize, usize),
+    comment_count: usize,
     is_selected: bool,
     inner_width: usize,
     theme: &crate::theme::ResolvedTheme,
@@ -120,8 +129,8 @@ fn render_file_row(
         ("○", theme.muted_style())
     };
 
-    // Per-file smell / hunk indicator badge shown on the right.
-    let (badge_text, badge_style) = build_file_badge(file, theme);
+    // Per-file smell / comment / hunk indicator badge shown on the right.
+    let (badge_text, badge_style) = build_file_badge(file, comment_count, theme);
 
     let prefix_width = 3usize; // " ✓ "
     let badge_width = if badge_text.is_empty() {
@@ -166,7 +175,11 @@ fn render_file_row(
     }
 }
 
-fn build_file_badge(file: &FileAnalysis, theme: &crate::theme::ResolvedTheme) -> (String, Style) {
+fn build_file_badge(
+    file: &FileAnalysis,
+    comment_count: usize,
+    theme: &crate::theme::ResolvedTheme,
+) -> (String, Style) {
     let finding_count = file.finding_indices.len();
     if finding_count > 0 {
         let sev = file.max_severity.unwrap_or(RuleSeverity::Info);
@@ -175,7 +188,17 @@ fn build_file_badge(file: &FileAnalysis, theme: &crate::theme::ResolvedTheme) ->
             RuleSeverity::Warn => "▲",
             RuleSeverity::Info | RuleSeverity::Off => "i",
         };
+        if comment_count > 0 {
+            return (
+                format!("{glyph}{finding_count} ✎{comment_count}"),
+                theme.severity_style(sev),
+            );
+        }
         return (format!("{glyph}{finding_count}"), theme.severity_style(sev));
+    }
+
+    if comment_count > 0 {
+        return (format!("✎{comment_count}"), theme.accent_bold_style());
     }
 
     if !file.hunks.is_empty() {

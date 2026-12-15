@@ -2,15 +2,19 @@
 //!
 //! Layout hierarchy (designed to render cleanly at `80x24` and scale up smoothly):
 //! - Top (`2` rows): Compact Review Budget header
-//! - Middle (`Min(6)`): Risk-grouped sidebar (left) + line-numbered diff pane (right)
+//! - Optional Round-2 banner (`1..=5` rows when `--since-last` checkpoint resolution is active)
+//! - Middle (`Min(4)`): Risk-grouped sidebar (left) + line-numbered diff pane (right)
 //! - Bottom (`2` rows): Active status bar + dynamic keyhint footer
-//! - Overlays: Centered `?` Help Overlay rendered above the main layout when active
+//! - Overlays: Centered `?` Help, Comment Composer, Round-2 Checklist, and Gate Verdict modals
 
+pub mod comment_modal;
 pub mod diff_pane;
 pub mod footer;
 pub mod header;
 pub mod help;
+pub mod round2;
 pub mod sidebar;
+pub mod verdict_modal;
 
 use diffvet_core::BorderStyle;
 use ratatui::Frame;
@@ -41,42 +45,67 @@ pub fn render(frame: &mut Frame<'_>, state: &mut AppState) {
     // Paint the base canvas background/foreground from the resolved theme.
     frame.render_widget(Block::default().style(state.theme().base_style()), area);
 
-    let vertical_spacing = u16::from(area.height >= 16);
-    let vertical = Layout::default()
-        .direction(Direction::Vertical)
-        .spacing(vertical_spacing)
-        .constraints([
-            Constraint::Length(2),
-            Constraint::Min(4),
-            Constraint::Length(2),
-        ])
-        .split(area);
+    let round2_height = round2::compact_banner_height(area.height, state);
+    let vertical_spacing = u16::from(area.height >= 16 && round2_height == 0);
 
-    header::render(frame, vertical[0], state);
+    let (header_area, round2_area, body_area, footer_area) = if round2_height > 0 {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .spacing(u16::from(area.height >= 22))
+            .constraints([
+                Constraint::Length(2),
+                Constraint::Length(round2_height),
+                Constraint::Min(4),
+                Constraint::Length(2),
+            ])
+            .split(area);
+        (chunks[0], Some(chunks[1]), chunks[2], chunks[3])
+    } else {
+        let chunks = Layout::default()
+            .direction(Direction::Vertical)
+            .spacing(vertical_spacing)
+            .constraints([
+                Constraint::Length(2),
+                Constraint::Min(4),
+                Constraint::Length(2),
+            ])
+            .split(area);
+        (chunks[0], None, chunks[1], chunks[2])
+    };
 
-    let sidebar_width = compute_sidebar_width(vertical[1].width);
+    header::render(frame, header_area, state);
+
+    if let Some(banner_area) = round2_area {
+        round2::render_banner(frame, banner_area, state);
+    }
+
+    let sidebar_width = compute_sidebar_width(body_area.width);
     if sidebar_width == 0 {
         // Ultra-narrow terminal fallback: dedicate full width to the focused pane.
         match state.focus() {
-            FocusPane::Sidebar => sidebar::render(frame, vertical[1], state),
-            FocusPane::Diff => diff_pane::render(frame, vertical[1], state),
+            FocusPane::Sidebar => sidebar::render(frame, body_area, state),
+            FocusPane::Diff => diff_pane::render(frame, body_area, state),
         }
     } else {
-        let pane_gap = if vertical[1].width >= 85 { 2 } else { 1 };
+        let pane_gap = if body_area.width >= 85 { 2 } else { 1 };
         let body = Layout::default()
             .direction(Direction::Horizontal)
             .spacing(pane_gap)
             .constraints([Constraint::Length(sidebar_width), Constraint::Min(20)])
-            .split(vertical[1]);
+            .split(body_area);
 
         sidebar::render(frame, body[0], state);
         diff_pane::render(frame, body[1], state);
     }
 
-    footer::render(frame, vertical[2], state);
+    footer::render(frame, footer_area, state);
 
-    if matches!(state.overlay(), ActiveOverlay::Help { .. }) {
-        help::render(frame, area, state);
+    match state.overlay() {
+        ActiveOverlay::None => {}
+        ActiveOverlay::Help { .. } => help::render(frame, area, state),
+        ActiveOverlay::Comment => comment_modal::render(frame, area, state),
+        ActiveOverlay::Round2Checklist { .. } => round2::render_overlay(frame, area, state),
+        ActiveOverlay::GateVerdict => verdict_modal::render(frame, area, state),
     }
 }
 

@@ -289,7 +289,15 @@ impl Keymap {
             builtin_entries.push(HelpEntry {
                 action: None,
                 binding: "Enter".to_owned(),
-                description: "Open selected file in Diff pane",
+                description: "Open file / toggle collapsed hunk",
+            });
+        }
+
+        if !self.claims_stroke(KeyStroke::char('r')) {
+            builtin_entries.push(HelpEntry {
+                action: None,
+                binding: "r".to_owned(),
+                description: "Open Round-2 checklist (`--since-last`)",
             });
         }
 
@@ -449,6 +457,34 @@ impl Keymap {
         hints.push(FooterHint {
             keys: self.binding_label(KeyAction::Quit),
             label: "quit",
+        });
+        hints.push(FooterHint {
+            keys: format!(
+                "{}/{}",
+                self.binding_label(KeyAction::ApproveHunk),
+                self.binding_label(KeyAction::ApproveGroup)
+            ),
+            label: "approve",
+        });
+        hints.push(FooterHint {
+            keys: format!(
+                "{}/{}",
+                self.binding_label(KeyAction::KeepSmell),
+                self.binding_label(KeyAction::DismissSmell)
+            ),
+            label: "smell",
+        });
+        hints.push(FooterHint {
+            keys: self.binding_label(KeyAction::Comment),
+            label: "note",
+        });
+        hints.push(FooterHint {
+            keys: self.binding_label(KeyAction::ExpandContext),
+            label: "ctx",
+        });
+        hints.push(FooterHint {
+            keys: self.binding_label(KeyAction::GateVerdict),
+            label: "verdict",
         });
 
         hints
