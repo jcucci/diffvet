@@ -2,7 +2,7 @@
 
 `diffvet` uses a modular Tree-sitter registry in [`crates/diffvet-langs`](../crates/diffvet-langs) so adding a new built-in language requires minimal Rust boilerplate and declarative `.scm` query files.
 
-Built-in language packs are Cargo feature-gated (`lang-<id>`) and enabled by default. All Tier 2 AST smell rules and TUI context-expansion (`e`) consume the standardized captures and enclosing-symbol APIs exposed by `diffvet-langs`.
+Built-in language packs are Cargo feature-gated (`lang-<id>`) and enabled by default. All Tier 2 AST smell rules, TUI context-expansion (`e`), and diff-pane syntax highlighting consume the standardized queries and APIs exposed by `diffvet-langs`.
 
 ---
 
@@ -14,13 +14,15 @@ crates/diffvet-langs/
 ├── queries/
 │   └── <lang>/
 │       ├── semantic.scm        # Standardized semantic captures
-│       └── symbols.scm         # Enclosing function & type scope captures
+│       ├── symbols.scm         # Enclosing function & type scope captures
+│       └── highlights.scm      # Syntax-highlighting captures for TUI rendering
 ├── src/
 │   ├── analysis.rs             # ParsedFile, TextSpan, SemanticCapture, EnclosingSymbol
 │   ├── ast.rs                  # Tier 2 AST extraction (tests, catches, visibility, metrics, fingerprints)
 │   ├── diff.rs                 # Before/after AST equivalence (formatting-only & import-only classification)
 │   ├── error.rs                # LangError (thiserror)
-│   ├── queries.rs              # CaptureKind, SymbolKind, QueryPack
+│   ├── highlight.rs            # HighlightSpan, LineHighlightSpan, span flattening & line slicing
+│   ├── queries.rs              # CaptureKind, SymbolKind, HighlightKind, QueryPack
 │   ├── registry.rs             # LanguageRegistry (precompiled query cache & path lookup)
 │   ├── support.rs              # LanguageSupport trait, LanguageSemantics, VisibilityModel
 │   └── packs/
@@ -73,7 +75,7 @@ The example below walks through adding a hypothetical `ruby` language pack (`lan
 
 ### Step 2: Author Declarative `.scm` Queries
 
-Create `crates/diffvet-langs/queries/<lang>/semantic.scm` and `crates/diffvet-langs/queries/<lang>/symbols.scm`.
+Create `crates/diffvet-langs/queries/<lang>/semantic.scm`, `crates/diffvet-langs/queries/<lang>/symbols.scm`, and `crates/diffvet-langs/queries/<lang>/highlights.scm`.
 
 #### 2a. `queries/<lang>/semantic.scm`
 
@@ -127,6 +129,22 @@ Example (`queries/ruby/symbols.scm`):
   name: (_) @symbol.name) @symbol.type
 ```
 
+#### 2c. `queries/<lang>/highlights.scm` (Optional, Recommended)
+
+Expose standard Tree-sitter syntax-highlighting captures mapped by [`HighlightKind`](../crates/diffvet-langs/src/queries.rs) onto `diffvet`'s `[theme]` syntax tokens:
+
+| Capture (and dotted sub-scopes) | `HighlightKind` | `[theme]` Token |
+| :--- | :--- | :--- |
+| `@keyword`, `@keyword.*`, `@attribute`, `@label` | `HighlightKind::Keyword` | `syntax_keyword` |
+| `@string`, `@string.*`, `@character`, `@escape` | `HighlightKind::String` | `syntax_string` |
+| `@comment`, `@comment.*` | `HighlightKind::Comment` | `syntax_comment` |
+| `@function`, `@function.*`, `@method` | `HighlightKind::Function` | `syntax_function` |
+| `@type`, `@type.*`, `@constructor`, `@module`, `@tag` | `HighlightKind::Type` | `syntax_type` |
+| `@number`, `@float`, `@boolean`, `@constant.*` | `HighlightKind::Number` | `syntax_number` |
+| `@operator`, `@operator.*` | `HighlightKind::Operator` | `syntax_operator` |
+
+Unmapped captures (such as `@variable`, `@property`, `@punctuation.bracket`, or `@_helper`) are ignored cleanly and fall back to the default diff foreground. Narrower child captures override wider ancestor captures, and for identical spans later patterns take precedence over earlier patterns. Multi-dialect packs must ensure `highlights.scm` compiles against every grammar returned by `all_languages()`.
+
 ---
 
 ### Step 3: Implement `LanguageSupport` and Register the Pack
@@ -143,6 +161,7 @@ Example (`queries/ruby/symbols.scm`):
 
    const SEMANTIC_QUERY: &str = include_str!("../../queries/ruby/semantic.scm");
    const SYMBOLS_QUERY: &str = include_str!("../../queries/ruby/symbols.scm");
+   const HIGHLIGHTS_QUERY: &str = include_str!("../../queries/ruby/highlights.scm");
 
    /// Built-in Tree-sitter language pack for Ruby (`.rb`, `Gemfile`, `Rakefile`).
    #[derive(Debug, Default, Clone, Copy)]
@@ -170,7 +189,7 @@ Example (`queries/ruby/symbols.scm`):
        }
 
        fn queries(&self) -> QueryPack {
-           QueryPack::new(SEMANTIC_QUERY, SYMBOLS_QUERY)
+           QueryPack::new(SEMANTIC_QUERY, SYMBOLS_QUERY).with_highlights(HIGHLIGHTS_QUERY)
        }
 
        fn semantics(&self) -> LanguageSemantics {
@@ -187,6 +206,8 @@ Example (`queries/ruby/symbols.scm`):
        }
    }
    ```
+
+   > **Automatic TUI syntax highlighting:** Attaching `.with_highlights(HIGHLIGHTS_QUERY)` to your `QueryPack` causes `LanguageRegistry` to precompile and validate the highlight query against every dialect and automatically unlocks theme-aware syntax highlighting for your language in `diffvet review` with zero changes to `diffvet-tui`.
 
    > **Tier 2 & mechanical classifier automatic wiring:** All five Tier 2 AST smell rules (`test.assertion-drop`, `err.swallowed-catch`, `api.visibility-widened`, `code.complexity-spike`, `code.duplicate-block`), public API lane detection, and formatting-only / import-only mechanical classifiers in `diffvet-core` consume `ParsedFile::analyze(...)` and `ParsedFile::classify_hunks_against(...)` driven strictly by your `.scm` queries and [`LanguageSemantics`](../crates/diffvet-langs/src/support.rs) (including `import_node_kinds`). Implementing `semantics(&self)` is optional (defaults cover standard modifier-based languages and common import node kinds) and unlocks Tier 2 rules and AST mechanical classifiers automatically with zero changes to `diffvet-core`.
 
@@ -223,6 +244,7 @@ Add a feature-gated test module (`#[cfg(feature = "lang-<lang>")]`) in [`crates/
 2. **Negative cases:** Plain comments, non-test helper functions, ordinary method calls, and non-exported symbols must not produce false-positive captures.
 3. **Enclosing-symbol lookups:** Verify `enclosing_symbols(line)` returns innermost-to-outermost spans (e.g., nested helper -> method -> class), `enclosing_function(line)` and `enclosing_type(line)` match accurately on start/interior/end lines, and lines outside any scope (plus line `0`) return empty results.
 4. **Path / filename mapping:** Verify `registry.for_extension(...)` and `registry.for_path(...)` resolve to your pack's `id()`.
+5. **Syntax highlighting:** Verify `registry.highlight_for_path(...)` produces accurate `HighlightKind` captures (`Keyword`, `String`, `Comment`, `Function`, `Type`, `Number`, `Operator`) across representative language constructs.
 
 ---
 

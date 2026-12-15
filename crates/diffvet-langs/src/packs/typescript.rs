@@ -9,6 +9,7 @@ use crate::support::{LanguageSemantics, LanguageSupport, VisibilityModel};
 
 const SEMANTIC_QUERY: &str = include_str!("../../queries/typescript/semantic.scm");
 const SYMBOLS_QUERY: &str = include_str!("../../queries/typescript/symbols.scm");
+const HIGHLIGHTS_QUERY: &str = include_str!("../../queries/typescript/highlights.scm");
 
 /// Built-in Tree-sitter language pack for TypeScript, TSX, JavaScript, and JSX.
 ///
@@ -62,7 +63,7 @@ impl LanguageSupport for TypeScriptLanguage {
     }
 
     fn queries(&self) -> QueryPack {
-        QueryPack::new(SEMANTIC_QUERY, SYMBOLS_QUERY)
+        QueryPack::new(SEMANTIC_QUERY, SYMBOLS_QUERY).with_highlights(HIGHLIGHTS_QUERY)
     }
 
     fn semantics(&self) -> LanguageSemantics {

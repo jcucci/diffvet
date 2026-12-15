@@ -1779,3 +1779,328 @@ public struct Point
         assert_eq!(point.header_span.end_line, 8);
     }
 }
+
+#[test]
+fn highlight_kind_maps_standard_and_dotted_capture_names() {
+    use diffvet_langs::HighlightKind;
+
+    for kind in HighlightKind::ALL {
+        assert_eq!(
+            HighlightKind::from_capture_name(kind.capture_name()),
+            Some(kind)
+        );
+        assert_eq!(
+            HighlightKind::from_capture_name(&kind.to_string()),
+            Some(kind)
+        );
+    }
+    assert_eq!(
+        HighlightKind::from_capture_name("keyword.control"),
+        Some(HighlightKind::Keyword)
+    );
+    assert_eq!(
+        HighlightKind::from_capture_name("string.escape"),
+        Some(HighlightKind::String)
+    );
+    assert_eq!(
+        HighlightKind::from_capture_name("comment.documentation"),
+        Some(HighlightKind::Comment)
+    );
+    assert_eq!(
+        HighlightKind::from_capture_name("function.method"),
+        Some(HighlightKind::Function)
+    );
+    assert_eq!(
+        HighlightKind::from_capture_name("type.builtin"),
+        Some(HighlightKind::Type)
+    );
+    assert_eq!(
+        HighlightKind::from_capture_name("constant.builtin"),
+        Some(HighlightKind::Number)
+    );
+    assert_eq!(
+        HighlightKind::from_capture_name("operator.binary"),
+        Some(HighlightKind::Operator)
+    );
+    assert_eq!(HighlightKind::from_capture_name("variable"), None);
+    assert_eq!(HighlightKind::from_capture_name("_helper"), None);
+    assert_eq!(HighlightKind::from_capture_name(""), None);
+}
+
+#[cfg(feature = "lang-rust")]
+#[test]
+fn highlights_rust_tokens_and_multiline_ranges() {
+    use diffvet_langs::HighlightKind;
+
+    let src = "\
+/* multi-line
+   block comment */
+pub fn compute(count: usize) -> usize {
+    let label = \"ready\";
+    let total = count + 42;
+    println!(\"{label}: {total}\");
+    total
+}
+";
+    let registry = LanguageRegistry::with_defaults().expect("default registry");
+    let parsed = registry
+        .parse_for_path(Path::new("src/calc.rs"), src)
+        .unwrap()
+        .unwrap();
+    assert!(parsed.has_highlights());
+
+    let spans = parsed.highlight_spans();
+    let has_token = |needle: &str, kind: HighlightKind| {
+        spans
+            .iter()
+            .any(|s| s.kind == kind && s.slice(src) == Some(needle))
+    };
+
+    assert!(has_token("pub", HighlightKind::Keyword));
+    assert!(has_token("fn", HighlightKind::Keyword));
+    assert!(has_token("compute", HighlightKind::Function));
+    assert!(has_token("usize", HighlightKind::Type));
+    assert!(has_token("\"ready\"", HighlightKind::String));
+    assert!(has_token("42", HighlightKind::Number));
+    assert!(has_token("+", HighlightKind::Operator));
+    assert!(has_token("->", HighlightKind::Operator));
+    assert!(has_token("println!", HighlightKind::Function));
+
+    // Bounded line-range highlighting slices multi-line block comment accurately on line 2.
+    let per_line = parsed.highlight_line_ranges(&[(2, 5)]);
+    assert!(!per_line.contains_key(&1));
+    let line2 = per_line.get(&2).expect("line 2 comment");
+    assert_eq!(line2.len(), 1);
+    assert_eq!(line2[0].kind, HighlightKind::Comment);
+}
+
+#[cfg(feature = "lang-rust")]
+#[test]
+fn handles_missing_and_invalid_highlights_queries() {
+    use diffvet_langs::{HighlightSpan, Language, LanguageSupport, QueryPack};
+
+    #[derive(Debug)]
+    struct CustomHighlightPack {
+        id: &'static str,
+        ext: &'static [&'static str],
+        highlights: Option<&'static str>,
+    }
+
+    impl LanguageSupport for CustomHighlightPack {
+        fn id(&self) -> &'static str {
+            self.id
+        }
+        fn display_name(&self) -> &'static str {
+            self.id
+        }
+        fn extensions(&self) -> &'static [&'static str] {
+            self.ext
+        }
+        fn language(&self) -> Language {
+            LanguageRegistry::with_defaults()
+                .unwrap()
+                .get("rust")
+                .unwrap()
+                .language()
+        }
+        fn queries(&self) -> QueryPack {
+            let base = QueryPack::new("", "");
+            match self.highlights {
+                Some(q) => base.with_highlights(q),
+                None => base,
+            }
+        }
+    }
+
+    // Custom pack without highlights returns empty spans cleanly.
+    let mut custom = LanguageRegistry::new();
+    custom
+        .register(Box::new(CustomHighlightPack {
+            id: "no-hl",
+            ext: &["nohl"],
+            highlights: None,
+        }))
+        .unwrap();
+    let p = custom
+        .parse_for_path(Path::new("x.nohl"), "fn a() {}")
+        .unwrap()
+        .unwrap();
+    assert!(!p.has_highlights());
+    assert_eq!(p.highlight_spans(), Vec::<HighlightSpan>::new());
+    assert!(p.highlight_line_ranges(&[(1, 1)]).is_empty());
+
+    // Invalid highlights query fails registration with `query_name = "highlights"`.
+    let err = custom
+        .register(Box::new(CustomHighlightPack {
+            id: "bad-hl",
+            ext: &["badhl"],
+            highlights: Some("(nonexistent_node_kind) @keyword"),
+        }))
+        .unwrap_err();
+    assert!(matches!(
+        err,
+        LangError::QueryCompile {
+            language_id: "bad-hl",
+            query_name: "highlights",
+            ..
+        }
+    ));
+}
+
+#[cfg(feature = "lang-csharp")]
+#[test]
+fn highlights_csharp_tokens_including_interpolated_strings() {
+    use diffvet_langs::HighlightKind;
+
+    let src = "\
+// Process order
+public class OrderService {
+    public int Total(int count) {
+        var label = $\"count={Format(count)}\";
+        return count + 7;
+    }
+}
+";
+    let registry = LanguageRegistry::with_defaults().expect("default registry");
+    let spans = registry
+        .highlight_for_path(Path::new("OrderService.cs"), src)
+        .unwrap();
+    let has_token = |needle: &str, kind: HighlightKind| {
+        spans
+            .iter()
+            .any(|s| s.kind == kind && s.slice(src) == Some(needle))
+    };
+
+    assert!(has_token("// Process order", HighlightKind::Comment));
+    assert!(has_token("public", HighlightKind::Keyword));
+    assert!(has_token("class", HighlightKind::Keyword));
+    assert!(has_token("OrderService", HighlightKind::Type));
+    assert!(has_token("int", HighlightKind::Type));
+    assert!(has_token("Total", HighlightKind::Function));
+    assert!(has_token("Format", HighlightKind::Function));
+    assert!(has_token("count=", HighlightKind::String));
+    assert!(has_token("7", HighlightKind::Number));
+    assert!(has_token("+", HighlightKind::Operator));
+}
+
+#[cfg(feature = "lang-typescript")]
+#[test]
+fn highlights_typescript_tsx_and_javascript_tokens() {
+    use diffvet_langs::HighlightKind;
+
+    let ts_src = "\
+// Calculate total
+export interface Order { amount: number; }
+export const compute = (order: Order): string => {
+    const label = `total=${format(order.amount + 10)}`;
+    return label;
+};
+";
+    let registry = LanguageRegistry::with_defaults().expect("default registry");
+    for (path, is_ts) in [
+        ("src/calc.ts", true),
+        ("src/calc.tsx", true),
+        ("src/calc.js", false),
+    ] {
+        let src = if is_ts {
+            ts_src
+        } else {
+            "// Calculate total\nexport const compute = (order) => {\n    const label = `total=${format(order.amount + 10)}`;\n    return label;\n};\n"
+        };
+        let spans = registry.highlight_for_path(Path::new(path), src).unwrap();
+        let has_token = |needle: &str, kind: HighlightKind| {
+            spans
+                .iter()
+                .any(|s| s.kind == kind && s.slice(src) == Some(needle))
+        };
+
+        assert!(
+            has_token("// Calculate total", HighlightKind::Comment),
+            "{path}"
+        );
+        assert!(has_token("export", HighlightKind::Keyword), "{path}");
+        assert!(has_token("const", HighlightKind::Keyword), "{path}");
+        assert!(has_token("compute", HighlightKind::Function), "{path}");
+        assert!(has_token("format", HighlightKind::Function), "{path}");
+        assert!(has_token("`total=", HighlightKind::String), "{path}");
+        assert!(has_token("10", HighlightKind::Number), "{path}");
+        assert!(has_token("+", HighlightKind::Operator), "{path}");
+        if is_ts {
+            assert!(has_token("interface", HighlightKind::Keyword), "{path}");
+            assert!(has_token("Order", HighlightKind::Type), "{path}");
+            assert!(has_token("number", HighlightKind::Type), "{path}");
+        }
+    }
+}
+
+#[cfg(feature = "lang-go")]
+#[test]
+fn highlights_go_tokens() {
+    use diffvet_langs::HighlightKind;
+
+    let src = "\
+package calc
+
+// Add adds two values.
+func Add(a int, b int) int {
+    msg := \"sum\"
+    _ = fmt.Sprintf(\"%s\", msg)
+    return a + b + 1
+}
+";
+    let registry = LanguageRegistry::with_defaults().expect("default registry");
+    let spans = registry
+        .highlight_for_path(Path::new("calc/add.go"), src)
+        .unwrap();
+    let has_token = |needle: &str, kind: HighlightKind| {
+        spans
+            .iter()
+            .any(|s| s.kind == kind && s.slice(src) == Some(needle))
+    };
+
+    assert!(has_token("// Add adds two values.", HighlightKind::Comment));
+    assert!(has_token("package", HighlightKind::Keyword));
+    assert!(has_token("func", HighlightKind::Keyword));
+    assert!(has_token("Add", HighlightKind::Function));
+    assert!(has_token("Sprintf", HighlightKind::Function));
+    assert!(has_token("int", HighlightKind::Type));
+    assert!(has_token("\"sum\"", HighlightKind::String));
+    assert!(has_token("1", HighlightKind::Number));
+    assert!(has_token(":=", HighlightKind::Operator));
+    assert!(has_token("+", HighlightKind::Operator));
+}
+
+#[cfg(feature = "lang-python")]
+#[test]
+fn highlights_python_tokens_including_fstrings() {
+    use diffvet_langs::HighlightKind;
+
+    let src = "\
+# Compute score
+class Scorer:
+    def score(self, value: int) -> str:
+        msg = f\"val={helper(value + 3)}\"
+        return msg
+";
+    let registry = LanguageRegistry::with_defaults().expect("default registry");
+    let spans = registry
+        .highlight_for_path(Path::new("app/scorer.py"), src)
+        .unwrap();
+    let has_token = |needle: &str, kind: HighlightKind| {
+        spans
+            .iter()
+            .any(|s| s.kind == kind && s.slice(src) == Some(needle))
+    };
+
+    assert!(has_token("# Compute score", HighlightKind::Comment));
+    assert!(has_token("class", HighlightKind::Keyword));
+    assert!(has_token("def", HighlightKind::Keyword));
+    assert!(has_token("return", HighlightKind::Keyword));
+    assert!(has_token("Scorer", HighlightKind::Type));
+    assert!(has_token("int", HighlightKind::Type));
+    assert!(has_token("score", HighlightKind::Function));
+    assert!(has_token("helper", HighlightKind::Function));
+    assert!(has_token("f\"val=", HighlightKind::String));
+    assert!(has_token("3", HighlightKind::Number));
+    assert!(has_token("+", HighlightKind::Operator));
+}

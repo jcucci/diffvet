@@ -7,6 +7,7 @@ use crate::support::{LanguageSemantics, LanguageSupport, VisibilityLevel, Visibi
 
 const SEMANTIC_QUERY: &str = include_str!("../../queries/csharp/semantic.scm");
 const SYMBOLS_QUERY: &str = include_str!("../../queries/csharp/symbols.scm");
+const HIGHLIGHTS_QUERY: &str = include_str!("../../queries/csharp/highlights.scm");
 
 /// Built-in Tree-sitter language pack for C# (`.cs`).
 #[derive(Debug, Default, Clone, Copy)]
@@ -30,7 +31,7 @@ impl LanguageSupport for CSharpLanguage {
     }
 
     fn queries(&self) -> QueryPack {
-        QueryPack::new(SEMANTIC_QUERY, SYMBOLS_QUERY)
+        QueryPack::new(SEMANTIC_QUERY, SYMBOLS_QUERY).with_highlights(HIGHLIGHTS_QUERY)
     }
 
     fn semantics(&self) -> LanguageSemantics {

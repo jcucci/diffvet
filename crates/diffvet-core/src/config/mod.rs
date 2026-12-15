@@ -576,6 +576,7 @@ approve_prompt = "Code review approved via diffvet. Proceed with committing thes
 # next_hunk = "]h"
 # prev_hunk = "[h"
 # approve_hunk = "a"
+# toggle_line_numbers = "#"
 # gate_verdict = "v"
 "##;
 

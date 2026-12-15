@@ -84,6 +84,87 @@ pub enum SymbolKind {
     Type,
 }
 
+/// Standardized syntax-highlighting token category mapped from `highlights.scm` captures.
+///
+/// Maps directly onto `diffvet`'s `[theme]` syntax tokens (`syntax_keyword`, `syntax_string`,
+/// `syntax_comment`, `syntax_function`, `syntax_type`, `syntax_number`, `syntax_operator`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum HighlightKind {
+    /// Language keywords, control-flow statements, modifiers, and attributes (`@keyword`, `@attribute`).
+    Keyword,
+    /// String, character, regex, and escape literals (`@string`, `@character`, `@escape`).
+    String,
+    /// Line, block, and documentation comments (`@comment`, `@comment.documentation`).
+    Comment,
+    /// Function, method, and macro declarations or calls (`@function`, `@function.method`, `@function.macro`).
+    Function,
+    /// Type, class, struct, interface, enum, constructor, or module names (`@type`, `@constructor`, `@module`).
+    Type,
+    /// Numeric, boolean, and built-in constant literals (`@number`, `@float`, `@boolean`, `@constant`).
+    Number,
+    /// Arithmetic, logical, comparison, assignment, and arrow operators (`@operator`).
+    Operator,
+}
+
+impl HighlightKind {
+    /// All standardized syntax highlight categories in canonical order.
+    pub const ALL: [Self; 7] = [
+        Self::Keyword,
+        Self::String,
+        Self::Comment,
+        Self::Function,
+        Self::Type,
+        Self::Number,
+        Self::Operator,
+    ];
+
+    /// Canonical Tree-sitter capture name without leading `@`.
+    #[must_use]
+    pub const fn capture_name(self) -> &'static str {
+        match self {
+            Self::Keyword => "keyword",
+            Self::String => "string",
+            Self::Comment => "comment",
+            Self::Function => "function",
+            Self::Type => "type",
+            Self::Number => "number",
+            Self::Operator => "operator",
+        }
+    }
+
+    /// Resolves a Tree-sitter highlight capture name (including dotted sub-scopes such as
+    /// `keyword.control`, `function.method`, `type.builtin`, `constant.builtin`, or
+    /// `comment.documentation`) into a [`HighlightKind`].
+    ///
+    /// Unmapped captures (such as `@variable`, `@property`, `@punctuation.bracket`, or helper
+    /// `@_internal` captures) return `None` so callers render them with the default foreground.
+    #[must_use]
+    pub fn from_capture_name(name: &str) -> Option<Self> {
+        let normalized = name.strip_prefix('@').unwrap_or(name);
+        if normalized.is_empty() || normalized.starts_with('_') {
+            return None;
+        }
+        let head = normalized.split('.').next().unwrap_or(normalized);
+        match head {
+            "keyword" | "include" | "repeat" | "conditional" | "exception" | "storageclass"
+            | "attribute" | "label" => Some(Self::Keyword),
+            "string" | "character" | "escape" => Some(Self::String),
+            "comment" => Some(Self::Comment),
+            "function" | "method" => Some(Self::Function),
+            "type" | "constructor" | "module" | "namespace" | "tag" => Some(Self::Type),
+            "number" | "float" | "boolean" | "constant" => Some(Self::Number),
+            "operator" => Some(Self::Operator),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Display for HighlightKind {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "@{}", self.capture_name())
+    }
+}
+
 /// Declarative Tree-sitter `.scm` query sources bundled with a language pack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct QueryPack {

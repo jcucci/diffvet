@@ -8,6 +8,7 @@
 
 pub mod composer;
 pub mod context;
+pub mod highlight;
 pub mod keymap;
 pub mod state;
 pub mod terminal;
@@ -23,6 +24,7 @@ pub use context::{
     ContextExpansionOutcome, ExpandedContextLine, HunkContextExpansion, SURROUNDING_CONTEXT_STEP,
     next_hunk_context_expansion,
 };
+pub use highlight::{FileHighlights, build_file_highlights, render_highlighted_spans};
 pub use keymap::{
     DispatchOutcome, FooterHint, HelpEntry, HelpGroup, KeyDispatcher, Keymap, KeymapConflictError,
     key_event_to_stroke,

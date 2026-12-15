@@ -51,6 +51,8 @@ pub enum KeyAction {
     DismissSmell,
     /// Toggle visibility of the Mechanical lane (`m`).
     ToggleMechanical,
+    /// Cycle diff pane line-number gutter mode (`#`).
+    ToggleLineNumbers,
     /// Expand surrounding diff/AST context (`e`).
     ExpandContext,
     /// Open the Gate Verdict screen (`v`).
@@ -84,6 +86,7 @@ impl KeyAction {
         Self::KeepSmell,
         Self::DismissSmell,
         Self::ToggleMechanical,
+        Self::ToggleLineNumbers,
         Self::ExpandContext,
         Self::GateVerdict,
         Self::Help,
@@ -114,6 +117,7 @@ impl KeyAction {
             Self::KeepSmell => "keep_smell",
             Self::DismissSmell => "dismiss_smell",
             Self::ToggleMechanical => "toggle_mechanical",
+            Self::ToggleLineNumbers => "toggle_line_numbers",
             Self::ExpandContext => "expand_context",
             Self::GateVerdict => "gate_verdict",
             Self::Help => "help",
@@ -145,6 +149,7 @@ impl KeyAction {
             Self::KeepSmell => "f",
             Self::DismissSmell => "d",
             Self::ToggleMechanical => "m",
+            Self::ToggleLineNumbers => "#",
             Self::ExpandContext => "e",
             Self::GateVerdict => "v",
             Self::Help => "?",
@@ -178,6 +183,7 @@ impl FromStr for KeyAction {
             "keep_smell" => Ok(Self::KeepSmell),
             "dismiss_smell" => Ok(Self::DismissSmell),
             "toggle_mechanical" => Ok(Self::ToggleMechanical),
+            "toggle_line_numbers" => Ok(Self::ToggleLineNumbers),
             "expand_context" => Ok(Self::ExpandContext),
             "gate_verdict" => Ok(Self::GateVerdict),
             "help" => Ok(Self::Help),
@@ -765,6 +771,11 @@ mod tests {
         assert_eq!(config.get(KeyAction::HalfPageDown).to_string(), "ctrl+d");
         assert_eq!(config.get(KeyAction::Top).to_string(), "gg");
         assert_eq!(config.get(KeyAction::NextUnreviewed).to_string(), "space");
+        assert_eq!(config.get(KeyAction::ToggleLineNumbers).to_string(), "#");
+        assert_eq!(
+            "toggle_line_numbers".parse::<KeyAction>(),
+            Ok(KeyAction::ToggleLineNumbers)
+        );
     }
 
     #[test]

@@ -258,6 +258,10 @@ impl Keymap {
                 KeyAction::ToggleMechanical,
                 "Toggle Mechanical lane visibility",
             ),
+            (
+                KeyAction::ToggleLineNumbers,
+                "Cycle line-number gutter mode",
+            ),
             (KeyAction::ExpandContext, "Expand surrounding diff context"),
             (KeyAction::Help, "Toggle this keybindings help overlay"),
             (KeyAction::Quit, "Quit review session"),

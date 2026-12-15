@@ -13,11 +13,12 @@ use crossterm::event::KeyEvent;
 use diffvet_core::{
     AnalysisReport, CheckpointResolution, CommentAnchor, Config, DiffLineKind, DiffScopeSummary,
     DiffSet, FileAnalysis, FileDiff, FileStatus, Finding, GateVerdict, Hunk, HunkId, KeyAction,
-    KeyCode, KeyStroke, MechanicalReason, ReviewComment, ReviewLane,
+    KeyCode, KeyStroke, LineNumberMode, MechanicalReason, ReviewComment, ReviewLane,
 };
 
 use crate::composer::{CommentComposer, CommentEntry, ComposerEvent, format_anchor_badge};
 use crate::context::{ContextExpansionOutcome, HunkContextExpansion, next_hunk_context_expansion};
+use crate::highlight::{FileHighlights, build_file_highlights};
 use crate::keymap::{DispatchOutcome, KeyDispatcher, Keymap, key_event_to_stroke};
 use crate::theme::ResolvedTheme;
 use crate::verdict::{GateVerdictState, SessionSummary, VerdictSubmission};
@@ -519,6 +520,8 @@ pub struct AppState {
     checkpoint_resolution: Option<CheckpointResolution>,
     focus: FocusPane,
     show_mechanical: bool,
+    line_number_mode: LineNumberMode,
+    highlight_cache: HashMap<usize, FileHighlights>,
     selected_file_idx: Option<usize>,
     sidebar_rows: Vec<SidebarRow>,
     sidebar_scroll: usize,
@@ -557,6 +560,7 @@ impl AppState {
 
         let smell_states = vec![SmellTriageState::Pending; input.report.findings.len()];
         let sidebar_rows = build_sidebar_rows(&input.report, true);
+        let line_number_mode = input.config.ui.line_numbers;
         let mut state = Self {
             diff: input.diff,
             report: input.report,
@@ -567,6 +571,8 @@ impl AppState {
             checkpoint_resolution: input.checkpoint_resolution,
             focus: FocusPane::Diff,
             show_mechanical: true,
+            line_number_mode,
+            highlight_cache: HashMap::new(),
             selected_file_idx: None,
             sidebar_rows,
             sidebar_scroll: 0,
@@ -648,6 +654,36 @@ impl AppState {
     #[must_use]
     pub const fn show_mechanical(&self) -> bool {
         self.show_mechanical
+    }
+
+    /// Returns the active diff pane [`LineNumberMode`] (initialized from `[ui].line_numbers`
+    /// and toggleable live via [`KeyAction::ToggleLineNumbers`]).
+    #[must_use]
+    pub const fn line_number_mode(&self) -> LineNumberMode {
+        self.line_number_mode
+    }
+
+    /// Sets the active diff pane [`LineNumberMode`].
+    pub fn set_line_number_mode(&mut self, mode: LineNumberMode) {
+        self.line_number_mode = mode;
+    }
+
+    /// Cycles the active diff pane line-number gutter mode (`hybrid` -> `absolute` -> `relative`
+    /// -> `off` -> `hybrid`) and reports the new mode in the status bar.
+    pub fn cycle_line_number_mode(&mut self) {
+        self.line_number_mode = self.line_number_mode.next();
+        self.status_message = Some(format!("Line numbers: {}", self.line_number_mode));
+    }
+
+    /// Returns cached Tree-sitter syntax highlights for the currently selected file when
+    /// `[ui].syntax_highlighting` is enabled.
+    #[must_use]
+    pub fn selected_file_highlights(&self) -> Option<&FileHighlights> {
+        if !self.config.ui.syntax_highlighting {
+            return None;
+        }
+        let analysis = self.selected_file_analysis()?;
+        self.highlight_cache.get(&analysis.file_index)
     }
 
     /// Returns the active modal overlay state.
@@ -1489,6 +1525,7 @@ impl AppState {
             KeyAction::DismissSmell => self.toggle_dismiss_smell_or_delete_comment(),
             KeyAction::Comment => self.open_comment_composer(),
             KeyAction::ToggleMechanical => self.toggle_mechanical_lane(),
+            KeyAction::ToggleLineNumbers => self.cycle_line_number_mode(),
             KeyAction::ExpandContext => self.expand_active_hunk_context(),
             KeyAction::GateVerdict => self.open_gate_verdict(),
             KeyAction::Help => {
@@ -1515,6 +1552,7 @@ impl AppState {
             return;
         };
 
+        let file_index = file_analysis.file_index;
         self.selected_file_idx = Some(analysis_index);
         self.visited_files.insert(analysis_index);
         self.diff_view = DiffViewState::for_file_with_state(
@@ -1526,7 +1564,19 @@ impl AppState {
             &self.comments,
             self.diff_view.viewport_height,
         );
+        self.ensure_highlights_for_file(file_index);
         self.ensure_sidebar_selection_visible();
+    }
+
+    fn ensure_highlights_for_file(&mut self, file_index: usize) {
+        if !self.config.ui.syntax_highlighting || self.highlight_cache.contains_key(&file_index) {
+            return;
+        }
+        let Some(file_diff) = self.diff.files.get(file_index) else {
+            return;
+        };
+        let highlights = build_file_highlights(file_diff, &self.expanded_contexts);
+        self.highlight_cache.insert(file_index, highlights);
     }
 
     /// Approves the active hunk, collapses it, and smoothly advances to the next unreviewed hunk.
@@ -2089,6 +2139,8 @@ impl AppState {
             ContextExpansionOutcome::Expanded(exp) => {
                 let label = exp.label.clone();
                 self.expanded_contexts.insert(hunk_id, exp);
+                self.highlight_cache.remove(&file_index);
+                self.ensure_highlights_for_file(file_index);
                 self.rebuild_current_diff_view_preserving_cursor();
                 self.status_message = Some(format!("Expanded context: {label}"));
             }
