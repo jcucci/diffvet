@@ -6,11 +6,18 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
+use std::time::{Duration, Instant};
 
 use crossterm::event::{
     KeyCode as CrosstermKeyCode, KeyEvent, KeyEventKind, KeyModifiers as CrosstermModifiers,
 };
 use diffvet_core::{KeyAction, KeyChord, KeyCode, KeyModifiers, KeyStroke, KeybindingsConfig};
+
+/// Default timeout before an incomplete multi-key chord or numeric count prefix expires.
+pub const DEFAULT_CHORD_TIMEOUT: Duration = Duration::from_millis(1000);
+
+/// Upper bound on accumulated numeric Vim motion counts (`e.g., 10j`, `3]h`, `5000G`).
+pub const MAX_MOTION_COUNT: usize = 100_000;
 
 /// Validation error returned when constructing a [`Keymap`] directly from conflicting bindings.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -230,18 +237,33 @@ impl Keymap {
         let nav_actions = [
             (KeyAction::LineDown, "Move down one line / next file"),
             (KeyAction::LineUp, "Move up one line / previous file"),
+            (KeyAction::ScrollLeft, "Scroll diff left"),
+            (KeyAction::ScrollRight, "Scroll diff right"),
+            (KeyAction::ScrollLineStart, "Scroll to start of line"),
+            (KeyAction::ScrollLineEnd, "Scroll to end of line"),
             (KeyAction::NextHunk, "Jump to next hunk"),
             (KeyAction::PrevHunk, "Jump to previous hunk"),
+            (KeyAction::NextFile, "Jump to next file"),
+            (KeyAction::PrevFile, "Jump to previous file"),
             (KeyAction::HalfPageDown, "Scroll down half page"),
             (KeyAction::HalfPageUp, "Scroll up half page"),
             (KeyAction::PageDown, "Scroll down full page"),
             (KeyAction::PageUp, "Scroll up full page"),
-            (KeyAction::Top, "Jump to top of diff / file list"),
-            (KeyAction::Bottom, "Jump to bottom of diff / file list"),
+            (KeyAction::Top, "Jump to top (or {count}gg)"),
+            (KeyAction::Bottom, "Jump to bottom (or {count}G)"),
+            (KeyAction::CenterView, "Center viewport on cursor line"),
+            (KeyAction::TopView, "Align cursor to top of viewport"),
+            (KeyAction::BottomView, "Align cursor to bottom of viewport"),
+            (KeyAction::FocusSidebar, "Focus file sidebar pane"),
+            (KeyAction::FocusDiff, "Focus diff viewer pane"),
             (KeyAction::NextUnreviewed, "Jump to next unreviewed hunk"),
-            (KeyAction::Search, "Search within diff"),
+            (KeyAction::Search, "Search forward in diff"),
+            (KeyAction::SearchBackward, "Search backward in diff"),
             (KeyAction::SearchNext, "Next search match (or next hunk)"),
-            (KeyAction::SearchPrev, "Previous search match"),
+            (
+                KeyAction::SearchPrev,
+                "Previous search match (or prev hunk)",
+            ),
         ];
 
         let triage_actions = [
@@ -267,7 +289,36 @@ impl Keymap {
             (KeyAction::Quit, "Quit review session"),
         ];
 
+        vec![
+            HelpGroup {
+                title: "Navigation",
+                entries: self.build_help_entries(&nav_actions),
+            },
+            HelpGroup {
+                title: "Review & Triage",
+                entries: self.build_help_entries(&triage_actions),
+            },
+            HelpGroup {
+                title: "View & Session",
+                entries: self.build_help_entries(&session_actions),
+            },
+            HelpGroup {
+                title: "Built-in Controls",
+                entries: self.builtin_help_entries(),
+            },
+        ]
+    }
+
+    fn builtin_help_entries(&self) -> Vec<HelpEntry> {
         let mut builtin_entries = Vec::new();
+
+        if ('1'..='9').any(|d| !self.claims_stroke(KeyStroke::char(d))) {
+            builtin_entries.push(HelpEntry {
+                action: None,
+                binding: "1-9".to_owned(),
+                description: "Numeric count prefix (e.g., 10j, 3]h, 150G)",
+            });
+        }
 
         // Mention `p` as a convenience previous-hunk alias only when the user has not claimed `p`.
         if !self.claims_stroke(KeyStroke::char('p')) {
@@ -282,7 +333,7 @@ impl Keymap {
             builtin_entries.push(HelpEntry {
                 action: None,
                 binding: pane_keys,
-                description: "Switch focus between Sidebar and Diff",
+                description: "Toggle focus between Sidebar and Diff",
             });
         }
 
@@ -308,7 +359,7 @@ impl Keymap {
         builtin_entries.push(HelpEntry {
             action: None,
             binding: "Esc".to_owned(),
-            description: "Cancel chord / close overlay",
+            description: "Cancel chord/count · clear search · close",
         });
         builtin_entries.push(HelpEntry {
             action: None,
@@ -316,24 +367,7 @@ impl Keymap {
             description: "Force quit review session",
         });
 
-        vec![
-            HelpGroup {
-                title: "Navigation",
-                entries: self.build_help_entries(&nav_actions),
-            },
-            HelpGroup {
-                title: "Review & Triage",
-                entries: self.build_help_entries(&triage_actions),
-            },
-            HelpGroup {
-                title: "View & Session",
-                entries: self.build_help_entries(&session_actions),
-            },
-            HelpGroup {
-                title: "Built-in Controls",
-                entries: builtin_entries,
-            },
-        ]
+        builtin_entries
     }
 
     fn build_help_entries(&self, items: &[(KeyAction, &'static str)]) -> Vec<HelpEntry> {
@@ -348,55 +382,28 @@ impl Keymap {
     }
 
     fn unclaimed_pane_switch_label(&self) -> Option<String> {
-        let mut keys = Vec::new();
-        if !self.claims_stroke(KeyStroke {
+        if self.claims_stroke(KeyStroke {
             modifiers: KeyModifiers::NONE,
             code: KeyCode::Tab,
         }) {
-            keys.push("Tab");
+            None
+        } else {
+            Some("Tab".to_owned())
         }
-        if !self.claims_stroke(KeyStroke::char('h')) {
-            keys.push("h");
-        }
-        if !self.claims_stroke(KeyStroke::char('l')) {
-            keys.push("l");
-        }
-        if keys.is_empty() {
-            if !self.claims_stroke(KeyStroke {
-                modifiers: KeyModifiers::NONE,
-                code: KeyCode::Left,
-            }) && !self.claims_stroke(KeyStroke {
-                modifiers: KeyModifiers::NONE,
-                code: KeyCode::Right,
-            }) {
-                keys.push("left / right");
-            } else {
-                return None;
-            }
-        }
-        Some(keys.join(" / "))
     }
 
-    fn footer_pane_hint_key(&self) -> Option<&'static str> {
-        if !self.claims_stroke(KeyStroke {
+    fn footer_pane_hint_key(&self) -> String {
+        if self.claims_stroke(KeyStroke {
             modifiers: KeyModifiers::NONE,
             code: KeyCode::Tab,
         }) {
-            Some("Tab")
-        } else if !self.claims_stroke(KeyStroke::char('h'))
-            && !self.claims_stroke(KeyStroke::char('l'))
-        {
-            Some("h/l")
-        } else if !self.claims_stroke(KeyStroke {
-            modifiers: KeyModifiers::NONE,
-            code: KeyCode::Left,
-        }) && !self.claims_stroke(KeyStroke {
-            modifiers: KeyModifiers::NONE,
-            code: KeyCode::Right,
-        }) {
-            Some("←/→")
+            format!(
+                "{}/{}",
+                self.binding_label(KeyAction::FocusSidebar),
+                self.binding_label(KeyAction::FocusDiff)
+            )
         } else {
-            None
+            "Tab".to_owned()
         }
     }
 
@@ -447,12 +454,10 @@ impl Keymap {
             },
         ];
 
-        if let Some(pane_key) = self.footer_pane_hint_key() {
-            hints.push(FooterHint {
-                keys: pane_key.to_owned(),
-                label: "pane",
-            });
-        }
+        hints.push(FooterHint {
+            keys: self.footer_pane_hint_key(),
+            label: "pane",
+        });
 
         hints.push(FooterHint {
             keys: self.binding_label(KeyAction::Help),
@@ -461,6 +466,10 @@ impl Keymap {
         hints.push(FooterHint {
             keys: self.binding_label(KeyAction::Quit),
             label: "quit",
+        });
+        hints.push(FooterHint {
+            keys: self.binding_label(KeyAction::Search),
+            label: "search",
         });
         hints.push(FooterHint {
             keys: format!(
@@ -498,39 +507,77 @@ impl Keymap {
 /// Outcome of feeding a single [`KeyStroke`] into [`KeyDispatcher`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DispatchOutcome {
-    /// A configured [`KeyAction`] chord completed.
-    Action(KeyAction),
-    /// The input buffer is a valid prefix of one or more configured chords.
+    /// A configured [`KeyAction`] chord completed, optionally preceded by a Vim numeric count.
+    Action {
+        /// Resolved action to execute.
+        action: KeyAction,
+        /// Optional numeric count prefix (e.g., `Some(10)` for `10j`, `Some(3)` for `3]h`).
+        count: Option<usize>,
+    },
+    /// The input buffer holds a pending numeric count prefix and/or partial multi-key chord.
     Pending,
-    /// An in-progress chord was aborted by `Esc` or a non-matching stroke.
+    /// An in-progress chord or count was aborted by `Esc` or a non-matching stroke.
     Cancelled,
-    /// The stroke did not match any configured chord or chord prefix (buffer was empty).
-    Unmatched(KeyStroke),
+    /// The stroke did not match any configured chord or chord prefix (no chord was pending).
+    /// Carries any accumulated count prefix so built-in navigation aliases (e.g. `3p`, `5↓`)
+    /// can honor counts cleanly.
+    Unmatched {
+        /// The unmatched keystroke.
+        stroke: KeyStroke,
+        /// Optional numeric count prefix that preceded `stroke`.
+        count: Option<usize>,
+    },
 }
 
-/// Stateful multi-key chord dispatcher operating against a [`Keymap`].
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Stateful multi-key chord and numeric count-prefix dispatcher operating against a [`Keymap`].
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyDispatcher {
     pending: Vec<KeyStroke>,
+    pending_count: Option<usize>,
+    last_input_at: Option<Instant>,
+    timeout: Duration,
+}
+
+impl Default for KeyDispatcher {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 impl KeyDispatcher {
-    /// Creates an idle [`KeyDispatcher`] with no buffered chord strokes.
+    /// Creates an idle [`KeyDispatcher`] using [`DEFAULT_CHORD_TIMEOUT`].
     #[must_use]
     pub const fn new() -> Self {
+        Self::with_timeout(DEFAULT_CHORD_TIMEOUT)
+    }
+
+    /// Creates an idle [`KeyDispatcher`] with a custom pending chord/count `timeout`.
+    #[must_use]
+    pub const fn with_timeout(timeout: Duration) -> Self {
         Self {
             pending: Vec::new(),
+            pending_count: None,
+            last_input_at: None,
+            timeout,
         }
     }
 
-    /// Clears any buffered chord prefix.
+    /// Clears any buffered chord prefix and numeric count.
     pub fn clear(&mut self) {
         self.pending.clear();
+        self.pending_count = None;
+        self.last_input_at = None;
     }
 
-    /// Returns `true` when waiting for the remainder of a multi-key chord.
+    /// Returns `true` when waiting for the remainder of a multi-key chord or numeric count.
     #[must_use]
     pub fn has_pending(&self) -> bool {
+        !self.pending.is_empty() || self.pending_count.is_some()
+    }
+
+    /// Returns `true` when waiting specifically for the remainder of a multi-key chord.
+    #[must_use]
+    pub fn has_pending_chord(&self) -> bool {
         !self.pending.is_empty()
     }
 
@@ -540,49 +587,134 @@ impl KeyDispatcher {
         &self.pending
     }
 
-    /// Formats the buffered chord prefix for display in the status footer (e.g., `"g…"`, `"]…"`).
+    /// Returns the buffered numeric count prefix, if any.
+    #[must_use]
+    pub const fn pending_count(&self) -> Option<usize> {
+        self.pending_count
+    }
+
+    /// Returns the configured chord/count inactivity timeout.
+    #[must_use]
+    pub const fn timeout(&self) -> Duration {
+        self.timeout
+    }
+
+    /// Returns `true` if buffered chord/count input has exceeded [`Self::timeout`] at `now`.
+    #[must_use]
+    pub fn is_timed_out(&self, now: Instant) -> bool {
+        self.has_pending()
+            && self
+                .last_input_at
+                .is_some_and(|last| now.saturating_duration_since(last) >= self.timeout)
+    }
+
+    /// Clears buffered chord/count input if it has timed out at `now`, returning `true` if cleared.
+    pub fn expire_if_timed_out(&mut self, now: Instant) -> bool {
+        if self.is_timed_out(now) {
+            self.clear();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Formats the buffered count and/or chord prefix for status bar display
+    /// (e.g., `"g…"`, `"]…"`, `"10…"`, `"3]…"`).
     #[must_use]
     pub fn pending_display(&self) -> Option<String> {
-        if self.pending.is_empty() {
+        if !self.has_pending() {
             return None;
         }
         let mut out = String::new();
+        if let Some(count) = self.pending_count {
+            out.push_str(&count.to_string());
+        }
         for (idx, stroke) in self.pending.iter().enumerate() {
-            if idx > 0 {
+            let formatted = stroke.to_string();
+            if idx > 0 || (self.pending_count.is_some() && formatted.chars().count() > 1) {
                 out.push(' ');
             }
-            out.push_str(&stroke.to_string());
+            out.push_str(&formatted);
         }
         out.push('…');
         Some(out)
     }
 
-    /// Feeds `stroke` into the chord state machine using `keymap`.
+    /// Feeds `stroke` into the chord/count state machine using `keymap` at [`Instant::now`].
     pub fn feed(&mut self, stroke: KeyStroke, keymap: &Keymap) -> DispatchOutcome {
-        let had_pending = !self.pending.is_empty();
+        self.feed_at(stroke, keymap, Instant::now())
+    }
 
-        // `Esc` always cancels an in-progress chord immediately.
+    /// Feeds `stroke` into the chord/count state machine using `keymap` at timestamp `now`.
+    pub fn feed_at(&mut self, stroke: KeyStroke, keymap: &Keymap, now: Instant) -> DispatchOutcome {
+        if self.is_timed_out(now) {
+            self.clear();
+        }
+
+        let had_pending_chord = !self.pending.is_empty();
+        let had_pending = had_pending_chord || self.pending_count.is_some();
+
+        // `Esc` always cancels an in-progress chord or count immediately.
         if had_pending && stroke.code == KeyCode::Esc && stroke.modifiers.is_empty() {
-            self.pending.clear();
+            self.clear();
             return DispatchOutcome::Cancelled;
+        }
+
+        // Accumulate Vim-style numeric count prefixes when not mid-chord:
+        // - `1`..=`9` start (or continue) a count unless explicitly claimed in `[keybindings]`.
+        // - `0` continues an active count (`10`, `200`), while bare `0` dispatches normally
+        //   (`ScrollLineStart`).
+        if !had_pending_chord && stroke.modifiers.is_empty() {
+            match stroke.code {
+                KeyCode::Char(ch @ '1'..='9')
+                    if self.pending_count.is_some() || !keymap.claims_stroke(stroke) =>
+                {
+                    let digit = usize::from((ch as u8) - b'0');
+                    let next = self
+                        .pending_count
+                        .unwrap_or(0)
+                        .saturating_mul(10)
+                        .saturating_add(digit)
+                        .min(MAX_MOTION_COUNT);
+                    self.pending_count = Some(next);
+                    self.last_input_at = Some(now);
+                    return DispatchOutcome::Pending;
+                }
+                KeyCode::Char('0') if self.pending_count.is_some() => {
+                    let next = self
+                        .pending_count
+                        .unwrap_or(0)
+                        .saturating_mul(10)
+                        .min(MAX_MOTION_COUNT);
+                    self.pending_count = Some(next);
+                    self.last_input_at = Some(now);
+                    return DispatchOutcome::Pending;
+                }
+                _ => {}
+            }
         }
 
         self.pending.push(stroke);
 
         if let Some(action) = keymap.exact_match(&self.pending) {
+            let count = self.pending_count.take();
             self.pending.clear();
-            return DispatchOutcome::Action(action);
+            self.last_input_at = None;
+            return DispatchOutcome::Action { action, count };
         }
 
         if keymap.has_prefix(&self.pending) {
+            self.last_input_at = Some(now);
             return DispatchOutcome::Pending;
         }
 
+        let count = self.pending_count.take();
         self.pending.clear();
-        if had_pending {
+        self.last_input_at = None;
+        if had_pending_chord {
             DispatchOutcome::Cancelled
         } else {
-            DispatchOutcome::Unmatched(stroke)
+            DispatchOutcome::Unmatched { stroke, count }
         }
     }
 }
@@ -673,13 +805,17 @@ pub fn key_event_to_stroke(event: KeyEvent) -> Option<KeyStroke> {
 mod tests {
     use std::collections::BTreeMap;
     use std::path::Path;
+    use std::time::{Duration, Instant};
 
     use crossterm::event::{
         KeyCode as CrosstermKeyCode, KeyEvent, KeyEventKind, KeyModifiers as CrosstermModifiers,
     };
     use diffvet_core::{Config, KeyAction, KeyChord, KeyCode, KeyModifiers, KeyStroke};
 
-    use super::{DispatchOutcome, KeyDispatcher, Keymap, KeymapConflictError, key_event_to_stroke};
+    use super::{
+        DEFAULT_CHORD_TIMEOUT, DispatchOutcome, KeyDispatcher, Keymap, KeymapConflictError,
+        MAX_MOTION_COUNT, key_event_to_stroke,
+    };
 
     #[test]
     fn dispatches_single_keys_modifiers_and_multi_key_chords() {
@@ -689,7 +825,10 @@ mod tests {
         // Single key `j` -> LineDown.
         assert_eq!(
             dispatcher.feed(KeyStroke::char('j'), &keymap),
-            DispatchOutcome::Action(KeyAction::LineDown)
+            DispatchOutcome::Action {
+                action: KeyAction::LineDown,
+                count: None,
+            }
         );
         assert!(!dispatcher.has_pending());
 
@@ -704,7 +843,10 @@ mod tests {
         };
         assert_eq!(
             dispatcher.feed(ctrl_d, &keymap),
-            DispatchOutcome::Action(KeyAction::HalfPageDown)
+            DispatchOutcome::Action {
+                action: KeyAction::HalfPageDown,
+                count: None,
+            }
         );
 
         // Two-key chord `gg` -> Top.
@@ -715,23 +857,185 @@ mod tests {
         assert_eq!(dispatcher.pending_display().as_deref(), Some("g…"));
         assert_eq!(
             dispatcher.feed(KeyStroke::char('g'), &keymap),
-            DispatchOutcome::Action(KeyAction::Top)
+            DispatchOutcome::Action {
+                action: KeyAction::Top,
+                count: None,
+            }
         );
         assert!(!dispatcher.has_pending());
 
-        // Two-key chord `]h` -> NextHunk.
+        // Two-key chord `]h` -> NextHunk, `]f` -> NextFile, `zz`/`zt`/`zb` -> viewport alignment.
         assert_eq!(
             dispatcher.feed(KeyStroke::char(']'), &keymap),
             DispatchOutcome::Pending
         );
         assert_eq!(
             dispatcher.feed(KeyStroke::char('h'), &keymap),
-            DispatchOutcome::Action(KeyAction::NextHunk)
+            DispatchOutcome::Action {
+                action: KeyAction::NextHunk,
+                count: None,
+            }
+        );
+        assert_eq!(
+            dispatcher.feed(KeyStroke::char(']'), &keymap),
+            DispatchOutcome::Pending
+        );
+        assert_eq!(
+            dispatcher.feed(KeyStroke::char('f'), &keymap),
+            DispatchOutcome::Action {
+                action: KeyAction::NextFile,
+                count: None,
+            }
+        );
+        for (second, expected) in [
+            ('z', KeyAction::CenterView),
+            ('t', KeyAction::TopView),
+            ('b', KeyAction::BottomView),
+        ] {
+            assert_eq!(
+                dispatcher.feed(KeyStroke::char('z'), &keymap),
+                DispatchOutcome::Pending
+            );
+            assert_eq!(dispatcher.pending_display().as_deref(), Some("z…"));
+            assert_eq!(
+                dispatcher.feed(KeyStroke::char(second), &keymap),
+                DispatchOutcome::Action {
+                    action: expected,
+                    count: None,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn accumulates_numeric_count_prefixes_and_preserves_bare_zero_motion() {
+        let keymap = Keymap::default();
+        let mut dispatcher = KeyDispatcher::new();
+
+        // Bare `0` dispatches `ScrollLineStart` immediately.
+        assert_eq!(
+            dispatcher.feed(KeyStroke::char('0'), &keymap),
+            DispatchOutcome::Action {
+                action: KeyAction::ScrollLineStart,
+                count: None,
+            }
+        );
+
+        // `10j` accumulates count=10 then dispatches `LineDown`.
+        assert_eq!(
+            dispatcher.feed(KeyStroke::char('1'), &keymap),
+            DispatchOutcome::Pending
+        );
+        assert_eq!(dispatcher.pending_count(), Some(1));
+        assert_eq!(dispatcher.pending_display().as_deref(), Some("1…"));
+        assert_eq!(
+            dispatcher.feed(KeyStroke::char('0'), &keymap),
+            DispatchOutcome::Pending
+        );
+        assert_eq!(dispatcher.pending_count(), Some(10));
+        assert_eq!(dispatcher.pending_display().as_deref(), Some("10…"));
+        assert_eq!(
+            dispatcher.feed(KeyStroke::char('j'), &keymap),
+            DispatchOutcome::Action {
+                action: KeyAction::LineDown,
+                count: Some(10),
+            }
+        );
+        assert!(!dispatcher.has_pending());
+
+        // `3]h` combines count prefix with a two-key chord.
+        assert_eq!(
+            dispatcher.feed(KeyStroke::char('3'), &keymap),
+            DispatchOutcome::Pending
+        );
+        assert_eq!(
+            dispatcher.feed(KeyStroke::char(']'), &keymap),
+            DispatchOutcome::Pending
+        );
+        assert_eq!(dispatcher.pending_display().as_deref(), Some("3]…"));
+        assert_eq!(
+            dispatcher.feed(KeyStroke::char('h'), &keymap),
+            DispatchOutcome::Action {
+                action: KeyAction::NextHunk,
+                count: Some(3),
+            }
         );
     }
 
     #[test]
-    fn cancels_pending_chord_on_esc_or_invalid_continuation() {
+    fn passes_counts_through_unmatched_aliases_and_saturates_huge_counts() {
+        let keymap = Keymap::default();
+        let mut dispatcher = KeyDispatcher::new();
+
+        // `3p` passes count through `Unmatched` for built-in fallback aliases and clears buffer.
+        assert_eq!(
+            dispatcher.feed(KeyStroke::char('3'), &keymap),
+            DispatchOutcome::Pending
+        );
+        assert_eq!(dispatcher.pending_count(), Some(3));
+        assert_eq!(
+            dispatcher.feed(KeyStroke::char('p'), &keymap),
+            DispatchOutcome::Unmatched {
+                stroke: KeyStroke::char('p'),
+                count: Some(3),
+            }
+        );
+        assert!(!dispatcher.has_pending());
+
+        // Huge digit runs saturate cleanly at `MAX_MOTION_COUNT` and reset on dispatch.
+        for _ in 0..10 {
+            assert_eq!(
+                dispatcher.feed(KeyStroke::char('9'), &keymap),
+                DispatchOutcome::Pending
+            );
+        }
+        assert_eq!(dispatcher.pending_count(), Some(MAX_MOTION_COUNT));
+        assert_eq!(
+            dispatcher.feed(KeyStroke::char('G'), &keymap),
+            DispatchOutcome::Action {
+                action: KeyAction::Bottom,
+                count: Some(MAX_MOTION_COUNT),
+            }
+        );
+        assert_eq!(dispatcher.pending_count(), None);
+        assert!(!dispatcher.has_pending());
+    }
+
+    #[test]
+    fn expires_stale_chords_and_counts_cleanly_after_timeout() {
+        let keymap = Keymap::default();
+        let mut dispatcher = KeyDispatcher::new();
+        let t0 = Instant::now();
+
+        assert_eq!(
+            dispatcher.feed_at(KeyStroke::char('g'), &keymap, t0),
+            DispatchOutcome::Pending
+        );
+        assert!(!dispatcher.expire_if_timed_out(t0 + Duration::from_millis(500)));
+        assert!(dispatcher.has_pending());
+        assert!(dispatcher.expire_if_timed_out(t0 + DEFAULT_CHORD_TIMEOUT));
+        assert!(!dispatcher.has_pending());
+
+        // Feeding a key after timeout clears stale count and dispatches fresh stroke cleanly.
+        assert_eq!(
+            dispatcher.feed_at(KeyStroke::char('5'), &keymap, t0),
+            DispatchOutcome::Pending
+        );
+        assert_eq!(
+            dispatcher.feed_at(
+                KeyStroke::char('j'),
+                &keymap,
+                t0 + DEFAULT_CHORD_TIMEOUT + Duration::from_millis(50)
+            ),
+            DispatchOutcome::Action {
+                action: KeyAction::LineDown,
+                count: None,
+            }
+        );
+    }
+
+    #[test]
+    fn cancels_pending_chord_and_count_on_esc_or_invalid_continuation() {
         let keymap = Keymap::default();
         let mut dispatcher = KeyDispatcher::new();
 
@@ -751,6 +1055,28 @@ mod tests {
         );
         assert!(!dispatcher.has_pending());
 
+        // Count + Esc cancels cleanly.
+        assert_eq!(
+            dispatcher.feed(KeyStroke::char('4'), &keymap),
+            DispatchOutcome::Pending
+        );
+        assert_eq!(
+            dispatcher.feed(
+                KeyStroke {
+                    modifiers: KeyModifiers::NONE,
+                    code: KeyCode::Esc,
+                },
+                &keymap
+            ),
+            DispatchOutcome::Cancelled
+        );
+        assert!(!dispatcher.has_pending());
+
+        // Count + invalid chord continuation cancels both count and chord.
+        assert_eq!(
+            dispatcher.feed(KeyStroke::char('2'), &keymap),
+            DispatchOutcome::Pending
+        );
         assert_eq!(
             dispatcher.feed(KeyStroke::char('['), &keymap),
             DispatchOutcome::Pending
@@ -763,8 +1089,11 @@ mod tests {
 
         // Unmatched stroke with empty buffer returns Unmatched.
         assert_eq!(
-            dispatcher.feed(KeyStroke::char('z'), &keymap),
-            DispatchOutcome::Unmatched(KeyStroke::char('z'))
+            dispatcher.feed(KeyStroke::char('x'), &keymap),
+            DispatchOutcome::Unmatched {
+                stroke: KeyStroke::char('x'),
+                count: None,
+            }
         );
     }
 
@@ -800,7 +1129,10 @@ next_unreviewed = "enter"
         );
         assert_eq!(
             dispatcher.feed(KeyStroke::char('t'), &keymap),
-            DispatchOutcome::Action(KeyAction::Top)
+            DispatchOutcome::Action {
+                action: KeyAction::Top,
+                count: None,
+            }
         );
 
         // Remapped `f1` triggers Help; old `?` is now unmatched.
@@ -812,11 +1144,17 @@ next_unreviewed = "enter"
                 },
                 &keymap
             ),
-            DispatchOutcome::Action(KeyAction::Help)
+            DispatchOutcome::Action {
+                action: KeyAction::Help,
+                count: None,
+            }
         );
         assert_eq!(
             dispatcher.feed(KeyStroke::char('?'), &keymap),
-            DispatchOutcome::Unmatched(KeyStroke::char('?'))
+            DispatchOutcome::Unmatched {
+                stroke: KeyStroke::char('?'),
+                count: None,
+            }
         );
 
         // Help groups and footer hints reflect remapped bindings dynamically.

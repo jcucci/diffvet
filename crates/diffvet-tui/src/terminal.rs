@@ -25,6 +25,9 @@ use crate::ui;
 /// Event poll interval so the header elapsed timer ticks smoothly while idle.
 const EVENT_POLL_INTERVAL: Duration = Duration::from_millis(250);
 
+/// Shorter poll interval while a multi-key chord or count prefix is pending so timeout clears crisply.
+const PENDING_POLL_INTERVAL: Duration = Duration::from_millis(100);
+
 static TERMINAL_ACTIVE: AtomicBool = AtomicBool::new(false);
 static PANIC_HOOK_INSTALLED: Once = Once::new();
 
@@ -149,7 +152,13 @@ fn run_event_loop(
             needs_redraw = false;
         }
 
-        if event::poll(EVENT_POLL_INTERVAL)? {
+        let poll_interval = if state.dispatcher().has_pending() {
+            PENDING_POLL_INTERVAL
+        } else {
+            EVENT_POLL_INTERVAL
+        };
+
+        if event::poll(poll_interval)? {
             match event::read()? {
                 Event::Key(key_event) => {
                     state.handle_key_event(key_event);
@@ -165,7 +174,7 @@ fn run_event_loop(
             }
         }
 
-        if state.elapsed().as_secs() != last_rendered_sec {
+        if state.tick_pending_timeout() || state.elapsed().as_secs() != last_rendered_sec {
             needs_redraw = true;
         }
     }

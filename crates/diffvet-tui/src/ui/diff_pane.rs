@@ -17,7 +17,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 
 use crate::composer::{CommentEntry, format_anchor_badge};
-use crate::highlight::{FileHighlights, render_highlighted_spans};
+use crate::highlight::{FileHighlights, SearchHighlightOverlay, render_diff_code_spans};
 use crate::state::{AppState, DiffRow, FocusPane, HunkReviewState, SmellTriageState};
 use crate::theme::ResolvedTheme;
 use crate::ui::{border_type, display_width, sanitize_display_text, truncate_right};
@@ -46,6 +46,16 @@ impl GutterMetrics {
             old_width,
             new_width,
             rel_width,
+        }
+    }
+
+    const fn cell_width(self) -> usize {
+        match self.mode {
+            LineNumberMode::Off => 0,
+            LineNumberMode::Absolute | LineNumberMode::Hybrid => {
+                self.old_width + 1 + self.new_width + 1
+            }
+            LineNumberMode::Relative => self.rel_width + 1,
         }
     }
 }
@@ -95,9 +105,17 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         state.diff_view().max_new_line_no,
         state.diff_view().rows.len(),
     );
+    let content_budget = inner_width.saturating_sub(1 + gutter.cell_width() + 1);
+    if content_budget > 0 {
+        state
+            .diff_view_mut()
+            .set_viewport_content_width(content_budget);
+    }
 
     let scroll = state.diff_view().scroll_offset;
     let cursor = state.diff_view().cursor;
+    let scroll_x = state.diff_view().horizontal_scroll;
+    let theme = state.theme();
 
     let mut rendered_lines = Vec::with_capacity(inner_height);
     for (offset, row) in state
@@ -113,6 +131,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
             row,
             row_idx,
             cursor,
+            scroll_x,
             gutter,
             inner_width,
             state,
@@ -126,16 +145,40 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     );
 }
 
+fn search_overlay_for_row<'a>(
+    state: &'a AppState,
+    theme: &ResolvedTheme,
+    row_idx: usize,
+) -> Option<SearchHighlightOverlay<'a>> {
+    if !state.search().has_highlights() {
+        return None;
+    }
+    let (matches, active_span) = state.search().matches_for_row(row_idx);
+    (!matches.is_empty()).then(|| SearchHighlightOverlay {
+        matches,
+        active_span,
+        match_style: theme.search_match_style(),
+        current_match_style: theme.search_current_match_style(),
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Pure row renderer dispatches every DiffRow variant with precomputed viewport and gutter metrics"
+)]
 fn render_row(
     row: &DiffRow,
     row_idx: usize,
     cursor: usize,
+    scroll_x: usize,
     gutter: GutterMetrics,
     inner_width: usize,
     state: &AppState,
     theme: &ResolvedTheme,
 ) -> Line<'static> {
     let is_cursor = row_idx == cursor;
+    let search_overlay = search_overlay_for_row(state, theme, row_idx);
+
     match row {
         DiffRow::HunkHeader {
             hunk_id,
@@ -166,6 +209,7 @@ fn render_row(
                 expanded_label.as_deref(),
                 is_cursor,
                 inner_width,
+                search_overlay,
                 theme,
             )
         }
@@ -180,9 +224,11 @@ fn render_row(
             content,
             row_idx,
             cursor,
+            scroll_x,
             gutter,
             inner_width,
             state.selected_file_highlights(),
+            search_overlay,
             theme,
         ),
         DiffRow::DiffLine {
@@ -201,9 +247,11 @@ fn render_row(
             content,
             row_idx,
             cursor,
+            scroll_x,
             gutter,
             inner_width,
             state.selected_file_highlights(),
+            search_overlay,
             theme,
         ),
         DiffRow::InlineFinding { finding_index, .. } => {
@@ -309,6 +357,7 @@ fn render_hunk_header(
     expanded_label: Option<&str>,
     is_cursor: bool,
     inner_width: usize,
+    search_overlay: Option<SearchHighlightOverlay<'_>>,
     theme: &ResolvedTheme,
 ) -> Line<'static> {
     let cursor_prefix = if is_cursor { "▸" } else { " " };
@@ -348,7 +397,6 @@ fn render_hunk_header(
     let suffix_budget = avail.saturating_sub(min_header);
     let truncated_suffix = truncate_right(&suffix, suffix_budget);
     let header_budget = avail.saturating_sub(display_width(&truncated_suffix));
-    let truncated_header = truncate_right(&sanitized_header, header_budget);
 
     let header_style = if is_cursor {
         theme.selection_style()
@@ -358,14 +406,31 @@ fn render_hunk_header(
         theme.hunk_header_style()
     };
 
-    Line::from(vec![
+    let mut spans = vec![
         Span::styled(cursor_prefix, theme.line_number_style(is_cursor)),
         Span::raw(" "),
         Span::styled(state_badge, state_style),
         Span::raw(" "),
-        Span::styled(truncated_header, header_style),
-        Span::styled(truncated_suffix, theme.lane_style(lane)),
-    ])
+    ];
+
+    if search_overlay.is_some() {
+        let (header_spans, _) = render_diff_code_spans(
+            header,
+            &[],
+            0,
+            header_budget,
+            header_style,
+            search_overlay,
+            |_| header_style,
+        );
+        spans.extend(header_spans);
+    } else {
+        let truncated_header = truncate_right(&sanitized_header, header_budget);
+        spans.push(Span::styled(truncated_header, header_style));
+    }
+
+    spans.push(Span::styled(truncated_suffix, theme.lane_style(lane)));
+    Line::from(spans)
 }
 
 #[expect(
@@ -378,9 +443,11 @@ fn render_expanded_context_line(
     content: &str,
     row_idx: usize,
     cursor_row: usize,
+    scroll_x: usize,
     gutter: GutterMetrics,
     inner_width: usize,
     highlights: Option<&FileHighlights>,
+    search_overlay: Option<SearchHighlightOverlay<'_>>,
     theme: &ResolvedTheme,
 ) -> Line<'static> {
     let is_cursor = row_idx == cursor_row;
@@ -426,10 +493,15 @@ fn render_expanded_context_line(
         theme.muted_style()
     };
 
-    let (code_spans, used_width) =
-        render_highlighted_spans(content, line_spans, content_budget, base_style, |hk| {
-            theme.expanded_context_syntax_style(hk, is_cursor)
-        });
+    let (code_spans, used_width) = render_diff_code_spans(
+        content,
+        line_spans,
+        scroll_x,
+        content_budget,
+        base_style,
+        search_overlay,
+        |hk| theme.expanded_context_syntax_style(hk, is_cursor),
+    );
     spans.extend(code_spans);
 
     if let Some(bg) = row_bg {
@@ -457,9 +529,11 @@ fn render_diff_line(
     content: &str,
     row_idx: usize,
     cursor_row: usize,
+    scroll_x: usize,
     gutter: GutterMetrics,
     inner_width: usize,
     highlights: Option<&FileHighlights>,
+    search_overlay: Option<SearchHighlightOverlay<'_>>,
     theme: &ResolvedTheme,
 ) -> Line<'static> {
     let is_cursor = row_idx == cursor_row;
@@ -496,10 +570,15 @@ fn render_diff_line(
     });
     let base_code_style = theme.diff_code_base_style(kind, is_cursor, syntax_active);
 
-    let (code_spans, used_width) =
-        render_highlighted_spans(content, line_spans, content_budget, base_code_style, |hk| {
-            theme.syntax_style(hk, kind, is_cursor)
-        });
+    let (code_spans, used_width) = render_diff_code_spans(
+        content,
+        line_spans,
+        scroll_x,
+        content_budget,
+        base_code_style,
+        search_overlay,
+        |hk| theme.syntax_style(hk, kind, is_cursor),
+    );
     spans.extend(code_spans);
 
     if let Some(bg) = theme.diff_row_bg(kind, is_cursor) {

@@ -16,6 +16,10 @@ use diffvet_tui::{
     SmellTriageState, finalize_verdict_with,
 };
 
+mod common;
+#[path = "common/input.rs"]
+mod input;
+
 #[cfg(test)]
 mod helpers {
     use std::fs;
@@ -29,38 +33,7 @@ mod helpers {
         FindingResolution, KeyCode, KeyModifiers, KeyStroke, ResolutionStatus, ResolutionSummary,
         ReviewComment, RuleEngine, RuleId, RuleSeverity, parse_unified_diff,
     };
-    use diffvet_tui::{AppState, ReviewSessionInput, ui};
-    use ratatui::Terminal;
-    use ratatui::backend::TestBackend;
-    use ratatui::buffer::Buffer;
-
-    pub fn buffer_to_text(buf: &Buffer) -> String {
-        let area = buf.area;
-        let mut lines = Vec::with_capacity(usize::from(area.height));
-        for y in 0..area.height {
-            let mut row = String::with_capacity(usize::from(area.width));
-            let mut x = 0u16;
-            while x < area.width {
-                let sym = buf[(x, y)].symbol();
-                row.push_str(sym);
-                let w = u16::try_from(ratatui::text::Span::raw(sym).width())
-                    .unwrap_or(1)
-                    .max(1);
-                x = x.saturating_add(w);
-            }
-            lines.push(row);
-        }
-        lines.join("\n")
-    }
-
-    pub fn render_to_buffer(state: &mut AppState, width: u16, height: u16) -> Buffer {
-        let backend = TestBackend::new(width, height);
-        let mut terminal = Terminal::new(backend).expect("create test terminal");
-        terminal
-            .draw(|frame| ui::render(frame, state))
-            .expect("draw frame");
-        terminal.backend().buffer().clone()
-    }
+    use diffvet_tui::{AppState, ReviewSessionInput};
 
     pub fn key(code: KeyCode) -> KeyStroke {
         KeyStroke {
@@ -77,17 +50,6 @@ mod helpers {
                 shift: false,
             },
             code: KeyCode::Char(ch),
-        }
-    }
-
-    pub fn type_text(state: &mut AppState, text: &str) {
-        for ch in text.chars() {
-            let stroke = if ch == ' ' {
-                key(KeyCode::Space)
-            } else {
-                KeyStroke::char(ch)
-            };
-            state.handle_key_stroke(stroke);
         }
     }
 
@@ -279,10 +241,12 @@ mod helpers {
     }
 }
 
+use common::{buffer_to_text, render_to_buffer};
 use helpers::{
-    MemoryClipboard, TempDir, buffer_to_text, build_state, ctrl, init_committed_git_repo, key,
-    render_to_buffer, sample_multi_lane_patch, sample_round2_resolution, type_text,
+    MemoryClipboard, TempDir, build_state, ctrl, init_committed_git_repo, key,
+    sample_multi_lane_patch, sample_round2_resolution,
 };
+use input::type_text;
 
 #[test]
 fn inbox_zero_hunk_approval_collapses_and_advances_across_files_from_home_row() {
