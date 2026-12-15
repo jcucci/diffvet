@@ -1,4 +1,5 @@
-//! Diff pane widget with old/new line numbers, hunk headers, inline findings, and smooth scrolling.
+//! Diff pane widget with old/new line numbers, hunk headers, inline smell triage banners,
+//! inline reviewer comments, on-demand expanded context lines, and smooth scrolling.
 //!
 //! Structured cleanly around [`DiffRow`] and modular gutter/content helpers so #17 (Tree-sitter
 //! syntax highlighting & configurable line-number gutters) and #18 (Vim diff navigation & search
@@ -15,7 +16,8 @@ use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 
-use crate::state::{AppState, DiffRow, FocusPane, HunkReviewState};
+use crate::composer::{CommentEntry, format_anchor_badge};
+use crate::state::{AppState, DiffRow, FocusPane, HunkReviewState, SmellTriageState};
 use crate::theme::ResolvedTheme;
 use crate::ui::{border_type, display_width, sanitize_display_text, truncate_right};
 
@@ -137,6 +139,10 @@ fn render_row(
             deletions,
             mechanical_reason,
             finding_count,
+            comment_count,
+            collapsed,
+            hidden_line_count,
+            expanded_label,
             ..
         } => {
             let review_state = state.hunk_state(hunk_id);
@@ -148,11 +154,30 @@ fn render_row(
                 *deletions,
                 *mechanical_reason,
                 *finding_count,
+                *comment_count,
+                *collapsed,
+                *hidden_line_count,
+                expanded_label.as_deref(),
                 is_cursor,
                 inner_width,
                 theme,
             )
         }
+        DiffRow::ExpandedContext {
+            old_line_no,
+            new_line_no,
+            content,
+            ..
+        } => render_expanded_context_line(
+            *old_line_no,
+            *new_line_no,
+            content,
+            row_idx,
+            cursor,
+            gutter,
+            inner_width,
+            theme,
+        ),
         DiffRow::DiffLine {
             kind,
             old_line_no,
@@ -171,11 +196,16 @@ fn render_row(
             theme,
         ),
         DiffRow::InlineFinding { finding_index, .. } => {
+            let triage = state.smell_state(*finding_index);
             state.report().findings.get(*finding_index).map_or_else(
                 || Line::from(""),
-                |finding| render_inline_finding(finding, is_cursor, inner_width, theme),
+                |finding| render_inline_finding(finding, triage, is_cursor, inner_width, theme),
             )
         }
+        DiffRow::InlineComment { comment_id, .. } => state.comment_by_id(*comment_id).map_or_else(
+            || Line::from(""),
+            |entry| render_inline_comment(entry, is_cursor, inner_width, theme),
+        ),
         DiffRow::Notice(msg) => Line::from(vec![
             Span::styled(
                 if is_cursor { "▸ " } else { "  " },
@@ -262,6 +292,10 @@ fn render_hunk_header(
     deletions: usize,
     mechanical_reason: Option<diffvet_core::MechanicalReason>,
     finding_count: usize,
+    comment_count: usize,
+    collapsed: bool,
+    hidden_line_count: usize,
+    expanded_label: Option<&str>,
     is_cursor: bool,
     inner_width: usize,
     theme: &ResolvedTheme,
@@ -270,7 +304,7 @@ fn render_hunk_header(
     let (state_badge, state_style) = match review_state {
         HunkReviewState::Unreviewed => ("[ ]", theme.muted_style()),
         HunkReviewState::Approved => ("[✓]", theme.approved_style().add_modifier(Modifier::BOLD)),
-        HunkReviewState::Flagged => ("[!]", theme.severity_style(RuleSeverity::Warn)),
+        HunkReviewState::Commented => ("[✎]", theme.severity_style(RuleSeverity::Warn)),
     };
 
     let mut suffix = format!(" +{additions}/-{deletions}");
@@ -285,14 +319,30 @@ fn render_hunk_header(
         };
         let _ = write!(suffix, " ({finding_count} {word})");
     }
+    if comment_count > 0 {
+        let word = if comment_count == 1 { "note" } else { "notes" };
+        let _ = write!(suffix, " ({comment_count} {word})");
+    }
+    if collapsed {
+        let _ = write!(suffix, " [collapsed · {hidden_line_count}L]");
+    } else if let Some(label) = expanded_label {
+        let clean = sanitize_display_text(label);
+        let _ = write!(suffix, " [ctx: {clean}]");
+    }
 
-    let fixed_len = 1 + 1 + display_width(state_badge) + 1 + display_width(&suffix);
-    let header_budget = inner_width.saturating_sub(fixed_len);
+    let prefix_width = 1 + 1 + display_width(state_badge) + 1;
+    let avail = inner_width.saturating_sub(prefix_width);
     let sanitized_header = sanitize_display_text(header);
+    let min_header = display_width(&sanitized_header).min(avail.min(18));
+    let suffix_budget = avail.saturating_sub(min_header);
+    let truncated_suffix = truncate_right(&suffix, suffix_budget);
+    let header_budget = avail.saturating_sub(display_width(&truncated_suffix));
     let truncated_header = truncate_right(&sanitized_header, header_budget);
 
     let header_style = if is_cursor {
         theme.selection_style()
+    } else if collapsed {
+        theme.muted_style()
     } else {
         theme.hunk_header_style()
     };
@@ -303,8 +353,53 @@ fn render_hunk_header(
         Span::styled(state_badge, state_style),
         Span::raw(" "),
         Span::styled(truncated_header, header_style),
-        Span::styled(suffix, theme.lane_style(lane)),
+        Span::styled(truncated_suffix, theme.lane_style(lane)),
     ])
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Pure expanded-context line formatter mirrors render_diff_line gutter layout"
+)]
+fn render_expanded_context_line(
+    old_line_no: Option<u32>,
+    new_line_no: Option<u32>,
+    content: &str,
+    row_idx: usize,
+    cursor_row: usize,
+    gutter: GutterMetrics,
+    inner_width: usize,
+    theme: &ResolvedTheme,
+) -> Line<'static> {
+    let is_cursor = row_idx == cursor_row;
+    let cursor_glyph = if is_cursor { "▸" } else { " " };
+    let gutter_text = format_gutter(old_line_no, new_line_no, row_idx, cursor_row, gutter);
+
+    let prefix_width = 1 + display_width(&gutter_text) + 1;
+    let content_budget = inner_width.saturating_sub(prefix_width);
+    let sanitized = sanitize_display_text(content);
+    let visible_content = truncate_right(&sanitized, content_budget);
+
+    let mut content_style = theme.muted_style();
+    if is_cursor {
+        content_style = theme.text_style().add_modifier(Modifier::BOLD);
+    }
+
+    let mut spans = vec![Span::styled(
+        cursor_glyph,
+        theme.line_number_style(is_cursor),
+    )];
+
+    if !gutter_text.is_empty() {
+        spans.push(Span::styled(
+            gutter_text,
+            theme.line_number_style(is_cursor),
+        ));
+    }
+
+    spans.push(Span::styled("·", theme.muted_style()));
+    spans.push(Span::styled(visible_content, content_style));
+    Line::from(spans)
 }
 
 #[expect(
@@ -411,28 +506,117 @@ fn format_opt_line_no(line_no: Option<u32>, width: usize) -> String {
 
 fn render_inline_finding(
     finding: &Finding,
+    triage: SmellTriageState,
     is_cursor: bool,
     inner_width: usize,
     theme: &ResolvedTheme,
 ) -> Line<'static> {
+    let prefix = if is_cursor { "▸ " } else { "  " };
+
+    if triage == SmellTriageState::Dismissed {
+        let dismissed_tag = "[dismissed]";
+        let rule_part = format!(" ({}) ", finding.rule_id);
+        let used = display_width(prefix) + display_width(dismissed_tag) + display_width(&rule_part);
+        let title_budget = inner_width.saturating_sub(used);
+        let title = truncate_right(&sanitize_display_text(&finding.title), title_budget);
+        let faded = theme.muted_style().add_modifier(Modifier::DIM);
+        return Line::from(vec![
+            Span::styled(prefix, theme.line_number_style(is_cursor)),
+            Span::styled(dismissed_tag, faded),
+            Span::styled(rule_part, faded),
+            Span::styled(title, faded),
+        ]);
+    }
+
     let sev_label = match finding.severity {
         RuleSeverity::Error => "[ERROR]",
         RuleSeverity::Warn => "[WARN]",
         RuleSeverity::Info => "[INFO]",
         RuleSeverity::Off => "[OFF]",
     };
-    let prefix = if is_cursor { "▸ " } else { "  " };
+    let kept_prefix = if triage == SmellTriageState::Kept {
+        "[KEPT] "
+    } else {
+        ""
+    };
     let rule_part = format!(" ({}) ", finding.rule_id);
-    let used = display_width(prefix) + display_width(sev_label) + display_width(&rule_part);
-    let title_budget = inner_width.saturating_sub(used);
+
     let sanitized_title = sanitize_display_text(&finding.title);
-    let title = truncate_right(&sanitized_title, title_budget);
+    let sanitized_explanation = sanitize_display_text(&finding.explanation);
+    let detail = if sanitized_explanation.is_empty() || sanitized_explanation == sanitized_title {
+        sanitized_title
+    } else {
+        format!("{sanitized_title} — {sanitized_explanation}")
+    };
+
+    let used = display_width(prefix)
+        + display_width(kept_prefix)
+        + display_width(sev_label)
+        + display_width(&rule_part);
+    let body_budget = inner_width.saturating_sub(used);
+    let visible_detail = truncate_right(&detail, body_budget);
+
+    let mut spans = vec![Span::styled(prefix, theme.line_number_style(is_cursor))];
+    if !kept_prefix.is_empty() {
+        spans.push(Span::styled(
+            kept_prefix,
+            theme
+                .severity_style(RuleSeverity::Warn)
+                .add_modifier(Modifier::REVERSED),
+        ));
+    }
+    spans.push(Span::styled(
+        sev_label,
+        theme.severity_style(finding.severity),
+    ));
+    spans.push(Span::styled(rule_part, theme.muted_style()));
+    spans.push(Span::styled(
+        visible_detail,
+        if is_cursor || triage == SmellTriageState::Kept {
+            theme.text_style().add_modifier(Modifier::BOLD)
+        } else {
+            theme.text_style()
+        },
+    ));
+    Line::from(spans)
+}
+
+fn render_inline_comment(
+    entry: &CommentEntry,
+    is_cursor: bool,
+    inner_width: usize,
+    theme: &ResolvedTheme,
+) -> Line<'static> {
+    let prefix = if is_cursor { "▸ " } else { "  " };
+    let tag = "[NOTE] ";
+    let anchor = format!(
+        "({}) ",
+        sanitize_display_text(&format_anchor_badge(&entry.comment.anchor))
+    );
+    let first_line = entry.comment.body.lines().next().unwrap_or("");
+    let extra_lines = entry.comment.body.lines().count().saturating_sub(1);
+    let body_summary = if extra_lines > 0 {
+        format!("{} (+{extra_lines}L)", sanitize_display_text(first_line))
+    } else {
+        sanitize_display_text(first_line)
+    };
+
+    let used = display_width(prefix) + display_width(tag) + display_width(&anchor);
+    let body_budget = inner_width.saturating_sub(used);
+    let visible_body = truncate_right(&body_summary, body_budget);
 
     Line::from(vec![
         Span::styled(prefix, theme.line_number_style(is_cursor)),
-        Span::styled(sev_label, theme.severity_style(finding.severity)),
-        Span::styled(rule_part, theme.muted_style()),
-        Span::styled(title, theme.text_style()),
+        Span::styled(tag, theme.accent_bold_style()),
+        Span::styled(anchor, theme.muted_style()),
+        Span::styled(
+            visible_body,
+            if is_cursor {
+                theme.text_style().add_modifier(Modifier::BOLD)
+            } else {
+                theme.text_style()
+            },
+        ),
     ])
 }
 

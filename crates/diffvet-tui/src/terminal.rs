@@ -125,7 +125,10 @@ pub fn run_review(input: ReviewSessionInput) -> diffvet_core::Result<ReviewOutco
     let mut guard = TerminalGuard::enter()?;
     let mut state = AppState::new(input);
     run_event_loop(guard.terminal_mut(), &mut state)?;
-    Ok(ReviewOutcome::Quit)
+    // Explicitly restore the terminal before returning so downstream stdout/clipboard/hook
+    // dispatch never writes into the alternate screen.
+    drop(guard);
+    Ok(state.into_outcome())
 }
 
 fn run_event_loop(

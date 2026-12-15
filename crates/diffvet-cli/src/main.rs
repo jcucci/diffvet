@@ -65,8 +65,43 @@ fn run_review(
     skip_user_config: bool,
 ) -> diffvet_core::Result<ExitCode> {
     let session = prepare_review_session(args, start_dir, skip_user_config)?;
-    let _outcome = diffvet_tui::run_review(session)?;
-    Ok(ExitCode::SUCCESS)
+    let config = session.config.clone();
+    match diffvet_tui::run_review(session)? {
+        diffvet_tui::ReviewOutcome::Quit => Ok(ExitCode::SUCCESS),
+        diffvet_tui::ReviewOutcome::Submitted(submission) => {
+            let result = diffvet_tui::finalize_verdict(&submission, &config, start_dir)?;
+            print_verdict_confirmation(&submission, &result);
+            Ok(ExitCode::SUCCESS)
+        }
+    }
+}
+
+fn print_verdict_confirmation(
+    submission: &diffvet_tui::VerdictSubmission,
+    result: &diffvet_tui::VerdictDispatchResult,
+) {
+    let mut parts = vec![format!("Gate verdict: {}", submission.verdict)];
+
+    match &result.delivery.target {
+        OutputTarget::Clipboard => parts.push("copied to clipboard".to_owned()),
+        OutputTarget::Stdout => parts.push("emitted to stdout".to_owned()),
+        OutputTarget::File(_) => {
+            if let Some(path) = &result.delivery.written_file {
+                parts.push(format!("wrote {}", path.display()));
+            }
+        }
+        OutputTarget::None => parts.push("saved locally (output=none)".to_owned()),
+    }
+
+    if result.delivery.hook_executed {
+        parts.push("command_hook executed".to_owned());
+    }
+
+    if let Some(cp) = &result.saved_checkpoint {
+        parts.push(format!("checkpoint saved ({})", cp.id));
+    }
+
+    eprintln!("{}", parts.join(" · "));
 }
 
 fn prepare_review_session(

@@ -30,7 +30,10 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     let help_key = state.keymap().binding_label(KeyAction::Help);
     let scroll = match state.overlay() {
         ActiveOverlay::Help { scroll } => scroll,
-        ActiveOverlay::None => 0,
+        ActiveOverlay::None
+        | ActiveOverlay::Comment
+        | ActiveOverlay::Round2Checklist { .. }
+        | ActiveOverlay::GateVerdict => 0,
     };
 
     let mut content_lines: Vec<Line<'static>> = Vec::with_capacity(total_lines);
