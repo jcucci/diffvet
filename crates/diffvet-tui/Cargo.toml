@@ -12,7 +12,9 @@ keywords.workspace = true
 categories.workspace = true
 
 [dependencies]
+crossterm.workspace = true
 diffvet-core.workspace = true
+ratatui.workspace = true
 
 [lints]
 workspace = true

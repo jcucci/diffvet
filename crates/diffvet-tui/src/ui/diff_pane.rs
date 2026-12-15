@@ -1,0 +1,449 @@
+//! Diff pane widget with old/new line numbers, hunk headers, inline findings, and smooth scrolling.
+//!
+//! Structured cleanly around [`DiffRow`] and modular gutter/content helpers so #17 (Tree-sitter
+//! syntax highlighting & configurable line-number gutters) and #18 (Vim diff navigation & search
+//! highlighting) can extend it naturally.
+
+use std::fmt::Write as _;
+
+use diffvet_core::{
+    DiffLineKind, FileAnalysis, FileStatus, Finding, LineNumberMode, RuleSeverity, ThemeToken,
+};
+use ratatui::Frame;
+use ratatui::layout::Rect;
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, Borders, Paragraph};
+
+use crate::state::{AppState, DiffRow, FocusPane, HunkReviewState};
+use crate::theme::ResolvedTheme;
+use crate::ui::{border_type, display_width, sanitize_display_text, truncate_right};
+
+/// Precomputed column widths for the line-number gutter of the active file.
+#[derive(Debug, Clone, Copy)]
+struct GutterMetrics {
+    mode: LineNumberMode,
+    old_width: usize,
+    new_width: usize,
+    rel_width: usize,
+}
+
+impl GutterMetrics {
+    fn for_file(mode: LineNumberMode, max_old: u32, max_new: u32, total_rows: usize) -> Self {
+        let old_width = digit_count(max_old).max(3);
+        let new_width = digit_count(max_new).max(3);
+        let rel_width = digit_count(u32::try_from(total_rows).unwrap_or(u32::MAX)).max(2);
+        Self {
+            mode,
+            old_width,
+            new_width,
+            rel_width,
+        }
+    }
+}
+
+/// Renders the diff pane for the currently selected file into `area`.
+pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    let focused = state.focus() == FocusPane::Diff;
+    let inner_height_est = usize::from(area.height.saturating_sub(2));
+    if inner_height_est > 0 {
+        state.diff_view_mut().set_viewport_height(inner_height_est);
+    }
+
+    let theme = state.theme();
+    let title = build_diff_title(state.selected_file_analysis(), theme, focused);
+    let block = Block::default()
+        .title(title)
+        .borders(Borders::ALL)
+        .border_type(border_type(state.config().ui.border_style))
+        .border_style(theme.border_style(focused))
+        .style(theme.base_style());
+
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let inner_height = usize::from(inner.height);
+    let inner_width = usize::from(inner.width);
+
+    if state.selected_file_analysis().is_none() || state.diff_view().rows.is_empty() {
+        let empty_msg = if state.report().files.is_empty() {
+            " Working tree is clean — no diff hunks to review."
+        } else {
+            " No visible file selected (press `m` to toggle Mechanical lane)."
+        };
+        let empty = Paragraph::new(Line::from(Span::styled(empty_msg, theme.muted_style())))
+            .style(theme.base_style());
+        frame.render_widget(empty, inner);
+        return;
+    }
+
+    let gutter = GutterMetrics::for_file(
+        state.config().ui.line_numbers,
+        state.diff_view().max_old_line_no,
+        state.diff_view().max_new_line_no,
+        state.diff_view().rows.len(),
+    );
+
+    let scroll = state.diff_view().scroll_offset;
+    let cursor = state.diff_view().cursor;
+
+    let mut rendered_lines = Vec::with_capacity(inner_height);
+    for (offset, row) in state
+        .diff_view()
+        .rows
+        .iter()
+        .skip(scroll)
+        .take(inner_height)
+        .enumerate()
+    {
+        let row_idx = scroll + offset;
+        rendered_lines.push(render_row(
+            row,
+            row_idx,
+            cursor,
+            gutter,
+            inner_width,
+            state,
+            theme,
+        ));
+    }
+
+    frame.render_widget(
+        Paragraph::new(rendered_lines).style(theme.base_style()),
+        inner,
+    );
+}
+
+fn render_row(
+    row: &DiffRow,
+    row_idx: usize,
+    cursor: usize,
+    gutter: GutterMetrics,
+    inner_width: usize,
+    state: &AppState,
+    theme: &ResolvedTheme,
+) -> Line<'static> {
+    let is_cursor = row_idx == cursor;
+    match row {
+        DiffRow::HunkHeader {
+            hunk_id,
+            lane,
+            header,
+            additions,
+            deletions,
+            mechanical_reason,
+            finding_count,
+            ..
+        } => {
+            let review_state = state.hunk_state(hunk_id);
+            render_hunk_header(
+                header,
+                *lane,
+                review_state,
+                *additions,
+                *deletions,
+                *mechanical_reason,
+                *finding_count,
+                is_cursor,
+                inner_width,
+                theme,
+            )
+        }
+        DiffRow::DiffLine {
+            kind,
+            old_line_no,
+            new_line_no,
+            content,
+            ..
+        } => render_diff_line(
+            *kind,
+            *old_line_no,
+            *new_line_no,
+            content,
+            row_idx,
+            cursor,
+            gutter,
+            inner_width,
+            theme,
+        ),
+        DiffRow::InlineFinding { finding_index, .. } => {
+            state.report().findings.get(*finding_index).map_or_else(
+                || Line::from(""),
+                |finding| render_inline_finding(finding, is_cursor, inner_width, theme),
+            )
+        }
+        DiffRow::Notice(msg) => Line::from(vec![
+            Span::styled(
+                if is_cursor { "▸ " } else { "  " },
+                theme.line_number_style(is_cursor),
+            ),
+            Span::styled(
+                truncate_right(msg, inner_width.saturating_sub(2)),
+                theme.muted_style(),
+            ),
+        ]),
+    }
+}
+
+fn build_diff_title(
+    file: Option<&FileAnalysis>,
+    theme: &ResolvedTheme,
+    focused: bool,
+) -> Line<'static> {
+    let Some(file) = file else {
+        return Line::from(Span::styled(
+            " Diff ",
+            if focused {
+                theme.accent_bold_style()
+            } else {
+                theme.text_style()
+            },
+        ));
+    };
+
+    let status_tag = match file.status {
+        FileStatus::Added => "A",
+        FileStatus::Modified => "M",
+        FileStatus::Deleted => "D",
+        FileStatus::Renamed => "R",
+        FileStatus::Binary => "BIN",
+    };
+
+    let path_display = match &file.old_path {
+        Some(old) => {
+            sanitize_display_text(&format!("{} -> {}", old.display(), file.path.display()))
+        }
+        None => sanitize_display_text(&file.path.display().to_string()),
+    };
+
+    Line::from(vec![
+        Span::raw(" "),
+        Span::styled(format!("[{status_tag}] "), theme.accent_bold_style()),
+        Span::styled(
+            path_display,
+            if focused {
+                theme.text_style().add_modifier(Modifier::BOLD)
+            } else {
+                theme.text_style()
+            },
+        ),
+        Span::raw(" "),
+        Span::styled(
+            format!("[{}]", file.lane.as_str()),
+            theme.lane_style(file.lane),
+        ),
+        Span::raw(" "),
+        Span::styled(
+            format!("+{}", file.additions),
+            Style::default().fg(theme.color(ThemeToken::DiffAddFg)),
+        ),
+        Span::styled("/", theme.muted_style()),
+        Span::styled(
+            format!("-{}", file.deletions),
+            Style::default().fg(theme.color(ThemeToken::DiffDelFg)),
+        ),
+        Span::raw(" "),
+    ])
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Pure hunk-header formatting helper avoids allocating an intermediate view-model struct per frame"
+)]
+fn render_hunk_header(
+    header: &str,
+    lane: diffvet_core::ReviewLane,
+    review_state: HunkReviewState,
+    additions: usize,
+    deletions: usize,
+    mechanical_reason: Option<diffvet_core::MechanicalReason>,
+    finding_count: usize,
+    is_cursor: bool,
+    inner_width: usize,
+    theme: &ResolvedTheme,
+) -> Line<'static> {
+    let cursor_prefix = if is_cursor { "▸" } else { " " };
+    let (state_badge, state_style) = match review_state {
+        HunkReviewState::Unreviewed => ("[ ]", theme.muted_style()),
+        HunkReviewState::Approved => ("[✓]", theme.approved_style().add_modifier(Modifier::BOLD)),
+        HunkReviewState::Flagged => ("[!]", theme.severity_style(RuleSeverity::Warn)),
+    };
+
+    let mut suffix = format!(" +{additions}/-{deletions}");
+    if let Some(reason) = mechanical_reason {
+        let _ = write!(suffix, " [{reason}]");
+    }
+    if finding_count > 0 {
+        let word = if finding_count == 1 {
+            "smell"
+        } else {
+            "smells"
+        };
+        let _ = write!(suffix, " ({finding_count} {word})");
+    }
+
+    let fixed_len = 1 + 1 + display_width(state_badge) + 1 + display_width(&suffix);
+    let header_budget = inner_width.saturating_sub(fixed_len);
+    let sanitized_header = sanitize_display_text(header);
+    let truncated_header = truncate_right(&sanitized_header, header_budget);
+
+    let header_style = if is_cursor {
+        theme.selection_style()
+    } else {
+        theme.hunk_header_style()
+    };
+
+    Line::from(vec![
+        Span::styled(cursor_prefix, theme.line_number_style(is_cursor)),
+        Span::raw(" "),
+        Span::styled(state_badge, state_style),
+        Span::raw(" "),
+        Span::styled(truncated_header, header_style),
+        Span::styled(suffix, theme.lane_style(lane)),
+    ])
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Pure diff-line formatter keeps gutter and content rendering composable for #17 syntax highlighting"
+)]
+fn render_diff_line(
+    kind: DiffLineKind,
+    old_line_no: Option<u32>,
+    new_line_no: Option<u32>,
+    content: &str,
+    row_idx: usize,
+    cursor_row: usize,
+    gutter: GutterMetrics,
+    inner_width: usize,
+    theme: &ResolvedTheme,
+) -> Line<'static> {
+    let is_cursor = row_idx == cursor_row;
+    let cursor_glyph = if is_cursor { "▸" } else { " " };
+    let gutter_text = format_gutter(old_line_no, new_line_no, row_idx, cursor_row, gutter);
+    let sign = match kind {
+        DiffLineKind::Added => "+",
+        DiffLineKind::Removed => "-",
+        DiffLineKind::Context => " ",
+    };
+
+    let prefix_width = 1 + display_width(&gutter_text) + 1;
+    let content_budget = inner_width.saturating_sub(prefix_width);
+    let sanitized = sanitize_display_text(content);
+    let visible_content = truncate_right(&sanitized, content_budget);
+
+    let mut line_style = theme.diff_line_style(kind);
+    if is_cursor {
+        line_style = line_style.add_modifier(Modifier::BOLD);
+    }
+
+    let mut spans = vec![Span::styled(
+        cursor_glyph,
+        theme.line_number_style(is_cursor),
+    )];
+
+    if !gutter_text.is_empty() {
+        spans.push(Span::styled(
+            gutter_text,
+            theme.line_number_style(is_cursor),
+        ));
+    }
+
+    spans.push(Span::styled(sign, line_style));
+    spans.extend(render_diff_line_content(&visible_content, line_style));
+
+    Line::from(spans)
+}
+
+/// Extension seam for #17 (Tree-sitter syntax highlighting) and #18 (in-diff search highlighting).
+///
+/// Currently returns a single themed [`Span`]; future milestones can emit syntax-tokenized spans
+/// layered cleanly over `base_style`.
+fn render_diff_line_content(content: &str, base_style: Style) -> Vec<Span<'static>> {
+    vec![Span::styled(content.to_owned(), base_style)]
+}
+
+fn format_gutter(
+    old_line_no: Option<u32>,
+    new_line_no: Option<u32>,
+    row_idx: usize,
+    cursor_row: usize,
+    gutter: GutterMetrics,
+) -> String {
+    let old_str = format_opt_line_no(old_line_no, gutter.old_width);
+    let new_str = format_opt_line_no(new_line_no, gutter.new_width);
+
+    match gutter.mode {
+        LineNumberMode::Off => String::new(),
+        LineNumberMode::Absolute => format!("{old_str} {new_str} │"),
+        LineNumberMode::Relative => {
+            let rel = row_idx.abs_diff(cursor_row);
+            format!("{rel:>width$} │", width = gutter.rel_width)
+        }
+        LineNumberMode::Hybrid => {
+            if row_idx == cursor_row {
+                format!(
+                    "{:>width$} {old_str} {new_str} │",
+                    "·",
+                    width = gutter.rel_width
+                )
+            } else {
+                let rel = row_idx.abs_diff(cursor_row);
+                format!(
+                    "{rel:>width$} {old_str} {new_str} │",
+                    width = gutter.rel_width
+                )
+            }
+        }
+    }
+}
+
+fn format_opt_line_no(line_no: Option<u32>, width: usize) -> String {
+    match line_no {
+        Some(n) => format!("{n:>width$}"),
+        None => " ".repeat(width),
+    }
+}
+
+fn render_inline_finding(
+    finding: &Finding,
+    is_cursor: bool,
+    inner_width: usize,
+    theme: &ResolvedTheme,
+) -> Line<'static> {
+    let sev_label = match finding.severity {
+        RuleSeverity::Error => "[ERROR]",
+        RuleSeverity::Warn => "[WARN]",
+        RuleSeverity::Info => "[INFO]",
+        RuleSeverity::Off => "[OFF]",
+    };
+    let prefix = if is_cursor { "▸ " } else { "  " };
+    let rule_part = format!(" ({}) ", finding.rule_id);
+    let used = display_width(prefix) + display_width(sev_label) + display_width(&rule_part);
+    let title_budget = inner_width.saturating_sub(used);
+    let sanitized_title = sanitize_display_text(&finding.title);
+    let title = truncate_right(&sanitized_title, title_budget);
+
+    Line::from(vec![
+        Span::styled(prefix, theme.line_number_style(is_cursor)),
+        Span::styled(sev_label, theme.severity_style(finding.severity)),
+        Span::styled(rule_part, theme.muted_style()),
+        Span::styled(title, theme.text_style()),
+    ])
+}
+
+fn digit_count(mut n: u32) -> usize {
+    if n == 0 {
+        return 1;
+    }
+    let mut digits = 0usize;
+    while n > 0 {
+        n /= 10;
+        digits += 1;
+    }
+    digits
+}

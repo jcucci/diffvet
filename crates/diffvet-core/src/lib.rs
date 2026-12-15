@@ -25,12 +25,12 @@ pub use checkpoint::{
 };
 
 pub use config::{
-    AidlcConfig, AnsiColor, CliOverrides, ColorSpec, Config, ConfigError, ConfigLoadOptions,
-    ConfigSource, EditorMode, KeyAction, KeyChord, KeyCode, KeyConflictKind, KeyModifiers,
-    KeyStroke, KeybindingsConfig, LineNumberMode, LoadedConfig, MechanicalConfig, OutputConfig,
-    OutputTarget, REPO_CONFIG_FILE_NAME, RuleConfig, RuleId, RuleSeverity, RuleThresholds,
-    RulesConfig, ThemeConfig, ThemePreset, ThemeToken, USER_CONFIG_SUBPATH, UiConfig,
-    discover_repo_config, discover_user_config, find_repo_root, resolve_user_config_path,
+    AidlcConfig, AnsiColor, BorderStyle, CliOverrides, ColorSpec, Config, ConfigError,
+    ConfigLoadOptions, ConfigSource, EditorMode, KeyAction, KeyChord, KeyCode, KeyConflictKind,
+    KeyModifiers, KeyStroke, KeybindingsConfig, LineNumberMode, LoadedConfig, MechanicalConfig,
+    OutputConfig, OutputTarget, REPO_CONFIG_FILE_NAME, RuleConfig, RuleId, RuleSeverity,
+    RuleThresholds, RulesConfig, ThemeConfig, ThemePreset, ThemeToken, USER_CONFIG_SUBPATH,
+    UiConfig, discover_repo_config, discover_user_config, find_repo_root, resolve_user_config_path,
     starter_repo_config, write_starter_config,
 };
 pub use diff::{

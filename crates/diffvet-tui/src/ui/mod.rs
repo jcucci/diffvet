@@ -1,0 +1,214 @@
+//! Modular Ratatui rendering pipeline for `diffvet review`.
+//!
+//! Layout hierarchy (designed to render cleanly at `80x24` and scale up smoothly):
+//! - Top (`2` rows): Compact Review Budget header
+//! - Middle (`Min(6)`): Risk-grouped sidebar (left) + line-numbered diff pane (right)
+//! - Bottom (`2` rows): Active status bar + dynamic keyhint footer
+//! - Overlays: Centered `?` Help Overlay rendered above the main layout when active
+
+pub mod diff_pane;
+pub mod footer;
+pub mod header;
+pub mod help;
+pub mod sidebar;
+
+use diffvet_core::BorderStyle;
+use ratatui::Frame;
+use ratatui::layout::{Constraint, Direction, Layout, Rect};
+use ratatui::text::Span;
+use ratatui::widgets::{Block, BorderType};
+
+use crate::state::{ActiveOverlay, AppState, FocusPane};
+
+/// Converts a configured [`BorderStyle`] into the corresponding Ratatui [`BorderType`].
+#[must_use]
+pub(crate) const fn border_type(style: BorderStyle) -> BorderType {
+    match style {
+        BorderStyle::Rounded => BorderType::Rounded,
+        BorderStyle::Plain => BorderType::Plain,
+        BorderStyle::Double => BorderType::Double,
+        BorderStyle::Thick => BorderType::Thick,
+    }
+}
+
+/// Renders the entire `diffvet review` interface into `frame` from `state`.
+pub fn render(frame: &mut Frame<'_>, state: &mut AppState) {
+    let area = frame.area();
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+
+    // Paint the base canvas background/foreground from the resolved theme.
+    frame.render_widget(Block::default().style(state.theme().base_style()), area);
+
+    let vertical_spacing = u16::from(area.height >= 16);
+    let vertical = Layout::default()
+        .direction(Direction::Vertical)
+        .spacing(vertical_spacing)
+        .constraints([
+            Constraint::Length(2),
+            Constraint::Min(4),
+            Constraint::Length(2),
+        ])
+        .split(area);
+
+    header::render(frame, vertical[0], state);
+
+    let sidebar_width = compute_sidebar_width(vertical[1].width);
+    if sidebar_width == 0 {
+        // Ultra-narrow terminal fallback: dedicate full width to the focused pane.
+        match state.focus() {
+            FocusPane::Sidebar => sidebar::render(frame, vertical[1], state),
+            FocusPane::Diff => diff_pane::render(frame, vertical[1], state),
+        }
+    } else {
+        let pane_gap = if vertical[1].width >= 85 { 2 } else { 1 };
+        let body = Layout::default()
+            .direction(Direction::Horizontal)
+            .spacing(pane_gap)
+            .constraints([Constraint::Length(sidebar_width), Constraint::Min(20)])
+            .split(vertical[1]);
+
+        sidebar::render(frame, body[0], state);
+        diff_pane::render(frame, body[1], state);
+    }
+
+    footer::render(frame, vertical[2], state);
+
+    if matches!(state.overlay(), ActiveOverlay::Help { .. }) {
+        help::render(frame, area, state);
+    }
+}
+
+/// Computes a responsive sidebar width that works crisply at `80` columns (`24` cols)
+/// and caps comfortably at `36` columns on wide monitors.
+#[must_use]
+fn compute_sidebar_width(total_width: u16) -> u16 {
+    if total_width < 46 {
+        return 0;
+    }
+    let proportional = total_width.saturating_mul(30) / 100;
+    proportional
+        .clamp(22, 36)
+        .min(total_width.saturating_sub(24))
+}
+
+/// Returns the terminal cell display width of `text` using Ratatui's Unicode width calculation.
+#[must_use]
+pub(crate) fn display_width(text: &str) -> usize {
+    Span::raw(text).width()
+}
+
+/// Returns the terminal cell display width of a single Unicode scalar `ch`.
+#[must_use]
+fn char_display_width(ch: char) -> usize {
+    let mut buf = [0u8; 4];
+    display_width(ch.encode_utf8(&mut buf))
+}
+
+/// Sanitizes untrusted display text before rendering to the terminal:
+/// expands tabs to 4 spaces and strips all C0/C1 control characters (including `\r` and `\x1b`)
+/// to prevent terminal escape injection or layout corruption.
+#[must_use]
+pub(crate) fn sanitize_display_text(text: &str) -> String {
+    if !text.chars().any(|ch| ch == '\t' || ch.is_control()) {
+        return text.to_owned();
+    }
+    let mut out = String::with_capacity(text.len());
+    for ch in text.chars() {
+        if ch == '\t' {
+            out.push_str("    ");
+        } else if !ch.is_control() {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+/// Truncates `text` from the right to at most `max_width` terminal cells, appending `…` if truncated.
+#[must_use]
+pub(crate) fn truncate_right(text: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    if display_width(text) <= max_width {
+        return text.to_owned();
+    }
+    if max_width == 1 {
+        return "…".to_owned();
+    }
+    let budget = max_width - 1;
+    let mut out = String::new();
+    let mut used = 0usize;
+    for ch in text.chars() {
+        let w = char_display_width(ch);
+        if used.saturating_add(w) > budget {
+            break;
+        }
+        out.push(ch);
+        used = used.saturating_add(w);
+    }
+    out.push('…');
+    out
+}
+
+/// Truncates a file path from the left to at most `max_width` terminal cells, prepending `…` so the
+/// filename stays readable in narrow sidebars.
+#[must_use]
+pub(crate) fn truncate_path_left(path: &str, max_width: usize) -> String {
+    if max_width == 0 {
+        return String::new();
+    }
+    if display_width(path) <= max_width {
+        return path.to_owned();
+    }
+    if max_width == 1 {
+        return "…".to_owned();
+    }
+    let budget = max_width - 1;
+    let mut kept = Vec::new();
+    let mut used = 0usize;
+    for ch in path.chars().rev() {
+        let w = char_display_width(ch);
+        if used.saturating_add(w) > budget {
+            break;
+        }
+        kept.push(ch);
+        used = used.saturating_add(w);
+    }
+    let mut out = String::with_capacity(path.len().min(max_width * 4) + 3);
+    out.push('…');
+    for ch in kept.into_iter().rev() {
+        out.push(ch);
+    }
+    out
+}
+
+/// Computes a centered rectangle covering `percent_x`% width and `percent_y`% height of `area`.
+#[must_use]
+pub(crate) fn centered_rect(area: Rect, percent_x: u16, percent_y: u16) -> Rect {
+    let max_w = area.width.saturating_sub(2).max(1).min(area.width);
+    let min_w = area.width.min(36).min(max_w);
+    let target_w = area
+        .width
+        .saturating_mul(percent_x)
+        .saturating_div(100)
+        .clamp(min_w, max_w);
+
+    let max_h = area.height.saturating_sub(2).max(1).min(area.height);
+    let min_h = area.height.min(10).min(max_h);
+    let target_h = area
+        .height
+        .saturating_mul(percent_y)
+        .saturating_div(100)
+        .clamp(min_h, max_h);
+
+    let x = area
+        .x
+        .saturating_add(area.width.saturating_sub(target_w) / 2);
+    let y = area
+        .y
+        .saturating_add(area.height.saturating_sub(target_h) / 2);
+
+    Rect::new(x, y, target_w, target_h)
+}

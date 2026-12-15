@@ -31,7 +31,7 @@ pub use mechanical::MechanicalConfig;
 pub use output::{OutputConfig, OutputTarget};
 pub use rules::{RuleConfig, RuleId, RuleSeverity, RuleThresholds, RulesConfig};
 pub use theme::{AnsiColor, ColorSpec, ThemeConfig, ThemePreset, ThemeToken};
-pub use ui::{EditorMode, LineNumberMode, UiConfig};
+pub use ui::{BorderStyle, EditorMode, LineNumberMode, UiConfig};
 
 use aidlc::RawAidlcConfig;
 use keybindings::KeybindingsBuilder;
@@ -90,6 +90,8 @@ pub struct CliOverrides {
     pub line_numbers: Option<String>,
     /// Override for `[ui].syntax_highlighting`.
     pub syntax_highlighting: Option<bool>,
+    /// Override for `[ui].border_style`.
+    pub border_style: Option<String>,
     /// Override for `[mechanical].collapse_paired_lockfiles`.
     pub collapse_paired_lockfiles: Option<bool>,
     /// Per-rule severity overrides (`rule_id -> severity`).
@@ -315,6 +317,10 @@ fn apply_cli_overrides(config: &mut Config, cli: &CliOverrides) -> Result<(), Co
     }
     if let Some(syntax_highlighting) = cli.syntax_highlighting {
         config.ui.syntax_highlighting = syntax_highlighting;
+    }
+    if let Some(border_style) = &cli.border_style {
+        config.ui.border_style =
+            BorderStyle::parse_with_context(border_style, &source, "ui.border_style")?;
     }
     if let Some(collapse) = cli.collapse_paired_lockfiles {
         config.mechanical.collapse_paired_lockfiles = collapse;
@@ -556,6 +562,7 @@ approve_prompt = "Code review approved via diffvet. Proceed with committing thes
 # editor_mode = "vim"          # vim | standard
 # line_numbers = "hybrid"      # absolute | relative | hybrid | off
 # syntax_highlighting = true
+# border_style = "rounded"     # rounded | plain | double | thick
 #
 # [theme]
 # preset = "ansi"              # ansi | dark | light | catppuccin | tokyo-night

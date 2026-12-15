@@ -1,0 +1,580 @@
+//! Theming engine mapping [`diffvet_core::ThemeConfig`] presets and per-token overrides to Ratatui styles.
+//!
+//! Defaults to [`ThemePreset::Ansi`], inheriting the active terminal color palette seamlessly while
+//! also providing built-in `dark`, `light`, `catppuccin`, and `tokyo-night` presets plus full
+//! per-token overrides (`ANSI` names, 256-color indices, and `#RRGGBB` hex colors).
+
+use diffvet_core::{
+    AnsiColor, ColorSpec, DiffLineKind, ReviewLane, RuleSeverity, ThemeConfig, ThemePreset,
+    ThemeToken,
+};
+use ratatui::style::{Color, Modifier, Style};
+
+const TOKEN_COUNT: usize = 30;
+
+const fn token_index(token: ThemeToken) -> usize {
+    match token {
+        ThemeToken::DiffAddFg => 0,
+        ThemeToken::DiffAddBg => 1,
+        ThemeToken::DiffDelFg => 2,
+        ThemeToken::DiffDelBg => 3,
+        ThemeToken::DiffHunkHeader => 4,
+        ThemeToken::DiffContextFg => 5,
+        ThemeToken::SmellError => 6,
+        ThemeToken::SmellWarn => 7,
+        ThemeToken::SmellInfo => 8,
+        ThemeToken::LaneFlagged => 9,
+        ThemeToken::LaneCore => 10,
+        ThemeToken::LaneMechanical => 11,
+        ThemeToken::Accent => 12,
+        ThemeToken::Border => 13,
+        ThemeToken::BorderFocused => 14,
+        ThemeToken::SelectionFg => 15,
+        ThemeToken::SelectionBg => 16,
+        ThemeToken::TextFg => 17,
+        ThemeToken::TextMuted => 18,
+        ThemeToken::Background => 19,
+        ThemeToken::LineNumberFg => 20,
+        ThemeToken::LineNumberActive => 21,
+        ThemeToken::Approved => 22,
+        ThemeToken::SyntaxKeyword => 23,
+        ThemeToken::SyntaxString => 24,
+        ThemeToken::SyntaxComment => 25,
+        ThemeToken::SyntaxFunction => 26,
+        ThemeToken::SyntaxType => 27,
+        ThemeToken::SyntaxNumber => 28,
+        ThemeToken::SyntaxOperator => 29,
+    }
+}
+
+/// Converts a terminal-independent [`ColorSpec`] from `diffvet-core` into a Ratatui [`Color`].
+#[must_use]
+pub const fn color_spec_to_ratatui(spec: ColorSpec) -> Color {
+    match spec {
+        ColorSpec::Ansi(ansi) => ansi_color_to_ratatui(ansi),
+        ColorSpec::Indexed(idx) => Color::Indexed(idx),
+        ColorSpec::Rgb { r, g, b } => Color::Rgb(r, g, b),
+    }
+}
+
+/// Converts a named [`AnsiColor`] into the matching Ratatui ANSI [`Color`].
+#[must_use]
+pub const fn ansi_color_to_ratatui(ansi: AnsiColor) -> Color {
+    match ansi {
+        AnsiColor::Reset => Color::Reset,
+        AnsiColor::Black => Color::Black,
+        AnsiColor::Red => Color::Red,
+        AnsiColor::Green => Color::Green,
+        AnsiColor::Yellow => Color::Yellow,
+        AnsiColor::Blue => Color::Blue,
+        AnsiColor::Magenta => Color::Magenta,
+        AnsiColor::Cyan => Color::Cyan,
+        AnsiColor::White => Color::Gray,
+        AnsiColor::DarkGray => Color::DarkGray,
+        AnsiColor::BrightRed => Color::LightRed,
+        AnsiColor::BrightGreen => Color::LightGreen,
+        AnsiColor::BrightYellow => Color::LightYellow,
+        AnsiColor::BrightBlue => Color::LightBlue,
+        AnsiColor::BrightMagenta => Color::LightMagenta,
+        AnsiColor::BrightCyan => Color::LightCyan,
+        AnsiColor::BrightWhite => Color::White,
+    }
+}
+
+/// Resolved palette of Ratatui [`Color`] values for every [`ThemeToken`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedTheme {
+    preset: ThemePreset,
+    tokens: [Color; TOKEN_COUNT],
+}
+
+impl Default for ResolvedTheme {
+    fn default() -> Self {
+        Self::from_preset(ThemePreset::Ansi)
+    }
+}
+
+impl ResolvedTheme {
+    /// Resolves a [`ResolvedTheme`] from layered [`ThemeConfig`] (base preset + per-token overrides).
+    #[must_use]
+    pub fn from_config(config: &ThemeConfig) -> Self {
+        let mut theme = Self::from_preset(config.preset);
+        for (&token, &color_spec) in &config.overrides {
+            theme.tokens[token_index(token)] = color_spec_to_ratatui(color_spec);
+        }
+        theme
+    }
+
+    /// Builds the built-in palette for a [`ThemePreset`] without overrides.
+    #[must_use]
+    pub const fn from_preset(preset: ThemePreset) -> Self {
+        let tokens = match preset {
+            ThemePreset::Ansi => ansi_palette(),
+            ThemePreset::Dark => dark_palette(),
+            ThemePreset::Light => light_palette(),
+            ThemePreset::Catppuccin => catppuccin_palette(),
+            ThemePreset::TokyoNight => tokyo_night_palette(),
+        };
+        Self { preset, tokens }
+    }
+
+    /// Returns the base [`ThemePreset`] used to construct this theme.
+    #[must_use]
+    pub const fn preset(&self) -> ThemePreset {
+        self.preset
+    }
+
+    /// Returns the resolved Ratatui [`Color`] for `token`.
+    #[must_use]
+    pub const fn color(&self, token: ThemeToken) -> Color {
+        self.tokens[token_index(token)]
+    }
+
+    /// Base canvas style applied to top-level panes.
+    #[must_use]
+    pub fn base_style(&self) -> Style {
+        Style::default()
+            .fg(self.color(ThemeToken::TextFg))
+            .bg(self.color(ThemeToken::Background))
+    }
+
+    /// Primary text style (without forcing a background override).
+    #[must_use]
+    pub fn text_style(&self) -> Style {
+        Style::default().fg(self.color(ThemeToken::TextFg))
+    }
+
+    /// Muted/secondary text style for hints, metadata, and inactive markers.
+    #[must_use]
+    pub fn muted_style(&self) -> Style {
+        Style::default().fg(self.color(ThemeToken::TextMuted))
+    }
+
+    /// Accent text style for titles, active badges, and keycap labels.
+    #[must_use]
+    pub fn accent_style(&self) -> Style {
+        Style::default().fg(self.color(ThemeToken::Accent))
+    }
+
+    /// Bold accent style for prominent headers and key labels.
+    #[must_use]
+    pub fn accent_bold_style(&self) -> Style {
+        self.accent_style().add_modifier(Modifier::BOLD)
+    }
+
+    /// Border style for a focused or unfocused pane.
+    #[must_use]
+    pub fn border_style(&self, focused: bool) -> Style {
+        let token = if focused {
+            ThemeToken::BorderFocused
+        } else {
+            ThemeToken::Border
+        };
+        Style::default().fg(self.color(token))
+    }
+
+    /// Highlight style for selected sidebar items and active rows.
+    #[must_use]
+    pub fn selection_style(&self) -> Style {
+        Style::default()
+            .fg(self.color(ThemeToken::SelectionFg))
+            .bg(self.color(ThemeToken::SelectionBg))
+            .add_modifier(Modifier::BOLD)
+    }
+
+    /// Color style for a [`ReviewLane`] badge or section header.
+    #[must_use]
+    pub fn lane_style(&self, lane: ReviewLane) -> Style {
+        let token = match lane {
+            ReviewLane::Flagged => ThemeToken::LaneFlagged,
+            ReviewLane::CoreLogic => ThemeToken::LaneCore,
+            ReviewLane::Mechanical => ThemeToken::LaneMechanical,
+        };
+        Style::default()
+            .fg(self.color(token))
+            .add_modifier(Modifier::BOLD)
+    }
+
+    /// Color style for a smell [`RuleSeverity`] badge or inline finding banner.
+    #[must_use]
+    pub fn severity_style(&self, severity: RuleSeverity) -> Style {
+        let token = match severity {
+            RuleSeverity::Error => ThemeToken::SmellError,
+            RuleSeverity::Warn => ThemeToken::SmellWarn,
+            RuleSeverity::Info => ThemeToken::SmellInfo,
+            RuleSeverity::Off => ThemeToken::TextMuted,
+        };
+        Style::default()
+            .fg(self.color(token))
+            .add_modifier(Modifier::BOLD)
+    }
+
+    /// Diff content style for added, removed, or context lines.
+    #[must_use]
+    pub fn diff_line_style(&self, kind: DiffLineKind) -> Style {
+        match kind {
+            DiffLineKind::Added => Style::default()
+                .fg(self.color(ThemeToken::DiffAddFg))
+                .bg(self.color(ThemeToken::DiffAddBg)),
+            DiffLineKind::Removed => Style::default()
+                .fg(self.color(ThemeToken::DiffDelFg))
+                .bg(self.color(ThemeToken::DiffDelBg)),
+            DiffLineKind::Context => Style::default().fg(self.color(ThemeToken::DiffContextFg)),
+        }
+    }
+
+    /// Style for `@@ ... @@` hunk header rows.
+    #[must_use]
+    pub fn hunk_header_style(&self) -> Style {
+        Style::default()
+            .fg(self.color(ThemeToken::DiffHunkHeader))
+            .add_modifier(Modifier::BOLD)
+    }
+
+    /// Style for the line-number gutter (`active` indicates the current cursor row).
+    #[must_use]
+    pub fn line_number_style(&self, active: bool) -> Style {
+        if active {
+            Style::default()
+                .fg(self.color(ThemeToken::LineNumberActive))
+                .add_modifier(Modifier::BOLD)
+        } else {
+            Style::default().fg(self.color(ThemeToken::LineNumberFg))
+        }
+    }
+
+    /// Style for approved hunks, completed files, and positive progress indicators.
+    #[must_use]
+    pub fn approved_style(&self) -> Style {
+        Style::default().fg(self.color(ThemeToken::Approved))
+    }
+}
+
+const fn palette_from_entries(entries: [(ThemeToken, Color); TOKEN_COUNT]) -> [Color; TOKEN_COUNT] {
+    let mut palette = [Color::Reset; TOKEN_COUNT];
+    let mut i = 0;
+    while i < TOKEN_COUNT {
+        let (token, color) = entries[i];
+        palette[token_index(token)] = color;
+        i += 1;
+    }
+    palette
+}
+
+/// Terminal-native ANSI palette inheriting the user's terminal foreground/background colors.
+const fn ansi_palette() -> [Color; TOKEN_COUNT] {
+    palette_from_entries([
+        (ThemeToken::DiffAddFg, Color::Green),
+        (ThemeToken::DiffAddBg, Color::Reset),
+        (ThemeToken::DiffDelFg, Color::Red),
+        (ThemeToken::DiffDelBg, Color::Reset),
+        (ThemeToken::DiffHunkHeader, Color::Cyan),
+        (ThemeToken::DiffContextFg, Color::Reset),
+        (ThemeToken::SmellError, Color::LightRed),
+        (ThemeToken::SmellWarn, Color::Yellow),
+        (ThemeToken::SmellInfo, Color::Cyan),
+        (ThemeToken::LaneFlagged, Color::LightRed),
+        (ThemeToken::LaneCore, Color::Cyan),
+        (ThemeToken::LaneMechanical, Color::DarkGray),
+        (ThemeToken::Accent, Color::Cyan),
+        (ThemeToken::Border, Color::DarkGray),
+        (ThemeToken::BorderFocused, Color::Cyan),
+        (ThemeToken::SelectionFg, Color::Black),
+        (ThemeToken::SelectionBg, Color::Cyan),
+        (ThemeToken::TextFg, Color::Reset),
+        (ThemeToken::TextMuted, Color::DarkGray),
+        (ThemeToken::Background, Color::Reset),
+        (ThemeToken::LineNumberFg, Color::DarkGray),
+        (ThemeToken::LineNumberActive, Color::Yellow),
+        (ThemeToken::Approved, Color::Green),
+        (ThemeToken::SyntaxKeyword, Color::Magenta),
+        (ThemeToken::SyntaxString, Color::Green),
+        (ThemeToken::SyntaxComment, Color::DarkGray),
+        (ThemeToken::SyntaxFunction, Color::Blue),
+        (ThemeToken::SyntaxType, Color::Yellow),
+        (ThemeToken::SyntaxNumber, Color::LightMagenta),
+        (ThemeToken::SyntaxOperator, Color::Cyan),
+    ])
+}
+
+/// Built-in high-contrast dark truecolor palette.
+const fn dark_palette() -> [Color; TOKEN_COUNT] {
+    palette_from_entries([
+        (ThemeToken::DiffAddFg, Color::Rgb(0x7e, 0xe7, 0x87)),
+        (ThemeToken::DiffAddBg, Color::Rgb(0x12, 0x2b, 0x1e)),
+        (ThemeToken::DiffDelFg, Color::Rgb(0xff, 0x7b, 0x72)),
+        (ThemeToken::DiffDelBg, Color::Rgb(0x36, 0x17, 0x1a)),
+        (ThemeToken::DiffHunkHeader, Color::Rgb(0x79, 0xc0, 0xff)),
+        (ThemeToken::DiffContextFg, Color::Rgb(0xc9, 0xd1, 0xd9)),
+        (ThemeToken::SmellError, Color::Rgb(0xf8, 0x51, 0x49)),
+        (ThemeToken::SmellWarn, Color::Rgb(0xd2, 0x99, 0x22)),
+        (ThemeToken::SmellInfo, Color::Rgb(0x58, 0xa6, 0xff)),
+        (ThemeToken::LaneFlagged, Color::Rgb(0xf8, 0x51, 0x49)),
+        (ThemeToken::LaneCore, Color::Rgb(0x58, 0xa6, 0xff)),
+        (ThemeToken::LaneMechanical, Color::Rgb(0x8b, 0x94, 0x9e)),
+        (ThemeToken::Accent, Color::Rgb(0x58, 0xa6, 0xff)),
+        (ThemeToken::Border, Color::Rgb(0x30, 0x36, 0x3d)),
+        (ThemeToken::BorderFocused, Color::Rgb(0x58, 0xa6, 0xff)),
+        (ThemeToken::SelectionFg, Color::Rgb(0xf0, 0xf6, 0xfc)),
+        (ThemeToken::SelectionBg, Color::Rgb(0x1f, 0x3a, 0x5f)),
+        (ThemeToken::TextFg, Color::Rgb(0xe6, 0xed, 0xf3)),
+        (ThemeToken::TextMuted, Color::Rgb(0x8b, 0x94, 0x9e)),
+        (ThemeToken::Background, Color::Rgb(0x0d, 0x11, 0x17)),
+        (ThemeToken::LineNumberFg, Color::Rgb(0x6e, 0x76, 0x81)),
+        (ThemeToken::LineNumberActive, Color::Rgb(0xf2, 0xcc, 0x60)),
+        (ThemeToken::Approved, Color::Rgb(0x3f, 0xb9, 0x50)),
+        (ThemeToken::SyntaxKeyword, Color::Rgb(0xff, 0x7b, 0x72)),
+        (ThemeToken::SyntaxString, Color::Rgb(0xa5, 0xd6, 0xff)),
+        (ThemeToken::SyntaxComment, Color::Rgb(0x8b, 0x94, 0x9e)),
+        (ThemeToken::SyntaxFunction, Color::Rgb(0xd2, 0xa8, 0xff)),
+        (ThemeToken::SyntaxType, Color::Rgb(0xff, 0xa6, 0x57)),
+        (ThemeToken::SyntaxNumber, Color::Rgb(0x79, 0xc0, 0xff)),
+        (ThemeToken::SyntaxOperator, Color::Rgb(0x79, 0xc0, 0xff)),
+    ])
+}
+
+/// Built-in daylight light truecolor palette.
+const fn light_palette() -> [Color; TOKEN_COUNT] {
+    palette_from_entries([
+        (ThemeToken::DiffAddFg, Color::Rgb(0x11, 0x63, 0x29)),
+        (ThemeToken::DiffAddBg, Color::Rgb(0xda, 0xfb, 0xe1)),
+        (ThemeToken::DiffDelFg, Color::Rgb(0x82, 0x07, 0x1e)),
+        (ThemeToken::DiffDelBg, Color::Rgb(0xff, 0xeb, 0xe9)),
+        (ThemeToken::DiffHunkHeader, Color::Rgb(0x05, 0x50, 0xae)),
+        (ThemeToken::DiffContextFg, Color::Rgb(0x1f, 0x23, 0x28)),
+        (ThemeToken::SmellError, Color::Rgb(0xcf, 0x22, 0x2e)),
+        (ThemeToken::SmellWarn, Color::Rgb(0x9a, 0x67, 0x00)),
+        (ThemeToken::SmellInfo, Color::Rgb(0x09, 0x69, 0xda)),
+        (ThemeToken::LaneFlagged, Color::Rgb(0xcf, 0x22, 0x2e)),
+        (ThemeToken::LaneCore, Color::Rgb(0x09, 0x69, 0xda)),
+        (ThemeToken::LaneMechanical, Color::Rgb(0x65, 0x6d, 0x76)),
+        (ThemeToken::Accent, Color::Rgb(0x09, 0x69, 0xda)),
+        (ThemeToken::Border, Color::Rgb(0xd0, 0xd7, 0xde)),
+        (ThemeToken::BorderFocused, Color::Rgb(0x09, 0x69, 0xda)),
+        (ThemeToken::SelectionFg, Color::Rgb(0x1f, 0x23, 0x28)),
+        (ThemeToken::SelectionBg, Color::Rgb(0xdd, 0xf4, 0xff)),
+        (ThemeToken::TextFg, Color::Rgb(0x1f, 0x23, 0x28)),
+        (ThemeToken::TextMuted, Color::Rgb(0x65, 0x6d, 0x76)),
+        (ThemeToken::Background, Color::Rgb(0xff, 0xff, 0xff)),
+        (ThemeToken::LineNumberFg, Color::Rgb(0x6e, 0x77, 0x81)),
+        (ThemeToken::LineNumberActive, Color::Rgb(0x09, 0x69, 0xda)),
+        (ThemeToken::Approved, Color::Rgb(0x1a, 0x7f, 0x37)),
+        (ThemeToken::SyntaxKeyword, Color::Rgb(0xcf, 0x22, 0x2e)),
+        (ThemeToken::SyntaxString, Color::Rgb(0x0a, 0x30, 0x69)),
+        (ThemeToken::SyntaxComment, Color::Rgb(0x6e, 0x77, 0x81)),
+        (ThemeToken::SyntaxFunction, Color::Rgb(0x82, 0x50, 0xdf)),
+        (ThemeToken::SyntaxType, Color::Rgb(0x95, 0x38, 0x00)),
+        (ThemeToken::SyntaxNumber, Color::Rgb(0x05, 0x50, 0xae)),
+        (ThemeToken::SyntaxOperator, Color::Rgb(0x05, 0x50, 0xae)),
+    ])
+}
+
+/// Catppuccin Mocha-inspired palette.
+const fn catppuccin_palette() -> [Color; TOKEN_COUNT] {
+    palette_from_entries([
+        (ThemeToken::DiffAddFg, Color::Rgb(0xa6, 0xe3, 0xa1)),
+        (ThemeToken::DiffAddBg, Color::Rgb(0x23, 0x34, 0x2c)),
+        (ThemeToken::DiffDelFg, Color::Rgb(0xf3, 0x8b, 0xa8)),
+        (ThemeToken::DiffDelBg, Color::Rgb(0x3a, 0x22, 0x2e)),
+        (ThemeToken::DiffHunkHeader, Color::Rgb(0x89, 0xb4, 0xfa)),
+        (ThemeToken::DiffContextFg, Color::Rgb(0xcd, 0xd6, 0xf4)),
+        (ThemeToken::SmellError, Color::Rgb(0xf3, 0x8b, 0xa8)),
+        (ThemeToken::SmellWarn, Color::Rgb(0xf9, 0xe2, 0xaf)),
+        (ThemeToken::SmellInfo, Color::Rgb(0x74, 0xc7, 0xec)),
+        (ThemeToken::LaneFlagged, Color::Rgb(0xf3, 0x8b, 0xa8)),
+        (ThemeToken::LaneCore, Color::Rgb(0x89, 0xb4, 0xfa)),
+        (ThemeToken::LaneMechanical, Color::Rgb(0x93, 0x99, 0xb2)),
+        (ThemeToken::Accent, Color::Rgb(0xcb, 0xa6, 0xf7)),
+        (ThemeToken::Border, Color::Rgb(0x45, 0x47, 0x5a)),
+        (ThemeToken::BorderFocused, Color::Rgb(0xcb, 0xa6, 0xf7)),
+        (ThemeToken::SelectionFg, Color::Rgb(0xcd, 0xd6, 0xf4)),
+        (ThemeToken::SelectionBg, Color::Rgb(0x31, 0x32, 0x44)),
+        (ThemeToken::TextFg, Color::Rgb(0xcd, 0xd6, 0xf4)),
+        (ThemeToken::TextMuted, Color::Rgb(0xa6, 0xad, 0xc8)),
+        (ThemeToken::Background, Color::Rgb(0x1e, 0x1e, 0x2e)),
+        (ThemeToken::LineNumberFg, Color::Rgb(0x6c, 0x70, 0x86)),
+        (ThemeToken::LineNumberActive, Color::Rgb(0xf9, 0xe2, 0xaf)),
+        (ThemeToken::Approved, Color::Rgb(0xa6, 0xe3, 0xa1)),
+        (ThemeToken::SyntaxKeyword, Color::Rgb(0xcb, 0xa6, 0xf7)),
+        (ThemeToken::SyntaxString, Color::Rgb(0xa6, 0xe3, 0xa1)),
+        (ThemeToken::SyntaxComment, Color::Rgb(0x6c, 0x70, 0x86)),
+        (ThemeToken::SyntaxFunction, Color::Rgb(0x89, 0xb4, 0xfa)),
+        (ThemeToken::SyntaxType, Color::Rgb(0xf9, 0xe2, 0xaf)),
+        (ThemeToken::SyntaxNumber, Color::Rgb(0xfa, 0xb3, 0x87)),
+        (ThemeToken::SyntaxOperator, Color::Rgb(0x94, 0xe2, 0xd5)),
+    ])
+}
+
+/// Tokyo Night-inspired palette.
+const fn tokyo_night_palette() -> [Color; TOKEN_COUNT] {
+    palette_from_entries([
+        (ThemeToken::DiffAddFg, Color::Rgb(0x9e, 0xce, 0x6a)),
+        (ThemeToken::DiffAddBg, Color::Rgb(0x20, 0x30, 0x2b)),
+        (ThemeToken::DiffDelFg, Color::Rgb(0xf7, 0x76, 0x8e)),
+        (ThemeToken::DiffDelBg, Color::Rgb(0x37, 0x22, 0x2c)),
+        (ThemeToken::DiffHunkHeader, Color::Rgb(0x7d, 0xcf, 0xff)),
+        (ThemeToken::DiffContextFg, Color::Rgb(0xc0, 0xca, 0xf5)),
+        (ThemeToken::SmellError, Color::Rgb(0xf7, 0x76, 0x8e)),
+        (ThemeToken::SmellWarn, Color::Rgb(0xe0, 0xaf, 0x68)),
+        (ThemeToken::SmellInfo, Color::Rgb(0x7d, 0xcf, 0xff)),
+        (ThemeToken::LaneFlagged, Color::Rgb(0xf7, 0x76, 0x8e)),
+        (ThemeToken::LaneCore, Color::Rgb(0x7a, 0xa2, 0xf7)),
+        (ThemeToken::LaneMechanical, Color::Rgb(0x56, 0x5f, 0x89)),
+        (ThemeToken::Accent, Color::Rgb(0x7a, 0xa2, 0xf7)),
+        (ThemeToken::Border, Color::Rgb(0x3b, 0x42, 0x61)),
+        (ThemeToken::BorderFocused, Color::Rgb(0x7a, 0xa2, 0xf7)),
+        (ThemeToken::SelectionFg, Color::Rgb(0xc0, 0xca, 0xf5)),
+        (ThemeToken::SelectionBg, Color::Rgb(0x28, 0x34, 0x57)),
+        (ThemeToken::TextFg, Color::Rgb(0xc0, 0xca, 0xf5)),
+        (ThemeToken::TextMuted, Color::Rgb(0x56, 0x5f, 0x89)),
+        (ThemeToken::Background, Color::Rgb(0x1a, 0x1b, 0x26)),
+        (ThemeToken::LineNumberFg, Color::Rgb(0x56, 0x5f, 0x89)),
+        (ThemeToken::LineNumberActive, Color::Rgb(0xe0, 0xaf, 0x68)),
+        (ThemeToken::Approved, Color::Rgb(0x9e, 0xce, 0x6a)),
+        (ThemeToken::SyntaxKeyword, Color::Rgb(0xbb, 0x9a, 0xf7)),
+        (ThemeToken::SyntaxString, Color::Rgb(0x9e, 0xce, 0x6a)),
+        (ThemeToken::SyntaxComment, Color::Rgb(0x56, 0x5f, 0x89)),
+        (ThemeToken::SyntaxFunction, Color::Rgb(0x7a, 0xa2, 0xf7)),
+        (ThemeToken::SyntaxType, Color::Rgb(0x2a, 0xc3, 0xde)),
+        (ThemeToken::SyntaxNumber, Color::Rgb(0xff, 0x9e, 0x64)),
+        (ThemeToken::SyntaxOperator, Color::Rgb(0x89, 0xdd, 0xff)),
+    ])
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use diffvet_core::{
+        AnsiColor, ColorSpec, Config, DiffLineKind, ReviewLane, RuleSeverity, ThemeConfig,
+        ThemePreset, ThemeToken,
+    };
+    use ratatui::style::Color;
+
+    use super::{ResolvedTheme, color_spec_to_ratatui};
+
+    #[test]
+    fn ansi_preset_inherits_terminal_palette_without_rgb_backgrounds() {
+        let theme = ResolvedTheme::from_preset(ThemePreset::Ansi);
+        assert_eq!(theme.preset(), ThemePreset::Ansi);
+        assert_eq!(theme.color(ThemeToken::Background), Color::Reset);
+        assert_eq!(theme.color(ThemeToken::TextFg), Color::Reset);
+        assert_eq!(theme.color(ThemeToken::DiffAddBg), Color::Reset);
+        assert_eq!(theme.color(ThemeToken::DiffDelBg), Color::Reset);
+        assert_eq!(theme.color(ThemeToken::DiffAddFg), Color::Green);
+        assert_eq!(theme.color(ThemeToken::DiffDelFg), Color::Red);
+        assert_eq!(theme.color(ThemeToken::Accent), Color::Cyan);
+    }
+
+    #[test]
+    fn all_five_builtin_presets_define_distinct_palettes() {
+        let ansi = ResolvedTheme::from_preset(ThemePreset::Ansi);
+        let dark = ResolvedTheme::from_preset(ThemePreset::Dark);
+        let light = ResolvedTheme::from_preset(ThemePreset::Light);
+        let catppuccin = ResolvedTheme::from_preset(ThemePreset::Catppuccin);
+        let tokyo = ResolvedTheme::from_preset(ThemePreset::TokyoNight);
+
+        assert_ne!(
+            ansi.color(ThemeToken::Background),
+            dark.color(ThemeToken::Background)
+        );
+        assert_ne!(
+            dark.color(ThemeToken::Background),
+            light.color(ThemeToken::Background)
+        );
+        assert_ne!(
+            catppuccin.color(ThemeToken::Background),
+            tokyo.color(ThemeToken::Background)
+        );
+        assert_eq!(
+            catppuccin.color(ThemeToken::SmellError),
+            Color::Rgb(0xf3, 0x8b, 0xa8)
+        );
+        assert_eq!(
+            tokyo.color(ThemeToken::Accent),
+            Color::Rgb(0x7a, 0xa2, 0xf7)
+        );
+    }
+
+    #[test]
+    fn per_token_overrides_layer_ansi_indexed_and_hex_on_top_of_preset() {
+        let config = Config::from_toml_str(
+            r##"
+[theme]
+preset = "catppuccin"
+diff_add_fg = "bright-green"
+diff_del_fg = 196
+smell_error = "#ff0055"
+border_focused = "208"
+"##,
+            Path::new("config.toml"),
+        )
+        .unwrap();
+
+        let theme = ResolvedTheme::from_config(&config.theme);
+        assert_eq!(theme.preset(), ThemePreset::Catppuccin);
+        // Overridden tokens reflect ANSI, 256-color index, and RGB hex accurately.
+        assert_eq!(theme.color(ThemeToken::DiffAddFg), Color::LightGreen);
+        assert_eq!(theme.color(ThemeToken::DiffDelFg), Color::Indexed(196));
+        assert_eq!(
+            theme.color(ThemeToken::SmellError),
+            Color::Rgb(0xff, 0x00, 0x55)
+        );
+        assert_eq!(theme.color(ThemeToken::BorderFocused), Color::Indexed(208));
+        // Non-overridden tokens retain Catppuccin preset defaults.
+        assert_eq!(
+            theme.color(ThemeToken::Background),
+            Color::Rgb(0x1e, 0x1e, 0x2e)
+        );
+        assert_eq!(
+            theme.color(ThemeToken::SmellWarn),
+            Color::Rgb(0xf9, 0xe2, 0xaf)
+        );
+    }
+
+    #[test]
+    fn converts_all_color_spec_variants_and_semantic_styles() {
+        assert_eq!(
+            color_spec_to_ratatui(ColorSpec::Ansi(AnsiColor::BrightCyan)),
+            Color::LightCyan
+        );
+        assert_eq!(
+            color_spec_to_ratatui(ColorSpec::Ansi(AnsiColor::BrightWhite)),
+            Color::White
+        );
+        assert_eq!(
+            color_spec_to_ratatui(ColorSpec::Ansi(AnsiColor::White)),
+            Color::Gray
+        );
+        assert_eq!(
+            color_spec_to_ratatui(ColorSpec::Indexed(42)),
+            Color::Indexed(42)
+        );
+        assert_eq!(
+            color_spec_to_ratatui(ColorSpec::Rgb {
+                r: 0x12,
+                g: 0x34,
+                b: 0x56
+            }),
+            Color::Rgb(0x12, 0x34, 0x56)
+        );
+
+        let theme = ResolvedTheme::from_config(&ThemeConfig::default());
+        assert_eq!(
+            theme.diff_line_style(DiffLineKind::Added).fg,
+            Some(Color::Green)
+        );
+        assert_eq!(
+            theme.diff_line_style(DiffLineKind::Removed).fg,
+            Some(Color::Red)
+        );
+        assert_eq!(
+            theme.lane_style(ReviewLane::Flagged).fg,
+            Some(Color::LightRed)
+        );
+        assert_eq!(
+            theme.severity_style(RuleSeverity::Warn).fg,
+            Some(Color::Yellow)
+        );
+    }
+}

@@ -141,6 +141,7 @@ request_changes_header = "Repo review header:"
         editor_mode: Some("vim".to_owned()),
         line_numbers: None,
         syntax_highlighting: Some(true),
+        border_style: Some("plain".to_owned()),
         collapse_paired_lockfiles: Some(true),
         rules: cli_rules,
     };
@@ -158,6 +159,7 @@ request_changes_header = "Repo review header:"
     let cfg = loaded.config;
     // CLI overrides win over repo and user:
     assert_eq!(cfg.output.default_target, OutputTarget::None);
+    assert_eq!(cfg.ui.border_style, diffvet_core::BorderStyle::Plain);
     assert_eq!(cfg.theme.preset, ThemePreset::Dark);
     assert_eq!(cfg.ui.editor_mode, EditorMode::Vim);
     assert!(cfg.ui.syntax_highlighting);

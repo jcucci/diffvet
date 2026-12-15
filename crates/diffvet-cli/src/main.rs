@@ -15,7 +15,7 @@ use diffvet_core::{
     Staged, WorkingTree, deliver_prompt, evaluate_checkpoint_resolution_with_delta_findings,
 };
 
-use crate::cli::{CheckArgs, CheckpointAction, Cli, Command, OutputFormat, PromptArgs};
+use crate::cli::{CheckArgs, CheckpointAction, Cli, Command, OutputFormat, PromptArgs, ReviewArgs};
 use crate::report::{exceeds_threshold, format_check_report};
 
 /// Exit code when `diffvet check` findings meet or exceed `--fail-on` per PRD section 4.5.
@@ -47,20 +47,7 @@ fn dispatch_in(
     skip_user_config: bool,
 ) -> diffvet_core::Result<ExitCode> {
     match command {
-        Command::Review(args) => {
-            let mut options = ConfigLoadOptions::for_dir(start_dir);
-            options.skip_user_config = skip_user_config;
-            options.cli_overrides = CliOverrides {
-                output_target: args.output.clone(),
-                ..CliOverrides::default()
-            };
-            let _loaded = Config::load_with_options(&options)?;
-            if args.since_last {
-                let _delta = CheckpointDelta::latest(start_dir).load()?;
-            }
-            diffvet_tui::run_review_placeholder()?;
-            Ok(ExitCode::SUCCESS)
-        }
+        Command::Review(args) => run_review(args, start_dir, skip_user_config),
         Command::Check(args) => run_check(args, start_dir, skip_user_config),
         Command::Prompt(args) => run_prompt(args, start_dir, skip_user_config),
         Command::Checkpoint(args) => run_checkpoint(&args.action, start_dir),
@@ -70,6 +57,57 @@ fn dispatch_in(
             Ok(ExitCode::SUCCESS)
         }
     }
+}
+
+fn run_review(
+    args: &ReviewArgs,
+    start_dir: &Path,
+    skip_user_config: bool,
+) -> diffvet_core::Result<ExitCode> {
+    let session = prepare_review_session(args, start_dir, skip_user_config)?;
+    let _outcome = diffvet_tui::run_review(session)?;
+    Ok(ExitCode::SUCCESS)
+}
+
+fn prepare_review_session(
+    args: &ReviewArgs,
+    start_dir: &Path,
+    skip_user_config: bool,
+) -> diffvet_core::Result<diffvet_tui::ReviewSessionInput> {
+    let mut options = ConfigLoadOptions::for_dir(start_dir);
+    options.skip_user_config = skip_user_config;
+    options.cli_overrides = CliOverrides {
+        output_target: args.output.clone(),
+        ..CliOverrides::default()
+    };
+    let loaded = Config::load_with_options(&options)?;
+
+    let engine = RuleEngine::with_all_defaults();
+    let (diff, report, checkpoint_resolution) = if args.since_last {
+        let (checkpoint, delta_diff) = CheckpointDelta::latest(start_dir).load_with_checkpoint()?;
+        let report = engine.analyze_report(&delta_diff, &loaded.config);
+        let repo_root = delta_diff.repo_root.as_deref().unwrap_or(start_dir);
+        let resolution = evaluate_checkpoint_resolution_with_delta_findings(
+            repo_root,
+            &checkpoint,
+            &delta_diff,
+            &loaded.config,
+            &engine,
+            Some(&report.findings),
+        )?;
+        (delta_diff, report, Some(resolution))
+    } else {
+        let diff = load_diff_source(args.staged, args.range.as_deref(), start_dir)?;
+        let report = engine.analyze_report(&diff, &loaded.config);
+        (diff, report, None)
+    };
+
+    let mut session = diffvet_tui::ReviewSessionInput::new(diff, report, loaded.config);
+    if let Some(resolution) = checkpoint_resolution {
+        session = session.with_checkpoint_resolution(resolution);
+    }
+
+    Ok(session)
 }
 
 fn run_check(
@@ -102,7 +140,7 @@ fn run_check(
         )?;
         (analysis, Some(res))
     } else {
-        let diff = load_check_diff(args, start_dir)?;
+        let diff = load_diff_source(args.staged, args.range.as_deref(), start_dir)?;
         (engine.analyze_report(&diff, &loaded.config), None)
     };
 
@@ -120,10 +158,14 @@ fn run_check(
     }
 }
 
-fn load_check_diff(args: &CheckArgs, start_dir: &Path) -> diffvet_core::Result<DiffSet> {
-    if args.staged {
+fn load_diff_source(
+    staged: bool,
+    range: Option<&str>,
+    start_dir: &Path,
+) -> diffvet_core::Result<DiffSet> {
+    if staged {
         Staged::new(start_dir).load()
-    } else if let Some(range) = &args.range {
+    } else if let Some(range) = range {
         CommitRange::new(start_dir, range).load()
     } else {
         WorkingTree::new(start_dir).load()
@@ -262,24 +304,8 @@ mod tests {
     use crate::cli::{CheckArgs, Command, OutputFormat, PromptArgs, ReviewArgs};
 
     #[test]
-    fn dispatches_review_placeholder_and_rejects_sarif_check_format() {
+    fn rejects_sarif_check_format_and_invalid_review_range() {
         let cwd = Path::new(".");
-        let review_err = dispatch_in(
-            &Command::Review(ReviewArgs {
-                range: None,
-                staged: false,
-                since_last: false,
-                output: None,
-            }),
-            cwd,
-            true,
-        )
-        .unwrap_err();
-        assert!(matches!(
-            review_err,
-            diffvet_core::Error::NotImplemented("interactive review TUI")
-        ));
-
         let sarif_err = dispatch_in(
             &Command::Check(CheckArgs {
                 range: None,
@@ -295,6 +321,26 @@ mod tests {
         assert!(matches!(
             sarif_err,
             diffvet_core::Error::NotImplemented("SARIF output format (planned for v0.2.0)")
+        ));
+
+        let temp_non_git =
+            std::env::temp_dir().join(format!("diffvet-unit-non-git-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&temp_non_git);
+        let review_err = dispatch_in(
+            &Command::Review(ReviewArgs {
+                range: None,
+                staged: false,
+                since_last: false,
+                output: None,
+            }),
+            &temp_non_git,
+            true,
+        )
+        .unwrap_err();
+        let _ = std::fs::remove_dir_all(&temp_non_git);
+        assert!(matches!(
+            review_err,
+            diffvet_core::Error::NotAGitRepository { .. }
         ));
     }
 
