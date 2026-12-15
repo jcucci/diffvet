@@ -20,8 +20,13 @@ use crate::composer::{CommentComposer, CommentEntry, ComposerEvent, format_ancho
 use crate::context::{ContextExpansionOutcome, HunkContextExpansion, next_hunk_context_expansion};
 use crate::highlight::{FileHighlights, build_file_highlights};
 use crate::keymap::{DispatchOutcome, KeyDispatcher, Keymap, key_event_to_stroke};
+use crate::search::{SearchDirection, SearchInputEvent, SearchMatch, SearchState};
 use crate::theme::ResolvedTheme;
+use crate::ui::char_display_width;
 use crate::verdict::{GateVerdictState, SessionSummary, VerdictSubmission};
+
+/// Number of terminal columns shifted per `h` / `l` horizontal scroll step.
+pub const HORIZONTAL_SCROLL_STEP: usize = 4;
 
 /// Inputs required to launch an interactive `diffvet review` TUI session.
 #[derive(Debug, Clone)]
@@ -228,8 +233,14 @@ pub struct DiffViewState {
     pub cursor: usize,
     /// Top visible row index within `rows`.
     pub scroll_offset: usize,
+    /// Horizontal scroll column offset (in display cells) for long unwrapped diff lines.
+    pub horizontal_scroll: usize,
     /// Last rendered inner viewport height (in rows).
     pub viewport_height: usize,
+    /// Last rendered inner code content width (in terminal cells, excluding gutter and signifier).
+    pub viewport_content_width: usize,
+    /// Maximum sanitized display width across code/context rows in the active file.
+    pub max_content_width: usize,
     /// Maximum old-file line number in the active file (for gutter column sizing).
     pub max_old_line_no: u32,
     /// Maximum new-file line number in the active file (for gutter column sizing).
@@ -243,7 +254,10 @@ impl Default for DiffViewState {
             hunk_header_rows: Vec::new(),
             cursor: 0,
             scroll_offset: 0,
+            horizontal_scroll: 0,
             viewport_height: 20,
+            viewport_content_width: 60,
+            max_content_width: 0,
             max_old_line_no: 0,
             max_new_line_no: 0,
         }
@@ -381,21 +395,201 @@ impl DiffViewState {
             }
         }
 
+        let max_content_width = compute_max_content_width(&rows);
+
         Self {
             rows,
             hunk_header_rows,
             cursor: 0,
             scroll_offset: 0,
+            horizontal_scroll: 0,
             viewport_height: viewport_height.max(1),
+            viewport_content_width: 60,
+            max_content_width,
             max_old_line_no,
             max_new_line_no,
         }
     }
 
-    /// Updates the cached viewport height from the latest layout pass and keeps the cursor visible.
+    /// Updates the cached viewport height from the latest layout pass without clobbering
+    /// explicit `zz` / `zt` / `zb` viewport alignment when height is unchanged.
     pub fn set_viewport_height(&mut self, height: usize) {
-        self.viewport_height = height.max(1);
+        let next = height.max(1);
+        if next == self.viewport_height {
+            return;
+        }
+        self.viewport_height = next;
+        self.clamp_scroll_strict();
+    }
+
+    /// Updates the cached inner code content width (in cells) and clamps horizontal scroll.
+    pub fn set_viewport_content_width(&mut self, width: usize) {
+        self.viewport_content_width = width.max(1);
+        self.horizontal_scroll = self.horizontal_scroll.min(self.max_horizontal_scroll());
+    }
+
+    /// Returns the maximum valid [`Self::horizontal_scroll`] offset for the active file.
+    #[must_use]
+    pub fn max_horizontal_scroll(&self) -> usize {
+        self.max_content_width
+            .saturating_sub(self.viewport_content_width)
+    }
+
+    /// Scrolls horizontally left by `count * HORIZONTAL_SCROLL_STEP` columns (`h`).
+    pub fn scroll_left(&mut self, count: usize) {
+        let cols = count.max(1).saturating_mul(HORIZONTAL_SCROLL_STEP);
+        self.horizontal_scroll = self.horizontal_scroll.saturating_sub(cols);
+    }
+
+    /// Scrolls horizontally right by `count * HORIZONTAL_SCROLL_STEP` columns (`l`).
+    pub fn scroll_right(&mut self, count: usize) {
+        let cols = count.max(1).saturating_mul(HORIZONTAL_SCROLL_STEP);
+        self.horizontal_scroll = self
+            .horizontal_scroll
+            .saturating_add(cols)
+            .min(self.max_horizontal_scroll());
+    }
+
+    /// Resets horizontal scroll to column 0 (`0`).
+    pub fn scroll_line_start(&mut self) {
+        self.horizontal_scroll = 0;
+    }
+
+    /// Scrolls horizontally so the end of the cursor line (or longest line if the cursor line
+    /// already fits) is visible at the right edge of the viewport (`$`).
+    pub fn scroll_line_end(&mut self) {
+        let cursor_width = self
+            .rows
+            .get(self.cursor)
+            .and_then(row_code_content)
+            .map_or(0, sanitized_display_width);
+        let target = if cursor_width > self.viewport_content_width {
+            cursor_width.saturating_sub(self.viewport_content_width)
+        } else {
+            self.max_horizontal_scroll()
+        };
+        self.horizontal_scroll = target.min(self.max_horizontal_scroll());
+    }
+
+    /// Adjusts [`Self::horizontal_scroll`] only if the byte range `start_byte..end_byte` on
+    /// `row_index` lies outside the currently visible horizontal window.
+    pub fn ensure_byte_span_visible(
+        &mut self,
+        row_index: usize,
+        start_byte: usize,
+        end_byte: usize,
+    ) {
+        let Some(content) = self.rows.get(row_index).and_then(row_code_content) else {
+            return;
+        };
+        let clamped_start = start_byte.min(content.len());
+        let clamped_end = end_byte.clamp(clamped_start, content.len());
+        if !content.is_char_boundary(clamped_start) || !content.is_char_boundary(clamped_end) {
+            return;
+        }
+        let start_col = sanitized_display_width(&content[..clamped_start]);
+        let span_width = sanitized_display_width(&content[clamped_start..clamped_end]).max(1);
+        let end_col = start_col.saturating_add(span_width);
+        let vw = self.viewport_content_width.max(1);
+
+        let line_width = sanitized_display_width(content);
+        let effective_right = if self.horizontal_scroll.saturating_add(vw) < line_width {
+            self.horizontal_scroll.saturating_add(vw.saturating_sub(1))
+        } else {
+            self.horizontal_scroll.saturating_add(vw)
+        };
+
+        if start_col < self.horizontal_scroll {
+            let fits_from_zero = if line_width > vw {
+                end_col <= vw.saturating_sub(1)
+            } else {
+                end_col <= vw
+            };
+            self.horizontal_scroll = if fits_from_zero {
+                0
+            } else {
+                start_col.saturating_sub(4)
+            };
+        } else if end_col > effective_right {
+            self.horizontal_scroll = end_col
+                .saturating_add(4)
+                .saturating_sub(vw)
+                .min(self.max_horizontal_scroll());
+        }
+    }
+
+    /// Centers the viewport vertically around the cursor row (`zz`).
+    pub fn center_cursor(&mut self) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let vh = self.viewport_height.max(1);
+        let max_scroll = self.rows.len().saturating_sub(vh);
+        self.scroll_offset = self.cursor.saturating_sub(vh / 2).min(max_scroll);
+    }
+
+    /// Aligns the cursor row to the top of the viewport (`zt`).
+    pub fn align_cursor_top(&mut self) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let vh = self.viewport_height.max(1);
+        let max_scroll = self.rows.len().saturating_sub(vh);
+        self.scroll_offset = self.cursor.min(max_scroll);
+    }
+
+    /// Aligns the cursor row to the bottom of the viewport (`zb`).
+    pub fn align_cursor_bottom(&mut self) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let vh = self.viewport_height.max(1);
+        let max_scroll = self.rows.len().saturating_sub(vh);
+        self.scroll_offset = self
+            .cursor
+            .saturating_add(1)
+            .saturating_sub(vh)
+            .min(max_scroll);
+    }
+
+    /// Scrolls both cursor and viewport down by `step` rows (used by `Ctrl+d` / `Ctrl+f`).
+    pub fn page_scroll_down(&mut self, step: usize) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let max_idx = self.rows.len().saturating_sub(1);
+        let max_scroll = self.rows.len().saturating_sub(self.viewport_height.max(1));
+        self.cursor = self.cursor.saturating_add(step).min(max_idx);
+        self.scroll_offset = self.scroll_offset.saturating_add(step).min(max_scroll);
         self.ensure_cursor_visible();
+    }
+
+    /// Scrolls both cursor and viewport up by `step` rows (used by `Ctrl+u` / `Ctrl+b`).
+    pub fn page_scroll_up(&mut self, step: usize) {
+        if self.rows.is_empty() {
+            return;
+        }
+        self.cursor = self.cursor.saturating_sub(step);
+        self.scroll_offset = self.scroll_offset.saturating_sub(step);
+        self.ensure_cursor_visible();
+    }
+
+    fn clamp_scroll_strict(&mut self) {
+        if self.rows.is_empty() {
+            self.cursor = 0;
+            self.scroll_offset = 0;
+            return;
+        }
+        let max_idx = self.rows.len().saturating_sub(1);
+        self.cursor = self.cursor.min(max_idx);
+        let vh = self.viewport_height.max(1);
+        let max_scroll = self.rows.len().saturating_sub(vh);
+        if self.cursor < self.scroll_offset {
+            self.scroll_offset = self.cursor;
+        } else if self.cursor >= self.scroll_offset.saturating_add(vh) {
+            self.scroll_offset = self.cursor.saturating_add(1).saturating_sub(vh);
+        }
+        self.scroll_offset = self.scroll_offset.min(max_scroll);
     }
 
     /// Returns the index of the hunk containing the current cursor row, if any.
@@ -534,6 +728,7 @@ pub struct AppState {
     expanded_contexts: HashMap<HunkId, HunkContextExpansion>,
     visited_files: HashSet<usize>,
     diff_view: DiffViewState,
+    search: SearchState,
     overlay: ActiveOverlay,
     composer: Option<CommentComposer>,
     gate_verdict: Option<GateVerdictState>,
@@ -585,6 +780,7 @@ impl AppState {
             expanded_contexts: HashMap::new(),
             visited_files: HashSet::new(),
             diff_view: DiffViewState::default(),
+            search: SearchState::new(),
             overlay: ActiveOverlay::None,
             composer: None,
             gate_verdict: None,
@@ -636,6 +832,12 @@ impl AppState {
     #[must_use]
     pub const fn dispatcher(&self) -> &KeyDispatcher {
         &self.dispatcher
+    }
+
+    /// Returns the active in-diff [`SearchState`].
+    #[must_use]
+    pub const fn search(&self) -> &SearchState {
+        &self.search
     }
 
     /// Returns round-2 [`CheckpointResolution`] metadata when `--since-last` is active.
@@ -981,8 +1183,14 @@ impl AppState {
         }
     }
 
-    /// Handles a normalized [`KeyStroke`] through the active overlay or keymap state machine.
+    /// Handles a normalized [`KeyStroke`] through the active overlay, search prompt, or keymap
+    /// state machine at [`Instant::now`].
     pub fn handle_key_stroke(&mut self, stroke: KeyStroke) {
+        self.handle_key_stroke_at(stroke, Instant::now());
+    }
+
+    /// Handles a normalized [`KeyStroke`] at explicit timestamp `now` (deterministic for tests).
+    pub fn handle_key_stroke_at(&mut self, stroke: KeyStroke, now: Instant) {
         // `Ctrl+C` (without Alt/Shift) always terminates cleanly regardless of overlay or bindings.
         if stroke.modifiers.ctrl
             && !stroke.modifiers.alt
@@ -994,44 +1202,69 @@ impl AppState {
         }
 
         match self.overlay {
-            ActiveOverlay::Help { .. } => self.handle_help_overlay_stroke(stroke),
+            ActiveOverlay::Help { .. } => self.handle_help_overlay_stroke(stroke, now),
             ActiveOverlay::Comment => self.handle_comment_overlay_stroke(stroke),
             ActiveOverlay::Round2Checklist { .. } => self.handle_round2_overlay_stroke(stroke),
             ActiveOverlay::GateVerdict => self.handle_gate_verdict_stroke(stroke),
-            ActiveOverlay::None => self.handle_main_stroke(stroke),
+            ActiveOverlay::None => {
+                if self.search.is_editing() {
+                    self.handle_search_input_stroke(stroke);
+                } else {
+                    self.handle_main_stroke_at(stroke, now);
+                }
+            }
         }
     }
 
-    fn handle_help_overlay_stroke(&mut self, stroke: KeyStroke) {
+    /// Expires any pending chord or numeric count that has exceeded its timeout at [`Instant::now`],
+    /// returning `true` when state changed and the UI should redraw.
+    pub fn tick_pending_timeout(&mut self) -> bool {
+        self.tick_pending_timeout_at(Instant::now())
+    }
+
+    /// Expires any pending chord or numeric count that has exceeded its timeout at `now`,
+    /// returning `true` when state changed and the UI should redraw.
+    pub fn tick_pending_timeout_at(&mut self, now: Instant) -> bool {
+        self.dispatcher.expire_if_timed_out(now)
+    }
+
+    fn handle_help_overlay_stroke(&mut self, stroke: KeyStroke, now: Instant) {
         if stroke.code == KeyCode::Esc && stroke.modifiers.is_empty() {
             self.dispatcher.clear();
             self.overlay = ActiveOverlay::None;
             return;
         }
 
-        match self.dispatcher.feed(stroke, &self.keymap) {
+        match self.dispatcher.feed_at(stroke, &self.keymap, now) {
             DispatchOutcome::Pending | DispatchOutcome::Cancelled => {}
-            DispatchOutcome::Action(action) => match action {
-                KeyAction::Help | KeyAction::Quit => {
-                    self.overlay = ActiveOverlay::None;
+            DispatchOutcome::Action { action, count } => {
+                let n = count.unwrap_or(1).max(1);
+                match action {
+                    KeyAction::Help | KeyAction::Quit => {
+                        self.overlay = ActiveOverlay::None;
+                    }
+                    KeyAction::LineDown => self.scroll_help_by(n, true),
+                    KeyAction::LineUp => self.scroll_help_by(n, false),
+                    KeyAction::HalfPageDown => self.scroll_help_by(6usize.saturating_mul(n), true),
+                    KeyAction::HalfPageUp => self.scroll_help_by(6usize.saturating_mul(n), false),
+                    KeyAction::PageDown => self.scroll_help_by(12usize.saturating_mul(n), true),
+                    KeyAction::PageUp => self.scroll_help_by(12usize.saturating_mul(n), false),
+                    KeyAction::Top => self.set_help_scroll(0),
+                    KeyAction::Bottom => self.set_help_scroll(usize::MAX / 2),
+                    _ => {}
                 }
-                KeyAction::LineDown => self.scroll_help_by(1, true),
-                KeyAction::LineUp => self.scroll_help_by(1, false),
-                KeyAction::HalfPageDown => self.scroll_help_by(6, true),
-                KeyAction::HalfPageUp => self.scroll_help_by(6, false),
-                KeyAction::PageDown => self.scroll_help_by(12, true),
-                KeyAction::PageUp => self.scroll_help_by(12, false),
-                KeyAction::Top => self.set_help_scroll(0),
-                KeyAction::Bottom => self.set_help_scroll(usize::MAX / 2),
-                _ => {}
-            },
-            DispatchOutcome::Unmatched(unmatched) => {
+            }
+            DispatchOutcome::Unmatched {
+                stroke: unmatched,
+                count,
+            } => {
+                let n = count.unwrap_or(1).max(1);
                 if unmatched.modifiers.is_empty() {
                     match unmatched.code {
-                        KeyCode::Down => self.scroll_help_by(1, true),
-                        KeyCode::Up => self.scroll_help_by(1, false),
-                        KeyCode::PageDown => self.scroll_help_by(12, true),
-                        KeyCode::PageUp => self.scroll_help_by(12, false),
+                        KeyCode::Down => self.scroll_help_by(n, true),
+                        KeyCode::Up => self.scroll_help_by(n, false),
+                        KeyCode::PageDown => self.scroll_help_by(12usize.saturating_mul(n), true),
+                        KeyCode::PageUp => self.scroll_help_by(12usize.saturating_mul(n), false),
                         KeyCode::Home => self.set_help_scroll(0),
                         KeyCode::End => self.set_help_scroll(usize::MAX / 2),
                         _ => {}
@@ -1375,23 +1608,131 @@ impl AppState {
         }
     }
 
-    fn handle_main_stroke(&mut self, stroke: KeyStroke) {
-        match self.dispatcher.feed(stroke, &self.keymap) {
+    fn handle_main_stroke_at(&mut self, stroke: KeyStroke, now: Instant) {
+        match self.dispatcher.feed_at(stroke, &self.keymap, now) {
             DispatchOutcome::Pending => {}
             DispatchOutcome::Cancelled => {
                 self.status_message = None;
             }
-            DispatchOutcome::Action(action) => {
+            DispatchOutcome::Action { action, count } => {
                 self.status_message = None;
-                self.apply_action(action);
+                self.apply_action_with_count(action, count);
             }
-            DispatchOutcome::Unmatched(unmatched) => {
-                self.handle_builtin_unmatched(unmatched);
+            DispatchOutcome::Unmatched {
+                stroke: unmatched,
+                count,
+            } => {
+                self.handle_builtin_unmatched(unmatched, count);
             }
         }
     }
 
-    fn handle_builtin_unmatched(&mut self, stroke: KeyStroke) {
+    fn handle_search_input_stroke(&mut self, stroke: KeyStroke) {
+        match self.search.handle_edit_stroke(stroke) {
+            SearchInputEvent::Noop => {}
+            SearchInputEvent::QueryChanged => {
+                if let Some(m) = self.search.recompute_incremental(&self.diff_view.rows) {
+                    self.focus_search_match(m);
+                } else {
+                    self.restore_diff_position(
+                        self.search.origin_cursor(),
+                        self.search.origin_scroll(),
+                        self.search.origin_horizontal_offset(),
+                    );
+                }
+            }
+            SearchInputEvent::Confirm => {
+                if self.search.query().is_empty() {
+                    self.status_message = None;
+                } else if let Some(m) = self.search.active_match() {
+                    self.focus_search_match(m);
+                    self.status_message = None;
+                } else {
+                    let prefix = self.search.direction().prompt_char();
+                    self.status_message = Some(format!(
+                        "Pattern not found: {prefix}{}",
+                        self.search.query()
+                    ));
+                }
+            }
+            SearchInputEvent::Cancel {
+                restore_cursor,
+                restore_scroll,
+                restore_hscroll,
+            } => {
+                self.restore_diff_position(restore_cursor, restore_scroll, restore_hscroll);
+                self.search
+                    .refresh_for_rows(&self.diff_view.rows, self.diff_view.cursor);
+                self.status_message = None;
+            }
+        }
+    }
+
+    fn begin_search(&mut self, direction: SearchDirection) {
+        self.dispatcher.clear();
+        self.focus = FocusPane::Diff;
+        self.status_message = None;
+        self.search.begin(
+            direction,
+            self.diff_view.cursor,
+            self.diff_view.scroll_offset,
+            self.diff_view.horizontal_scroll,
+        );
+    }
+
+    fn jump_search_match(&mut self, same_direction: bool, count: usize) {
+        self.focus = FocusPane::Diff;
+        if let Some(m) = self
+            .search
+            .step(same_direction, count, self.diff_view.cursor)
+        {
+            self.focus_search_match(m);
+            if self.search.wrapped() {
+                let dir_word = match (self.search.direction(), same_direction) {
+                    (SearchDirection::Forward, true) | (SearchDirection::Backward, false) => {
+                        "wrapped to top"
+                    }
+                    (SearchDirection::Forward, false) | (SearchDirection::Backward, true) => {
+                        "wrapped to bottom"
+                    }
+                };
+                let idx = self.search.active_match_index().map_or(1, |i| i + 1);
+                let total = self.search.matches().len();
+                let prefix = self.search.direction().prompt_char();
+                self.status_message = Some(format!(
+                    "{prefix}{} [{idx}/{total}] ({dir_word})",
+                    self.search.query()
+                ));
+            }
+        } else {
+            let prefix = self.search.direction().prompt_char();
+            self.status_message = Some(format!(
+                "Pattern not found: {prefix}{}",
+                self.search.query()
+            ));
+        }
+    }
+
+    fn focus_search_match(&mut self, m: SearchMatch) {
+        self.diff_view.jump_to_row(m.row_index);
+        self.diff_view
+            .ensure_byte_span_visible(m.row_index, m.start_byte, m.end_byte);
+    }
+
+    fn restore_diff_position(&mut self, cursor: usize, scroll: usize, horizontal_offset: usize) {
+        let max_idx = self.diff_view.rows.len().saturating_sub(1);
+        let max_scroll = self
+            .diff_view
+            .rows
+            .len()
+            .saturating_sub(self.diff_view.viewport_height.max(1));
+        self.diff_view.cursor = cursor.min(max_idx);
+        self.diff_view.scroll_offset = scroll.min(max_scroll);
+        self.diff_view.horizontal_scroll =
+            horizontal_offset.min(self.diff_view.max_horizontal_scroll());
+    }
+
+    fn handle_builtin_unmatched(&mut self, stroke: KeyStroke, count: Option<usize>) {
         if !stroke.modifiers.is_empty() {
             return;
         }
@@ -1404,14 +1745,8 @@ impl AppState {
                 };
                 self.status_message = None;
             }
-            KeyCode::Char('h') | KeyCode::Left => {
-                self.focus = FocusPane::Sidebar;
-                self.status_message = None;
-            }
-            KeyCode::Char('l') | KeyCode::Right => {
-                self.focus = FocusPane::Diff;
-                self.status_message = None;
-            }
+            KeyCode::Left => self.apply_action_with_count(KeyAction::ScrollLeft, count),
+            KeyCode::Right => self.apply_action_with_count(KeyAction::ScrollRight, count),
             KeyCode::Enter if self.focus == FocusPane::Sidebar => {
                 self.focus = FocusPane::Diff;
                 self.status_message = None;
@@ -1427,98 +1762,125 @@ impl AppState {
                 };
                 self.status_message = None;
             }
-            KeyCode::Down => self.apply_action(KeyAction::LineDown),
-            KeyCode::Up => self.apply_action(KeyAction::LineUp),
-            KeyCode::PageDown => self.apply_action(KeyAction::PageDown),
-            KeyCode::PageUp => self.apply_action(KeyAction::PageUp),
-            KeyCode::Home => self.apply_action(KeyAction::Top),
-            KeyCode::End => self.apply_action(KeyAction::Bottom),
+            KeyCode::Down => self.apply_action_with_count(KeyAction::LineDown, count),
+            KeyCode::Up => self.apply_action_with_count(KeyAction::LineUp, count),
+            KeyCode::PageDown => self.apply_action_with_count(KeyAction::PageDown, count),
+            KeyCode::PageUp => self.apply_action_with_count(KeyAction::PageUp, count),
+            KeyCode::Home => self.apply_action_with_count(KeyAction::Top, count),
+            KeyCode::End => self.apply_action_with_count(KeyAction::Bottom, count),
             // Convenience `p` alias for previous hunk when unbound in `[keybindings]`.
             KeyCode::Char('p') => {
                 self.status_message = None;
-                self.jump_prev_hunk();
+                self.jump_prev_hunk_n(count.unwrap_or(1).max(1));
             }
             KeyCode::Esc => {
-                self.status_message = None;
+                if self.search.has_highlights() {
+                    self.search.clear();
+                    self.status_message = Some("Search highlights cleared".to_owned());
+                } else {
+                    self.status_message = None;
+                }
             }
             _ => {}
         }
     }
 
-    /// Executes a resolved [`KeyAction`] against the current application state.
+    /// Executes a resolved [`KeyAction`] against the current application state without a count.
     pub fn apply_action(&mut self, action: KeyAction) {
+        self.apply_action_with_count(action, None);
+    }
+
+    /// Executes a resolved [`KeyAction`] with an optional Vim numeric count prefix
+    /// (e.g., `10j`, `3]h`, `150G`).
+    pub fn apply_action_with_count(&mut self, action: KeyAction, count: Option<usize>) {
+        let repeat = count.unwrap_or(1).max(1);
         match action {
-            KeyAction::LineDown => match self.focus {
-                FocusPane::Sidebar => self.select_adjacent_file(1),
-                FocusPane::Diff => self.diff_view.move_down(1),
+            KeyAction::LineDown
+            | KeyAction::LineUp
+            | KeyAction::ScrollLeft
+            | KeyAction::ScrollRight
+            | KeyAction::ScrollLineStart
+            | KeyAction::ScrollLineEnd => self.apply_scroll_motion(action, repeat),
+            KeyAction::NextHunk
+            | KeyAction::PrevHunk
+            | KeyAction::NextFile
+            | KeyAction::PrevFile
+            | KeyAction::SearchNext
+            | KeyAction::SearchPrev => self.apply_jump_motion(action, repeat),
+            KeyAction::HalfPageDown
+            | KeyAction::HalfPageUp
+            | KeyAction::PageDown
+            | KeyAction::PageUp
+            | KeyAction::Top
+            | KeyAction::Bottom
+            | KeyAction::CenterView
+            | KeyAction::TopView
+            | KeyAction::BottomView
+            | KeyAction::FocusSidebar
+            | KeyAction::FocusDiff => self.apply_viewport_and_jump_action(action, count, repeat),
+            _ => self.apply_review_and_session_action(action, repeat),
+        }
+    }
+
+    fn apply_scroll_motion(&mut self, action: KeyAction, repeat: usize) {
+        match action {
+            KeyAction::LineDown => self.move_vertical(repeat, true),
+            KeyAction::LineUp => self.move_vertical(repeat, false),
+            KeyAction::ScrollLeft if self.focus == FocusPane::Diff => {
+                self.diff_view.scroll_left(repeat);
+            }
+            KeyAction::ScrollRight => match self.focus {
+                FocusPane::Sidebar => self.focus = FocusPane::Diff,
+                FocusPane::Diff => self.diff_view.scroll_right(repeat),
             },
-            KeyAction::LineUp => match self.focus {
-                FocusPane::Sidebar => self.select_adjacent_file(-1),
-                FocusPane::Diff => self.diff_view.move_up(1),
-            },
-            KeyAction::NextHunk | KeyAction::SearchNext => self.jump_next_hunk(),
-            KeyAction::PrevHunk | KeyAction::SearchPrev => self.jump_prev_hunk(),
-            KeyAction::HalfPageDown => match self.focus {
-                FocusPane::Sidebar => {
-                    let step = isize::try_from((self.sidebar_viewport_height / 2).max(1))
-                        .unwrap_or(isize::MAX);
-                    self.select_adjacent_file(step);
-                }
-                FocusPane::Diff => {
-                    let step = self.diff_view.half_page_step();
-                    self.diff_view.move_down(step);
-                }
-            },
-            KeyAction::HalfPageUp => match self.focus {
-                FocusPane::Sidebar => {
-                    let step = isize::try_from((self.sidebar_viewport_height / 2).max(1))
-                        .unwrap_or(isize::MAX);
-                    self.select_adjacent_file(-step);
-                }
-                FocusPane::Diff => {
-                    let step = self.diff_view.half_page_step();
-                    self.diff_view.move_up(step);
-                }
-            },
-            KeyAction::PageDown => match self.focus {
-                FocusPane::Sidebar => {
-                    let step =
-                        isize::try_from(self.sidebar_viewport_height.max(1)).unwrap_or(isize::MAX);
-                    self.select_adjacent_file(step);
-                }
-                FocusPane::Diff => {
-                    let step = self.diff_view.full_page_step();
-                    self.diff_view.move_down(step);
-                }
-            },
-            KeyAction::PageUp => match self.focus {
-                FocusPane::Sidebar => {
-                    let step =
-                        isize::try_from(self.sidebar_viewport_height.max(1)).unwrap_or(isize::MAX);
-                    self.select_adjacent_file(-step);
-                }
-                FocusPane::Diff => {
-                    let step = self.diff_view.full_page_step();
-                    self.diff_view.move_up(step);
-                }
-            },
-            KeyAction::Top => match self.focus {
-                FocusPane::Sidebar => {
-                    if let Some(&first) = self.visible_file_indices().first() {
-                        self.select_file_by_analysis_index(first);
-                    }
-                }
-                FocusPane::Diff => self.diff_view.jump_top(),
-            },
-            KeyAction::Bottom => match self.focus {
-                FocusPane::Sidebar => {
-                    if let Some(&last) = self.visible_file_indices().last() {
-                        self.select_file_by_analysis_index(last);
-                    }
-                }
-                FocusPane::Diff => self.diff_view.jump_bottom(),
-            },
-            KeyAction::NextUnreviewed => self.jump_next_unreviewed_hunk(),
+            KeyAction::ScrollLineStart if self.focus == FocusPane::Diff => {
+                self.diff_view.scroll_line_start();
+            }
+            KeyAction::ScrollLineEnd if self.focus == FocusPane::Diff => {
+                self.diff_view.scroll_line_end();
+            }
+            _ => {}
+        }
+    }
+
+    fn move_vertical(&mut self, repeat: usize, down: bool) {
+        match self.focus {
+            FocusPane::Sidebar => {
+                let delta = isize::try_from(repeat).unwrap_or(isize::MAX);
+                self.select_adjacent_file(if down { delta } else { -delta });
+            }
+            FocusPane::Diff if down => self.diff_view.move_down(repeat),
+            FocusPane::Diff => self.diff_view.move_up(repeat),
+        }
+    }
+
+    fn apply_jump_motion(&mut self, action: KeyAction, repeat: usize) {
+        match action {
+            KeyAction::NextFile => {
+                let delta = isize::try_from(repeat).unwrap_or(isize::MAX);
+                self.select_adjacent_file(delta);
+            }
+            KeyAction::PrevFile => {
+                let delta = isize::try_from(repeat).unwrap_or(isize::MAX);
+                self.select_adjacent_file(-delta);
+            }
+            KeyAction::SearchNext if self.search.is_active() => {
+                self.jump_search_match(true, repeat);
+            }
+            KeyAction::SearchPrev if self.search.is_active() => {
+                self.jump_search_match(false, repeat);
+            }
+            KeyAction::NextHunk | KeyAction::SearchNext => self.jump_next_hunk_n(repeat),
+            KeyAction::PrevHunk | KeyAction::SearchPrev => self.jump_prev_hunk_n(repeat),
+            _ => {}
+        }
+    }
+
+    fn apply_review_and_session_action(&mut self, action: KeyAction, repeat: usize) {
+        match action {
+            KeyAction::Search => self.begin_search(SearchDirection::Forward),
+            KeyAction::SearchBackward => self.begin_search(SearchDirection::Backward),
+            KeyAction::NextUnreviewed => self.jump_next_unreviewed_hunk_by(repeat),
             KeyAction::ApproveHunk => self.approve_current_hunk_and_advance(),
             KeyAction::ApproveGroup => self.approve_group(),
             KeyAction::KeepSmell => self.toggle_keep_smell(),
@@ -1532,12 +1894,105 @@ impl AppState {
                 self.dispatcher.clear();
                 self.overlay = ActiveOverlay::Help { scroll: 0 };
             }
-            KeyAction::Quit => {
-                self.should_quit = true;
+            KeyAction::Quit => self.should_quit = true,
+            _ => {}
+        }
+    }
+
+    fn apply_viewport_and_jump_action(
+        &mut self,
+        action: KeyAction,
+        count: Option<usize>,
+        repeat: usize,
+    ) {
+        match action {
+            KeyAction::HalfPageDown => self.scroll_page(true, true, repeat),
+            KeyAction::HalfPageUp => self.scroll_page(true, false, repeat),
+            KeyAction::PageDown => self.scroll_page(false, true, repeat),
+            KeyAction::PageUp => self.scroll_page(false, false, repeat),
+            KeyAction::Top => self.jump_top_or_line(count),
+            KeyAction::Bottom => self.jump_bottom_or_line(count),
+            KeyAction::CenterView if self.focus == FocusPane::Diff => {
+                self.diff_view.center_cursor();
             }
-            KeyAction::Search => {
-                self.status_message =
-                    Some("In-diff search (`/`) coming in next milestone".to_owned());
+            KeyAction::TopView if self.focus == FocusPane::Diff => {
+                self.diff_view.align_cursor_top();
+            }
+            KeyAction::BottomView if self.focus == FocusPane::Diff => {
+                self.diff_view.align_cursor_bottom();
+            }
+            KeyAction::FocusSidebar => self.focus = FocusPane::Sidebar,
+            KeyAction::FocusDiff => self.focus = FocusPane::Diff,
+            _ => {}
+        }
+    }
+
+    fn scroll_page(&mut self, half: bool, down: bool, repeat: usize) {
+        match self.focus {
+            FocusPane::Sidebar => {
+                let base = if half {
+                    (self.sidebar_viewport_height / 2).max(1)
+                } else {
+                    self.sidebar_viewport_height.max(1)
+                };
+                let delta = isize::try_from(base.saturating_mul(repeat)).unwrap_or(isize::MAX);
+                self.select_adjacent_file(if down { delta } else { -delta });
+            }
+            FocusPane::Diff => {
+                let base = if half {
+                    self.diff_view.half_page_step()
+                } else {
+                    self.diff_view.full_page_step()
+                };
+                let step = base.saturating_mul(repeat);
+                if down {
+                    self.diff_view.page_scroll_down(step);
+                } else {
+                    self.diff_view.page_scroll_up(step);
+                }
+            }
+        }
+    }
+
+    fn jump_top_or_line(&mut self, count: Option<usize>) {
+        match self.focus {
+            FocusPane::Sidebar => {
+                let visible = self.visible_file_indices();
+                let target = count.map_or(0, |c| {
+                    c.saturating_sub(1).min(visible.len().saturating_sub(1))
+                });
+                if let Some(&idx) = visible.get(target) {
+                    self.select_file_by_analysis_index(idx);
+                }
+            }
+            FocusPane::Diff => {
+                if let Some(target_1based) = count {
+                    self.diff_view.jump_to_row(target_1based.saturating_sub(1));
+                } else {
+                    self.diff_view.jump_top();
+                }
+            }
+        }
+    }
+
+    fn jump_bottom_or_line(&mut self, count: Option<usize>) {
+        match self.focus {
+            FocusPane::Sidebar => {
+                let visible = self.visible_file_indices();
+                let target = count.map_or_else(
+                    || visible.len().saturating_sub(1),
+                    |c| c.saturating_sub(1).min(visible.len().saturating_sub(1)),
+                );
+                if let Some(&idx) = visible.get(target) {
+                    self.select_file_by_analysis_index(idx);
+                }
+            }
+            FocusPane::Diff => {
+                if let Some(target_1based) = count {
+                    self.diff_view.jump_to_row(target_1based.saturating_sub(1));
+                } else {
+                    self.diff_view.jump_bottom();
+                }
             }
         }
     }
@@ -1553,6 +2008,7 @@ impl AppState {
         };
 
         let file_index = file_analysis.file_index;
+        let prev_content_width = self.diff_view.viewport_content_width;
         self.selected_file_idx = Some(analysis_index);
         self.visited_files.insert(analysis_index);
         self.diff_view = DiffViewState::for_file_with_state(
@@ -1564,6 +2020,10 @@ impl AppState {
             &self.comments,
             self.diff_view.viewport_height,
         );
+        self.diff_view
+            .set_viewport_content_width(prev_content_width);
+        self.search
+            .refresh_for_rows(&self.diff_view.rows, self.diff_view.cursor);
         self.ensure_highlights_for_file(file_index);
         self.ensure_sidebar_selection_visible();
     }
@@ -2284,6 +2744,8 @@ impl AppState {
             return;
         };
         let prev_scroll = self.diff_view.scroll_offset;
+        let prev_horizontal_offset = self.diff_view.horizontal_scroll;
+        let prev_content_width = self.diff_view.viewport_content_width;
         self.diff_view = DiffViewState::for_file_with_state(
             file_analysis,
             file_diff,
@@ -2294,11 +2756,16 @@ impl AppState {
             self.diff_view.viewport_height,
         );
         self.diff_view.scroll_offset = prev_scroll;
+        self.diff_view.horizontal_scroll = prev_horizontal_offset;
+        self.diff_view
+            .set_viewport_content_width(prev_content_width);
         if let Some(&header_row) = self.diff_view.hunk_header_rows.get(hunk_index) {
             self.diff_view.jump_to_row(header_row);
         } else {
             self.diff_view.ensure_cursor_visible();
         }
+        self.search
+            .refresh_for_rows(&self.diff_view.rows, self.diff_view.cursor);
     }
 
     fn rebuild_current_diff_view_preserving_cursor(&mut self) {
@@ -2319,6 +2786,8 @@ impl AppState {
             .map(CursorAnchor::from_row);
         let prev_cursor = self.diff_view.cursor;
         let prev_scroll = self.diff_view.scroll_offset;
+        let prev_horizontal_offset = self.diff_view.horizontal_scroll;
+        let prev_content_width = self.diff_view.viewport_content_width;
 
         self.diff_view = DiffViewState::for_file_with_state(
             file_analysis,
@@ -2341,7 +2810,12 @@ impl AppState {
 
         self.diff_view.cursor = restored_row;
         self.diff_view.scroll_offset = prev_scroll;
+        self.diff_view.horizontal_scroll = prev_horizontal_offset;
+        self.diff_view
+            .set_viewport_content_width(prev_content_width);
         self.diff_view.ensure_cursor_visible();
+        self.search
+            .refresh_for_rows(&self.diff_view.rows, self.diff_view.cursor);
     }
 
     fn select_adjacent_file(&mut self, delta: isize) {
@@ -2374,15 +2848,31 @@ impl AppState {
         }
     }
 
-    fn jump_next_hunk(&mut self) {
+    fn jump_next_hunk_n(&mut self, count: usize) {
+        for _ in 0..count.max(1) {
+            if !self.jump_next_hunk() {
+                break;
+            }
+        }
+    }
+
+    fn jump_prev_hunk_n(&mut self, count: usize) {
+        for _ in 0..count.max(1) {
+            if !self.jump_prev_hunk() {
+                break;
+            }
+        }
+    }
+
+    fn jump_next_hunk(&mut self) -> bool {
         if self.selected_file_idx.is_none() {
-            return;
+            return false;
         }
 
         if let Some(current_hunk) = self.diff_view.active_hunk_index() {
             if let Some(&next_row) = self.diff_view.hunk_header_rows.get(current_hunk + 1) {
                 self.diff_view.jump_to_row(next_row);
-                return;
+                return true;
             }
         } else if let Some(&first_row) = self
             .diff_view
@@ -2391,7 +2881,7 @@ impl AppState {
             .find(|&&row| row > self.diff_view.cursor)
         {
             self.diff_view.jump_to_row(first_row);
-            return;
+            return true;
         }
 
         // Already on the last hunk of the current file: smoothly advance to the next visible file.
@@ -2400,7 +2890,7 @@ impl AppState {
             .selected_file_idx
             .and_then(|sel| visible.iter().position(|&idx| idx == sel))
         else {
-            return;
+            return false;
         };
 
         if let Some(&next_file_idx) = visible.get(current_pos + 1) {
@@ -2408,19 +2898,21 @@ impl AppState {
             if let Some(&first_row) = self.diff_view.hunk_header_rows.first() {
                 self.diff_view.jump_to_row(first_row);
             }
+            return true;
         }
+        false
     }
 
-    fn jump_prev_hunk(&mut self) {
+    fn jump_prev_hunk(&mut self) -> bool {
         if self.selected_file_idx.is_none() {
-            return;
+            return false;
         }
 
         if let Some(current_hunk) = self.diff_view.active_hunk_index() {
             if current_hunk > 0 {
                 if let Some(&prev_row) = self.diff_view.hunk_header_rows.get(current_hunk - 1) {
                     self.diff_view.jump_to_row(prev_row);
-                    return;
+                    return true;
                 }
             }
         } else if let Some(&prev_row) = self
@@ -2431,7 +2923,7 @@ impl AppState {
             .find(|&&row| row < self.diff_view.cursor)
         {
             self.diff_view.jump_to_row(prev_row);
-            return;
+            return true;
         }
 
         // Already at the first hunk of the current file: smoothly move to the previous visible file's last hunk.
@@ -2440,7 +2932,7 @@ impl AppState {
             .selected_file_idx
             .and_then(|sel| visible.iter().position(|&idx| idx == sel))
         else {
-            return;
+            return false;
         };
 
         if current_pos > 0 {
@@ -2449,8 +2941,10 @@ impl AppState {
                 if let Some(&last_row) = self.diff_view.hunk_header_rows.last() {
                     self.diff_view.jump_to_row(last_row);
                 }
+                return true;
             }
         }
+        false
     }
 
     fn collect_visible_unreviewed_queue(&self) -> Vec<(usize, usize)> {
@@ -2480,24 +2974,37 @@ impl AppState {
     }
 
     fn advance_to_next_unreviewed_after(&mut self, current: Option<(usize, usize)>) -> bool {
+        self.advance_to_next_unreviewed_by(current, 1)
+    }
+
+    fn advance_to_next_unreviewed_by(
+        &mut self,
+        current: Option<(usize, usize)>,
+        steps: usize,
+    ) -> bool {
         let candidates = self.collect_visible_unreviewed_queue();
-        if candidates.is_empty() {
+        let len = candidates.len();
+        if len == 0 {
             return false;
         }
 
-        let target = current
-            .and_then(|cur| {
+        let step_count = steps.max(1);
+        let target_idx = match current {
+            Some(cur) => {
                 if let Some(pos) = candidates.iter().position(|&item| item == cur) {
-                    Some(candidates[(pos + 1) % candidates.len()])
+                    (pos + (step_count % len)) % len
                 } else {
                     // Prefer the next unreviewed hunk in the same file after `cur.1`, if any.
-                    candidates
+                    let base = candidates
                         .iter()
-                        .copied()
-                        .find(|&(f_idx, h_idx)| f_idx == cur.0 && h_idx > cur.1)
+                        .position(|&(f_idx, h_idx)| f_idx == cur.0 && h_idx > cur.1)
+                        .unwrap_or(0);
+                    (base + ((step_count - 1) % len)) % len
                 }
-            })
-            .unwrap_or(candidates[0]);
+            }
+            None => (step_count - 1) % len,
+        };
+        let target = candidates[target_idx];
 
         if self.selected_file_idx != Some(target.0) {
             self.select_file_by_analysis_index(target.0);
@@ -2510,13 +3017,17 @@ impl AppState {
     }
 
     fn jump_next_unreviewed_hunk(&mut self) {
+        self.jump_next_unreviewed_hunk_by(1);
+    }
+
+    fn jump_next_unreviewed_hunk_by(&mut self, steps: usize) {
         let current = self.selected_file_idx.and_then(|f_idx| {
             self.diff_view
                 .active_hunk_index()
                 .map(|h_idx| (f_idx, h_idx))
         });
 
-        if !self.advance_to_next_unreviewed_after(current) {
+        if !self.advance_to_next_unreviewed_by(current, steps) {
             self.set_all_reviewed_status_message();
         }
     }
@@ -2959,6 +3470,41 @@ fn anchor_hunk_findings(
     }
 
     (anchored, trailing)
+}
+
+fn row_code_content(row: &DiffRow) -> Option<&str> {
+    match row {
+        DiffRow::DiffLine { content, .. } | DiffRow::ExpandedContext { content, .. } => {
+            Some(content.as_str())
+        }
+        DiffRow::HunkHeader { .. }
+        | DiffRow::InlineFinding { .. }
+        | DiffRow::InlineComment { .. }
+        | DiffRow::Notice(_) => None,
+    }
+}
+
+fn compute_max_content_width(rows: &[DiffRow]) -> usize {
+    rows.iter()
+        .filter_map(row_code_content)
+        .map(sanitized_display_width)
+        .max()
+        .unwrap_or(0)
+}
+
+fn sanitized_display_width(text: &str) -> usize {
+    if text.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
+        return text.len();
+    }
+    let mut width = 0usize;
+    for ch in text.chars() {
+        if ch == '\t' {
+            width = width.saturating_add(4);
+        } else if !ch.is_control() {
+            width = width.saturating_add(char_display_width(ch));
+        }
+    }
+    width
 }
 
 fn build_sidebar_rows(report: &AnalysisReport, show_mechanical: bool) -> Vec<SidebarRow> {

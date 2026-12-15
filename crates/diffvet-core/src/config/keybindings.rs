@@ -15,10 +15,22 @@ pub enum KeyAction {
     LineDown,
     /// Move up one line (`k`).
     LineUp,
+    /// Scroll horizontally left (`h`).
+    ScrollLeft,
+    /// Scroll horizontally right (`l`).
+    ScrollRight,
+    /// Scroll horizontally to the start of the line (`0`).
+    ScrollLineStart,
+    /// Scroll horizontally to the end of the line (`$`).
+    ScrollLineEnd,
     /// Jump to the next hunk (`]h`).
     NextHunk,
     /// Jump to the previous hunk (`[h`).
     PrevHunk,
+    /// Jump to the next visible file (`]f`).
+    NextFile,
+    /// Jump to the previous visible file (`[f`).
+    PrevFile,
     /// Scroll down half a page (`ctrl+d`).
     HalfPageDown,
     /// Scroll up half a page (`ctrl+u`).
@@ -31,8 +43,20 @@ pub enum KeyAction {
     Top,
     /// Jump to the bottom of the current file diff (`G`).
     Bottom,
-    /// Start an in-diff search (`/`).
+    /// Center the diff viewport on the cursor line (`zz`).
+    CenterView,
+    /// Align the cursor line to the top of the diff viewport (`zt`).
+    TopView,
+    /// Align the cursor line to the bottom of the diff viewport (`zb`).
+    BottomView,
+    /// Focus the file sidebar pane (`ctrl+h`).
+    FocusSidebar,
+    /// Focus the diff viewer pane (`ctrl+l`).
+    FocusDiff,
+    /// Start a forward in-diff search (`/`).
     Search,
+    /// Start a backward in-diff search (`\`).
+    SearchBackward,
     /// Jump to the next search match (`n`).
     SearchNext,
     /// Jump to the previous search match (`N`).
@@ -68,15 +92,27 @@ impl KeyAction {
     pub const ALL: &[Self] = &[
         Self::LineDown,
         Self::LineUp,
+        Self::ScrollLeft,
+        Self::ScrollRight,
+        Self::ScrollLineStart,
+        Self::ScrollLineEnd,
         Self::NextHunk,
         Self::PrevHunk,
+        Self::NextFile,
+        Self::PrevFile,
         Self::HalfPageDown,
         Self::HalfPageUp,
         Self::PageDown,
         Self::PageUp,
         Self::Top,
         Self::Bottom,
+        Self::CenterView,
+        Self::TopView,
+        Self::BottomView,
+        Self::FocusSidebar,
+        Self::FocusDiff,
         Self::Search,
+        Self::SearchBackward,
         Self::SearchNext,
         Self::SearchPrev,
         Self::NextUnreviewed,
@@ -99,15 +135,27 @@ impl KeyAction {
         match self {
             Self::LineDown => "line_down",
             Self::LineUp => "line_up",
+            Self::ScrollLeft => "scroll_left",
+            Self::ScrollRight => "scroll_right",
+            Self::ScrollLineStart => "scroll_line_start",
+            Self::ScrollLineEnd => "scroll_line_end",
             Self::NextHunk => "next_hunk",
             Self::PrevHunk => "prev_hunk",
+            Self::NextFile => "next_file",
+            Self::PrevFile => "prev_file",
             Self::HalfPageDown => "half_page_down",
             Self::HalfPageUp => "half_page_up",
             Self::PageDown => "page_down",
             Self::PageUp => "page_up",
             Self::Top => "top",
             Self::Bottom => "bottom",
+            Self::CenterView => "center_view",
+            Self::TopView => "top_view",
+            Self::BottomView => "bottom_view",
+            Self::FocusSidebar => "focus_sidebar",
+            Self::FocusDiff => "focus_diff",
             Self::Search => "search",
+            Self::SearchBackward => "search_backward",
             Self::SearchNext => "search_next",
             Self::SearchPrev => "search_prev",
             Self::NextUnreviewed => "next_unreviewed",
@@ -131,15 +179,27 @@ impl KeyAction {
         match self {
             Self::LineDown => "j",
             Self::LineUp => "k",
+            Self::ScrollLeft => "h",
+            Self::ScrollRight => "l",
+            Self::ScrollLineStart => "0",
+            Self::ScrollLineEnd => "$",
             Self::NextHunk => "]h",
             Self::PrevHunk => "[h",
+            Self::NextFile => "]f",
+            Self::PrevFile => "[f",
             Self::HalfPageDown => "ctrl+d",
             Self::HalfPageUp => "ctrl+u",
             Self::PageDown => "ctrl+f",
             Self::PageUp => "ctrl+b",
             Self::Top => "gg",
             Self::Bottom => "G",
+            Self::CenterView => "zz",
+            Self::TopView => "zt",
+            Self::BottomView => "zb",
+            Self::FocusSidebar => "ctrl+h",
+            Self::FocusDiff => "ctrl+l",
             Self::Search => "/",
+            Self::SearchBackward => "\\",
             Self::SearchNext => "n",
             Self::SearchPrev => "N",
             Self::NextUnreviewed => "space",
@@ -165,15 +225,27 @@ impl FromStr for KeyAction {
         match s {
             "line_down" => Ok(Self::LineDown),
             "line_up" => Ok(Self::LineUp),
+            "scroll_left" => Ok(Self::ScrollLeft),
+            "scroll_right" => Ok(Self::ScrollRight),
+            "scroll_line_start" => Ok(Self::ScrollLineStart),
+            "scroll_line_end" => Ok(Self::ScrollLineEnd),
             "next_hunk" => Ok(Self::NextHunk),
             "prev_hunk" => Ok(Self::PrevHunk),
+            "next_file" => Ok(Self::NextFile),
+            "prev_file" => Ok(Self::PrevFile),
             "half_page_down" => Ok(Self::HalfPageDown),
             "half_page_up" => Ok(Self::HalfPageUp),
             "page_down" => Ok(Self::PageDown),
             "page_up" => Ok(Self::PageUp),
             "top" => Ok(Self::Top),
             "bottom" => Ok(Self::Bottom),
+            "center_view" => Ok(Self::CenterView),
+            "top_view" => Ok(Self::TopView),
+            "bottom_view" => Ok(Self::BottomView),
+            "focus_sidebar" => Ok(Self::FocusSidebar),
+            "focus_diff" => Ok(Self::FocusDiff),
             "search" => Ok(Self::Search),
+            "search_backward" => Ok(Self::SearchBackward),
             "search_next" => Ok(Self::SearchNext),
             "search_prev" => Ok(Self::SearchPrev),
             "next_unreviewed" => Ok(Self::NextUnreviewed),
@@ -768,14 +840,29 @@ mod tests {
         let config = KeybindingsBuilder::new().build().unwrap();
         assert_eq!(config.bindings().len(), KeyAction::ALL.len());
         assert_eq!(config.get(KeyAction::NextHunk).to_string(), "]h");
+        assert_eq!(config.get(KeyAction::NextFile).to_string(), "]f");
+        assert_eq!(config.get(KeyAction::PrevFile).to_string(), "[f");
         assert_eq!(config.get(KeyAction::HalfPageDown).to_string(), "ctrl+d");
         assert_eq!(config.get(KeyAction::Top).to_string(), "gg");
+        assert_eq!(config.get(KeyAction::CenterView).to_string(), "zz");
+        assert_eq!(config.get(KeyAction::TopView).to_string(), "zt");
+        assert_eq!(config.get(KeyAction::BottomView).to_string(), "zb");
+        assert_eq!(config.get(KeyAction::ScrollLeft).to_string(), "h");
+        assert_eq!(config.get(KeyAction::ScrollRight).to_string(), "l");
+        assert_eq!(config.get(KeyAction::ScrollLineStart).to_string(), "0");
+        assert_eq!(config.get(KeyAction::ScrollLineEnd).to_string(), "$");
+        assert_eq!(config.get(KeyAction::FocusSidebar).to_string(), "ctrl+h");
+        assert_eq!(config.get(KeyAction::FocusDiff).to_string(), "ctrl+l");
+        assert_eq!(config.get(KeyAction::SearchBackward).to_string(), "\\");
         assert_eq!(config.get(KeyAction::NextUnreviewed).to_string(), "space");
         assert_eq!(config.get(KeyAction::ToggleLineNumbers).to_string(), "#");
         assert_eq!(
             "toggle_line_numbers".parse::<KeyAction>(),
             Ok(KeyAction::ToggleLineNumbers)
         );
+        for &action in KeyAction::ALL {
+            assert_eq!(action.as_str().parse::<KeyAction>(), Ok(action));
+        }
     }
 
     #[test]

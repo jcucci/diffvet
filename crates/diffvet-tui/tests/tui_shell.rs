@@ -10,61 +10,16 @@ use diffvet_core::{
 use diffvet_tui::{ActiveOverlay, AppState, FocusPane, HunkReviewState, ReviewSessionInput};
 use ratatui::style::Color;
 
+#[path = "common/cell_search.rs"]
+mod cell_search;
+mod common;
+
 #[cfg(test)]
 mod helpers {
     use std::time::Duration;
 
     use diffvet_core::{Config, DiffSet, RuleEngine, parse_unified_diff};
-    use diffvet_tui::{AppState, ReviewSessionInput, ui};
-    use ratatui::Terminal;
-    use ratatui::backend::TestBackend;
-    use ratatui::buffer::Buffer;
-
-    pub fn buffer_to_text(buf: &Buffer) -> String {
-        let area = buf.area;
-        let mut lines = Vec::with_capacity(usize::from(area.height));
-        for y in 0..area.height {
-            let mut row = String::with_capacity(usize::from(area.width));
-            let mut x = 0u16;
-            while x < area.width {
-                let sym = buf[(x, y)].symbol();
-                row.push_str(sym);
-                let w = u16::try_from(ratatui::text::Span::raw(sym).width())
-                    .unwrap_or(1)
-                    .max(1);
-                x = x.saturating_add(w);
-            }
-            lines.push(row);
-        }
-        lines.join("\n")
-    }
-
-    pub fn find_substring_cell_pos(buf: &Buffer, needle: &str) -> Option<(u16, u16)> {
-        let area = buf.area;
-        for y in 0..area.height {
-            let mut row = String::with_capacity(usize::from(area.width));
-            let mut col_starts = Vec::with_capacity(usize::from(area.width));
-            for x in 0..area.width {
-                col_starts.push((row.len(), x));
-                row.push_str(buf[(x, y)].symbol());
-            }
-            if let Some(byte_idx) = row.find(needle) {
-                if let Some(&(_, col)) = col_starts.iter().find(|&&(b, _)| b == byte_idx) {
-                    return Some((col, y));
-                }
-            }
-        }
-        None
-    }
-
-    pub fn render_to_buffer(state: &mut AppState, width: u16, height: u16) -> Buffer {
-        let backend = TestBackend::new(width, height);
-        let mut terminal = Terminal::new(backend).expect("create test terminal");
-        terminal
-            .draw(|frame| ui::render(frame, state))
-            .expect("draw frame");
-        terminal.backend().buffer().clone()
-    }
+    use diffvet_tui::{AppState, ReviewSessionInput};
 
     pub fn sample_multi_lane_patch() -> &'static str {
         concat!(
@@ -122,7 +77,9 @@ mod helpers {
     }
 }
 
-use helpers::{buffer_to_text, build_state_with_config, find_substring_cell_pos, render_to_buffer};
+use cell_search::find_substring_cell_pos;
+use common::{buffer_to_text, render_to_buffer};
+use helpers::build_state_with_config;
 
 #[test]
 fn renders_budget_header_risk_lanes_diff_pane_and_footer_at_80x24_and_120x36() {
@@ -626,18 +583,17 @@ help = "tab"
 
     let footer_text = buffer_to_text(&render_to_buffer(&mut custom_state, 100, 24));
     assert!(
-        footer_text.contains("h/l pane"),
-        "expected unclaimed h/l pane hint:\n{footer_text}"
+        footer_text.contains("ctrl+h/ctrl+l pane"),
+        "expected ctrl+h/ctrl+l pane hint when Tab is claimed:\n{footer_text}"
     );
     assert!(
         footer_text.contains("tab help"),
         "expected remapped tab help hint:\n{footer_text}"
     );
 
-    let builtin_group = custom_state
-        .keymap()
-        .help_groups()
-        .into_iter()
+    let help_groups = custom_state.keymap().help_groups();
+    let builtin_group = help_groups
+        .iter()
         .find(|g| g.title == "Built-in Controls")
         .unwrap();
     assert!(
@@ -645,8 +601,17 @@ help = "tab"
         "claimed Enter should not appear as built-in control"
     );
     assert!(
-        builtin_group.entries.iter().any(|e| e.binding == "h / l"),
-        "claimed Tab should be omitted from pane-switch built-in hint"
+        !builtin_group.entries.iter().any(|e| e.binding == "Tab"),
+        "claimed Tab should be omitted from built-in controls"
+    );
+    let nav_group = help_groups
+        .iter()
+        .find(|g| g.title == "Navigation")
+        .unwrap();
+    assert!(
+        nav_group.entries.iter().any(|e| e.binding == "ctrl+h")
+            && nav_group.entries.iter().any(|e| e.binding == "ctrl+l"),
+        "Navigation help group should expose ctrl+h and ctrl+l pane focus actions"
     );
 }
 

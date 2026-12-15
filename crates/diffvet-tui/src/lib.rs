@@ -10,6 +10,7 @@ pub mod composer;
 pub mod context;
 pub mod highlight;
 pub mod keymap;
+pub mod search;
 pub mod state;
 pub mod terminal;
 pub mod theme;
@@ -24,14 +25,20 @@ pub use context::{
     ContextExpansionOutcome, ExpandedContextLine, HunkContextExpansion, SURROUNDING_CONTEXT_STEP,
     next_hunk_context_expansion,
 };
-pub use highlight::{FileHighlights, build_file_highlights, render_highlighted_spans};
+pub use highlight::{
+    FileHighlights, SearchHighlightOverlay, build_file_highlights, render_diff_code_spans,
+    render_highlighted_spans,
+};
 pub use keymap::{
-    DispatchOutcome, FooterHint, HelpEntry, HelpGroup, KeyDispatcher, Keymap, KeymapConflictError,
-    key_event_to_stroke,
+    DEFAULT_CHORD_TIMEOUT, DispatchOutcome, FooterHint, HelpEntry, HelpGroup, KeyDispatcher,
+    Keymap, KeymapConflictError, MAX_MOTION_COUNT, key_event_to_stroke,
+};
+pub use search::{
+    SearchDirection, SearchInputEvent, SearchMatch, SearchState, find_matches_in_rows,
 };
 pub use state::{
-    ActiveOverlay, AppState, DiffRow, DiffViewState, FocusPane, HunkReviewState, ReviewOutcome,
-    ReviewSessionInput, SidebarRow, SmellTriageState,
+    ActiveOverlay, AppState, DiffRow, DiffViewState, FocusPane, HORIZONTAL_SCROLL_STEP,
+    HunkReviewState, ReviewOutcome, ReviewSessionInput, SidebarRow, SmellTriageState,
 };
 pub use terminal::{TerminalGuard, run_review};
 pub use theme::{ResolvedTheme, ansi_color_to_ratatui, color_spec_to_ratatui};

@@ -14,7 +14,21 @@ use ratatui::style::Style;
 use ratatui::text::Span;
 
 use crate::context::HunkContextExpansion;
+use crate::search::SearchMatch;
 use crate::ui::char_display_width;
+
+/// Optional in-diff search match overlay layered atop syntax highlights in [`render_diff_code_spans`].
+#[derive(Debug, Clone, Copy)]
+pub struct SearchHighlightOverlay<'a> {
+    /// Sorted non-overlapping matches within the rendered line's raw text.
+    pub matches: &'a [SearchMatch],
+    /// Byte range `(start_byte, end_byte)` of the currently focused match on this line, if any.
+    pub active_span: Option<(usize, usize)>,
+    /// Style applied to non-active search matches.
+    pub match_style: Style,
+    /// Style applied to the currently focused search match.
+    pub current_match_style: Style,
+}
 
 /// Cached per-line Tree-sitter highlight spans for a single [`FileDiff`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -352,13 +366,46 @@ pub fn render_highlighted_spans(
     line_spans: &[LineHighlightSpan],
     max_width: usize,
     base_style: Style,
+    style_for_kind: impl FnMut(HighlightKind) -> Style,
+) -> (Vec<Span<'static>>, usize) {
+    render_diff_code_spans(
+        raw_content,
+        line_spans,
+        0,
+        max_width,
+        base_style,
+        None,
+        style_for_kind,
+    )
+}
+
+/// Converts raw source line text, syntax [`LineHighlightSpan`]s, a horizontal cell offset
+/// (`scroll_x`), and an optional [`SearchHighlightOverlay`] into sanitized, tab-expanded,
+/// terminal-width-clipped Ratatui [`Span`]s.
+///
+/// Returns `(spans, rendered_cell_width)` while guaranteeing zero panics on multi-byte UTF-8,
+/// wide characters straddling `scroll_x`, tabs, control characters, or narrow widths.
+#[must_use]
+pub fn render_diff_code_spans(
+    raw_content: &str,
+    line_spans: &[LineHighlightSpan],
+    scroll_x: usize,
+    max_width: usize,
+    base_style: Style,
+    search_overlay: Option<SearchHighlightOverlay<'_>>,
     mut style_for_kind: impl FnMut(HighlightKind) -> Style,
 ) -> (Vec<Span<'static>>, usize) {
     if max_width == 0 {
         return (Vec::new(), 0);
     }
 
-    let needs_truncation = exceeds_sanitized_width(raw_content, max_width);
+    let probe_limit = scroll_x.saturating_add(max_width).saturating_add(1);
+    let bounded_width = sanitized_width_bounded(raw_content, probe_limit);
+    if bounded_width <= scroll_x {
+        return (Vec::new(), 0);
+    }
+
+    let needs_truncation = bounded_width > scroll_x.saturating_add(max_width);
     if needs_truncation && max_width == 1 {
         return (vec![Span::styled("…", base_style)], 1);
     }
@@ -369,18 +416,47 @@ pub fn render_highlighted_spans(
         max_width
     };
 
-    let mut acc = SpanAccumulator::new(char_budget);
+    let mut acc = SpanAccumulator::new(char_budget, scroll_x);
     let mut span_idx = 0usize;
+    let mut match_idx = 0usize;
 
     for (byte_pos, ch) in raw_content.char_indices() {
         let active_kind = active_highlight_at(line_spans, &mut span_idx, byte_pos);
-        let style = active_kind.map_or(base_style, &mut style_for_kind);
+        let style = if let Some(overlay) = search_overlay {
+            if let Some(search_style) = active_search_style(overlay, &mut match_idx, byte_pos) {
+                search_style
+            } else {
+                active_kind.map_or(base_style, &mut style_for_kind)
+            }
+        } else {
+            active_kind.map_or(base_style, &mut style_for_kind)
+        };
         if !acc.push_raw_char(ch, style, needs_truncation) {
             break;
         }
     }
 
     acc.finish(needs_truncation, base_style)
+}
+
+fn active_search_style(
+    overlay: SearchHighlightOverlay<'_>,
+    match_idx: &mut usize,
+    byte_pos: usize,
+) -> Option<Style> {
+    while *match_idx < overlay.matches.len() && overlay.matches[*match_idx].end_byte <= byte_pos {
+        *match_idx += 1;
+    }
+    let m = overlay.matches.get(*match_idx)?;
+    if m.start_byte <= byte_pos && byte_pos < m.end_byte {
+        if overlay.active_span == Some((m.start_byte, m.end_byte)) {
+            Some(overlay.current_match_style)
+        } else {
+            Some(overlay.match_style)
+        }
+    } else {
+        None
+    }
 }
 
 fn active_highlight_at(
@@ -401,26 +477,34 @@ struct SpanAccumulator {
     spans: Vec<Span<'static>>,
     current_text: String,
     current_style: Option<Style>,
+    skipped_width: usize,
+    scroll_x: usize,
     used_width: usize,
     budget: usize,
 }
 
 impl SpanAccumulator {
-    const fn new(budget: usize) -> Self {
+    const fn new(budget: usize, scroll_x: usize) -> Self {
         Self {
             spans: Vec::new(),
             current_text: String::new(),
             current_style: None,
+            skipped_width: 0,
+            scroll_x,
             used_width: 0,
             budget,
         }
     }
 
-    /// Pushes one raw source char (expanding tabs and dropping control chars).
-    /// Returns `false` when the budget is exhausted and scanning should stop.
+    /// Pushes one raw source char (expanding tabs, dropping control chars, and skipping `scroll_x`
+    /// leading display cells). Returns `false` when the budget is exhausted and scanning should stop.
     fn push_raw_char(&mut self, ch: char, style: Style, needs_truncation: bool) -> bool {
         if ch == '\t' {
             for _ in 0..4 {
+                if self.skipped_width < self.scroll_x {
+                    self.skipped_width = self.skipped_width.saturating_add(1);
+                    continue;
+                }
                 if self.used_width.saturating_add(1) > self.budget {
                     return false;
                 }
@@ -435,6 +519,26 @@ impl SpanAccumulator {
         }
 
         let ch_width = char_display_width(ch);
+        if self.skipped_width.saturating_add(ch_width) <= self.scroll_x {
+            self.skipped_width = self.skipped_width.saturating_add(ch_width);
+            return true;
+        }
+
+        if self.skipped_width < self.scroll_x {
+            // Wide character straddles the horizontal scroll boundary: pad visible trailing cells
+            // with spaces so subsequent characters align cleanly on column boundaries.
+            let visible_tail = self.skipped_width.saturating_add(ch_width) - self.scroll_x;
+            self.skipped_width = self.scroll_x;
+            for _ in 0..visible_tail {
+                if self.used_width.saturating_add(1) > self.budget {
+                    return false;
+                }
+                self.push_styled(' ', style);
+                self.used_width = self.used_width.saturating_add(1);
+            }
+            return !(self.used_width >= self.budget && needs_truncation);
+        }
+
         if self.used_width.saturating_add(ch_width) > self.budget {
             return false;
         }
@@ -475,7 +579,18 @@ impl SpanAccumulator {
     }
 }
 
-fn exceeds_sanitized_width(raw: &str, max_width: usize) -> bool {
+fn sanitized_width_bounded(raw: &str, limit: usize) -> usize {
+    if limit == 0 {
+        return 0;
+    }
+    let bytes = raw.as_bytes();
+    let prefix_len = bytes.len().min(limit);
+    if bytes[..prefix_len]
+        .iter()
+        .all(|b| (0x20..=0x7e).contains(b))
+    {
+        return prefix_len;
+    }
     let mut width = 0usize;
     for ch in raw.chars() {
         if ch == '\t' {
@@ -483,19 +598,87 @@ fn exceeds_sanitized_width(raw: &str, max_width: usize) -> bool {
         } else if !ch.is_control() {
             width = width.saturating_add(char_display_width(ch));
         }
-        if width > max_width {
-            return true;
+        if width >= limit {
+            return limit;
         }
     }
-    false
+    width
 }
 
 #[cfg(test)]
 mod tests {
     use diffvet_langs::{HighlightKind, LineHighlightSpan};
-    use ratatui::style::{Color, Style};
+    use ratatui::style::{Color, Modifier, Style};
 
-    use super::render_highlighted_spans;
+    use crate::search::SearchMatch;
+
+    use super::{SearchHighlightOverlay, render_diff_code_spans, render_highlighted_spans};
+
+    #[test]
+    fn horizontal_scroll_slices_wide_unicode_and_layers_search_highlights() {
+        let raw = "let alpha = \"日本語_alpha_tail\";";
+        let first_alpha = raw.find("alpha").unwrap();
+        let second_alpha = raw.rfind("alpha").unwrap();
+        let matches = vec![
+            SearchMatch {
+                row_index: 0,
+                start_byte: first_alpha,
+                end_byte: first_alpha + 5,
+            },
+            SearchMatch {
+                row_index: 0,
+                start_byte: second_alpha,
+                end_byte: second_alpha + 5,
+            },
+        ];
+
+        let base = Style::default().fg(Color::White);
+        let match_style = Style::default().fg(Color::Black).bg(Color::Yellow);
+        let current_style = Style::default()
+            .fg(Color::Black)
+            .bg(Color::Cyan)
+            .add_modifier(Modifier::BOLD);
+        let overlay = SearchHighlightOverlay {
+            matches: &matches,
+            active_span: Some((second_alpha, second_alpha + 5)),
+            match_style,
+            current_match_style: current_style,
+        };
+
+        // At scroll_x = 0 with full width, both matches receive distinct active/inactive styles.
+        let (full_spans, _) =
+            render_diff_code_spans(raw, &[], 0, 80, base, Some(overlay), |_| base);
+        assert!(
+            full_spans
+                .iter()
+                .any(|s| s.content == "alpha" && s.style == match_style)
+        );
+        assert!(
+            full_spans
+                .iter()
+                .any(|s| s.content == "alpha" && s.style == current_style)
+        );
+
+        // Scrolling inside the middle of a 2-cell CJK glyph (`日` starts at col 13, width 2)
+        // emits a single padding space without panicking and keeps the active match highlighted.
+        let (scrolled, width) =
+            render_diff_code_spans(raw, &[], 14, 14, base, Some(overlay), |_| base);
+        let text: String = scrolled.iter().map(|s| s.content.as_ref()).collect();
+        assert!(text.starts_with(" 本語_alpha"), "scrolled text: {text:?}");
+        assert!(text.ends_with('…'), "expected right ellipsis: {text:?}");
+        assert_eq!(width, 14);
+        assert!(
+            scrolled
+                .iter()
+                .any(|s| s.content == "alpha" && s.style == current_style)
+        );
+
+        // Scrolling past the end of the line produces zero spans cleanly.
+        let (past, past_w) =
+            render_diff_code_spans(raw, &[], 200, 40, base, Some(overlay), |_| base);
+        assert_eq!(past_w, 0);
+        assert_eq!(past, Vec::new());
+    }
 
     #[test]
     fn preserves_highlight_alignment_across_tabs_control_chars_and_unicode() {

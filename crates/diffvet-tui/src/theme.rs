@@ -413,6 +413,39 @@ impl ResolvedTheme {
     pub fn approved_style(&self) -> Style {
         Style::default().fg(self.color(ThemeToken::Approved))
     }
+
+    /// High-contrast highlight style for non-active in-diff search matches.
+    #[must_use]
+    pub fn search_match_style(&self) -> Style {
+        let bg = self.color(ThemeToken::SmellWarn);
+        let fg = self.contrast_fg_for_highlight(bg);
+        Style::default().fg(fg).bg(bg)
+    }
+
+    /// High-contrast bold highlight style for the currently focused in-diff search match.
+    #[must_use]
+    pub fn search_current_match_style(&self) -> Style {
+        let bg = self.color(ThemeToken::Accent);
+        let fg = self.contrast_fg_for_highlight(bg);
+        Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD)
+    }
+
+    fn contrast_fg_for_highlight(&self, bg: Color) -> Color {
+        let candidate = match self.preset {
+            ThemePreset::Ansi => Color::Black,
+            ThemePreset::Dark
+            | ThemePreset::Light
+            | ThemePreset::Catppuccin
+            | ThemePreset::TokyoNight => self.color(ThemeToken::Background),
+        };
+        if candidate != bg && candidate != Color::Reset {
+            candidate
+        } else if bg == Color::Black {
+            Color::White
+        } else {
+            Color::Black
+        }
+    }
 }
 
 const fn palette_from_entries(entries: [(ThemeToken, Color); TOKEN_COUNT]) -> [Color; TOKEN_COUNT] {
