@@ -1,6 +1,6 @@
 //! Normalized diff data model, unified diff parser, and [`DiffSource`] implementations.
 
-mod git;
+pub(crate) mod git;
 pub mod model;
 pub mod parser;
 pub mod source;

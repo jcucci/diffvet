@@ -1,0 +1,194 @@
+{
+  "schema_version": 1,
+  "source_label": "working tree",
+  "passed": false,
+  "fail_on": "warn",
+  "budget": {
+    "total_files": 4,
+    "flagged_files": 2,
+    "core_logic_files": 1,
+    "mechanical_files": 1,
+    "lines_added": 13,
+    "lines_removed": 3,
+    "total_loc_delta": 16,
+    "flagged_loc": 10,
+    "core_logic_loc": 4,
+    "mechanical_loc": 2,
+    "total_hunks": 4,
+    "flagged_hunks": 2,
+    "core_logic_hunks": 1,
+    "mechanical_hunks": 1,
+    "reviewable_hunks": 3,
+    "mechanical_pct": 12.5,
+    "core_logic_pct": 25.0,
+    "flagged_pct": 62.5,
+    "total_findings": 3,
+    "error_findings": 1,
+    "warn_findings": 2,
+    "info_findings": 0
+  },
+  "files": [
+    {
+      "file_index": 2,
+      "path": "src/service.rs",
+      "old_path": null,
+      "status": "modified",
+      "lane": "flagged",
+      "flag_reasons": [
+        "smell_finding",
+        "security_touch"
+      ],
+      "mechanical_reason": null,
+      "finding_indices": [
+        0,
+        1
+      ],
+      "max_severity": "error",
+      "additions": 4,
+      "deletions": 1,
+      "hunks": [
+        {
+          "hunk_index": 0,
+          "hunk_id": "cc0ca4fed5f7de8562ee1ca1322496ec",
+          "lane": "flagged",
+          "flag_reasons": [
+            "smell_finding",
+            "security_touch"
+          ],
+          "mechanical_reason": null,
+          "finding_indices": [
+            0,
+            1
+          ],
+          "max_severity": "error",
+          "additions": 4,
+          "deletions": 1
+        }
+      ]
+    },
+    {
+      "file_index": 3,
+      "path": "src/worker.ts",
+      "old_path": null,
+      "status": "modified",
+      "lane": "flagged",
+      "flag_reasons": [
+        "smell_finding"
+      ],
+      "mechanical_reason": null,
+      "finding_indices": [
+        2
+      ],
+      "max_severity": "warn",
+      "additions": 4,
+      "deletions": 1,
+      "hunks": [
+        {
+          "hunk_index": 0,
+          "hunk_id": "9edd62b33961d03346d613e127016690",
+          "lane": "flagged",
+          "flag_reasons": [
+            "smell_finding"
+          ],
+          "mechanical_reason": null,
+          "finding_indices": [
+            2
+          ],
+          "max_severity": "warn",
+          "additions": 4,
+          "deletions": 1
+        }
+      ]
+    },
+    {
+      "file_index": 1,
+      "path": "src/clean.rs",
+      "old_path": null,
+      "status": "modified",
+      "lane": "core_logic",
+      "flag_reasons": [],
+      "mechanical_reason": null,
+      "finding_indices": [],
+      "max_severity": null,
+      "additions": 4,
+      "deletions": 0,
+      "hunks": [
+        {
+          "hunk_index": 0,
+          "hunk_id": "d4edab9087745a32454cdef0b10c8287",
+          "lane": "core_logic",
+          "flag_reasons": [],
+          "mechanical_reason": null,
+          "finding_indices": [],
+          "max_severity": null,
+          "additions": 4,
+          "deletions": 0
+        }
+      ]
+    },
+    {
+      "file_index": 0,
+      "path": "Cargo.toml",
+      "old_path": null,
+      "status": "modified",
+      "lane": "mechanical",
+      "flag_reasons": [],
+      "mechanical_reason": "version_bump",
+      "finding_indices": [],
+      "max_severity": null,
+      "additions": 1,
+      "deletions": 1,
+      "hunks": [
+        {
+          "hunk_index": 0,
+          "hunk_id": "e787371645043934376b4eed480b161b",
+          "lane": "mechanical",
+          "flag_reasons": [],
+          "mechanical_reason": "version_bump",
+          "finding_indices": [],
+          "max_severity": null,
+          "additions": 1,
+          "deletions": 1
+        }
+      ]
+    }
+  ],
+  "findings": [
+    {
+      "rule_id": "sec.env-or-secret",
+      "severity": "error",
+      "path": "src/service.rs",
+      "line_start": 1,
+      "line_end": 1,
+      "anchor": "src/service.rs:L1-L1",
+      "title": "Potential Stripe API key detected",
+      "explanation": "Added line 1 in `src/service.rs` matches a Stripe API key pattern.",
+      "remediation_hint": "Remove sensitive values and environment files from the diff, load secrets from environment variables or a secret manager, and rotate any exposed credentials.",
+      "hunk_id": "cc0ca4fed5f7de8562ee1ca1322496ec"
+    },
+    {
+      "rule_id": "code.stub-or-sleep",
+      "severity": "warn",
+      "path": "src/service.rs",
+      "line_start": 4,
+      "line_end": 4,
+      "anchor": "src/service.rs:L4-L4",
+      "title": "Stub or placeholder `TODO` added",
+      "explanation": "Added incomplete stub/marker `TODO` at line 4 in `src/service.rs`.",
+      "remediation_hint": "Complete the stubbed implementation or track deferred work in an issue rather than leaving placeholder code in the diff.",
+      "hunk_id": "cc0ca4fed5f7de8562ee1ca1322496ec"
+    },
+    {
+      "rule_id": "err.swallowed-catch",
+      "severity": "warn",
+      "path": "src/worker.ts",
+      "line_start": 4,
+      "line_end": 5,
+      "anchor": "src/worker.ts:L4-L5",
+      "title": "Empty error handler swallows exceptions silently",
+      "explanation": "A newly introduced catch/error handler block has no executable statements, silently hiding runtime failures.",
+      "remediation_hint": "Log the error with context, handle a specific expected failure case, or rethrow/propagate the error instead of swallowing it silently.",
+      "hunk_id": "9edd62b33961d03346d613e127016690"
+    }
+  ]
+}

@@ -125,6 +125,8 @@ dependencies = [
  "diffvet-core",
  "diffvet-langs",
  "diffvet-tui",
+ "serde",
+ "serde_json",
 ]
 
 [[package]]
@@ -133,6 +135,7 @@ version = "0.1.0"
 dependencies = [
  "diffvet-langs",
  "serde",
+ "serde_json",
  "thiserror",
  "toml",
 ]
