@@ -113,6 +113,63 @@ impl fmt::Display for LineNumberMode {
     }
 }
 
+/// Pane border corner style in `diffvet review`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum BorderStyle {
+    /// Rounded Unicode box corners (`╭─╮│╰─╯`).
+    #[default]
+    Rounded,
+    /// Sharp single-line box corners (`┌─┐│└─┘`).
+    Plain,
+    /// Double-line box corners (`╔═╗║╚═╝`).
+    Double,
+    /// Heavy thick box corners (`┏━┓┃┗━┛`).
+    Thick,
+}
+
+impl BorderStyle {
+    /// Parses a border style string with structured config error context.
+    pub(crate) fn parse_with_context(
+        raw: &str,
+        source: &ConfigSource,
+        field: &str,
+    ) -> Result<Self, ConfigError> {
+        raw.parse().map_err(|message| ConfigError::InvalidValue {
+            origin: source.clone(),
+            field: field.to_owned(),
+            message,
+        })
+    }
+}
+
+impl FromStr for BorderStyle {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim() {
+            "rounded" => Ok(Self::Rounded),
+            "plain" => Ok(Self::Plain),
+            "double" => Ok(Self::Double),
+            "thick" => Ok(Self::Thick),
+            _ => Err(format!(
+                "invalid border_style `{s}`; expected `rounded`, `plain`, `double`, or `thick`"
+            )),
+        }
+    }
+}
+
+impl fmt::Display for BorderStyle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Rounded => f.write_str("rounded"),
+            Self::Plain => f.write_str("plain"),
+            Self::Double => f.write_str("double"),
+            Self::Thick => f.write_str("thick"),
+        }
+    }
+}
+
 /// Resolved `[ui]` configuration section.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct UiConfig {
@@ -122,6 +179,8 @@ pub struct UiConfig {
     pub line_numbers: LineNumberMode,
     /// Whether Tree-sitter syntax highlighting is enabled in the diff pane.
     pub syntax_highlighting: bool,
+    /// Pane border style (`rounded`, `plain`, `double`, or `thick`).
+    pub border_style: BorderStyle,
 }
 
 impl Default for UiConfig {
@@ -130,6 +189,7 @@ impl Default for UiConfig {
             editor_mode: EditorMode::Vim,
             line_numbers: LineNumberMode::Hybrid,
             syntax_highlighting: true,
+            border_style: BorderStyle::Rounded,
         }
     }
 }
@@ -151,6 +211,10 @@ impl UiConfig {
         if let Some(syntax_highlighting) = raw.syntax_highlighting {
             self.syntax_highlighting = syntax_highlighting;
         }
+        if let Some(border_style) = raw.border_style {
+            self.border_style =
+                BorderStyle::parse_with_context(&border_style, source, "ui.border_style")?;
+        }
         Ok(())
     }
 }
@@ -162,4 +226,5 @@ pub(crate) struct RawUiConfig {
     pub(crate) editor_mode: Option<String>,
     pub(crate) line_numbers: Option<String>,
     pub(crate) syntax_highlighting: Option<bool>,
+    pub(crate) border_style: Option<String>,
 }

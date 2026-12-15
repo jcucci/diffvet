@@ -1,30 +1,22 @@
 //! Interactive Ratatui review interface for `diffvet`.
 //!
-//! Implements the flow-first TUI, risk-ordered navigation lanes, Vim-style
-//! keybindings, theming, and modal comment composer on top of [`diffvet_core`].
+//! Implements the flow-first TUI shell, risk-grouped file sidebar, line-numbered diff pane,
+//! terminal-native & preset theming engine, customizable action-based keybinding dispatcher,
+//! dynamic `?` help overlay, and panic-safe terminal lifecycle on top of [`diffvet_core`].
 
-/// Placeholder entry point for launching the interactive review TUI.
-///
-/// # Errors
-///
-/// Returns [`diffvet_core::Error::NotImplemented`] until the Ratatui review UI
-/// is implemented.
-pub fn run_review_placeholder() -> diffvet_core::Result<()> {
-    Err(diffvet_core::Error::NotImplemented(
-        "interactive review TUI",
-    ))
-}
+pub mod keymap;
+pub mod state;
+pub mod terminal;
+pub mod theme;
+pub mod ui;
 
-#[cfg(test)]
-mod tests {
-    use super::run_review_placeholder;
-
-    #[test]
-    fn placeholder_returns_not_implemented() {
-        let err = run_review_placeholder().unwrap_err();
-        assert!(matches!(
-            err,
-            diffvet_core::Error::NotImplemented("interactive review TUI")
-        ));
-    }
-}
+pub use keymap::{
+    DispatchOutcome, FooterHint, HelpEntry, HelpGroup, KeyDispatcher, Keymap, KeymapConflictError,
+    key_event_to_stroke,
+};
+pub use state::{
+    ActiveOverlay, AppState, DiffRow, DiffViewState, FocusPane, HunkReviewState, ReviewOutcome,
+    ReviewSessionInput, SidebarRow,
+};
+pub use terminal::{TerminalGuard, run_review};
+pub use theme::{ResolvedTheme, ansi_color_to_ratatui, color_spec_to_ratatui};
