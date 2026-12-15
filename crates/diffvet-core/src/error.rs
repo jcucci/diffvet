@@ -94,6 +94,44 @@ pub enum Error {
         /// Captured stderr output (trimmed).
         stderr: String,
     },
+
+    /// No local review checkpoint has been saved yet for the repository.
+    #[error(
+        "no saved review checkpoint found in {path}; save a checkpoint during review before using `--since-last`"
+    )]
+    NoSavedCheckpoint {
+        /// Checkpoint storage directory that was inspected.
+        path: PathBuf,
+    },
+
+    /// A specifically requested checkpoint ID does not exist in local storage.
+    #[error("checkpoint `{id}` not found in {path}")]
+    CheckpointNotFound {
+        /// Requested checkpoint identifier.
+        id: String,
+        /// Checkpoint storage directory that was inspected.
+        path: PathBuf,
+    },
+
+    /// Failed to persist, enumerate, load, or clear local review checkpoints.
+    #[error("checkpoint storage error at {path}: {message}")]
+    CheckpointStorage {
+        /// File or directory path involved in the storage failure.
+        path: PathBuf,
+        /// Explanation of why reading, writing, or removing failed.
+        message: String,
+    },
+
+    /// The git tree object recorded by a saved checkpoint is no longer present in the repository.
+    #[error(
+        "checkpoint `{id}` references missing git tree `{tree_sha}` (it may have been garbage-collected); clear old checkpoints and create a new one"
+    )]
+    CheckpointTreeMissing {
+        /// Identifier of the checkpoint whose tree object could not be resolved.
+        id: String,
+        /// Git tree SHA recorded in the checkpoint metadata.
+        tree_sha: String,
+    },
 }
 
 /// Convenience result alias using [`Error`].

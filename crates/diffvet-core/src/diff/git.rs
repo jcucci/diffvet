@@ -1,10 +1,11 @@
 //! Thin, deterministic `git` subprocess helpers for diff ingestion and blob loading.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::diff::parser::{BINARY_CHECK_BYTES, is_binary_bytes};
 use crate::{Error, Result};
@@ -104,6 +105,279 @@ pub(crate) fn resolve_git_dir(dir: &Path) -> Result<PathBuf> {
 pub(crate) fn has_head_commit(repo_root: &Path) -> Result<bool> {
     let output = run_git_raw(repo_root, &["rev-parse", "--verify", "--quiet", "HEAD"])?;
     Ok(output.status.success())
+}
+
+/// Resolves the current `HEAD` commit SHA, or `None` when the repository has no commits yet.
+pub(crate) fn resolve_head_sha(repo_root: &Path) -> Result<Option<String>> {
+    let output = run_git_raw(repo_root, &["rev-parse", "--verify", "--quiet", "HEAD"])?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let sha = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    Ok((!sha.is_empty()).then_some(sha))
+}
+
+/// Resolves the current branch name (`HEAD` symbolic ref), or `None` when `HEAD` is detached.
+pub(crate) fn resolve_current_branch(repo_root: &Path) -> Result<Option<String>> {
+    let output = run_git_raw(repo_root, &["symbolic-ref", "--short", "HEAD"])?;
+    if !output.status.success() {
+        return Ok(None);
+    }
+    let branch = String::from_utf8_lossy(&output.stdout).trim().to_owned();
+    Ok((!branch.is_empty()).then_some(branch))
+}
+
+/// Resolves the path to the active git index file for `repo_root` (worktree-aware).
+pub(crate) fn resolve_git_index_path(repo_root: &Path) -> Result<PathBuf> {
+    let output = run_git_raw(repo_root, &["rev-parse", "--git-path", "index"])?;
+    if !output.status.success() {
+        return Err(Error::GitCommandFailed {
+            command: "git rev-parse --git-path index".to_owned(),
+            exit_code: output.status.code(),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        });
+    }
+    let raw = output.stdout.strip_suffix(b"\n").unwrap_or(&output.stdout);
+    let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
+    let path = bytes_to_path(raw.to_vec());
+    if path.is_absolute() {
+        Ok(path)
+    } else {
+        Ok(repo_root.join(path))
+    }
+}
+
+/// RAII guard for a disposable temporary `GIT_INDEX_FILE` stored inside a private (`0700`)
+/// directory outside the working tree.
+struct TempIndexGuard {
+    dir: PathBuf,
+    index_path: PathBuf,
+}
+
+impl TempIndexGuard {
+    fn new(label: &str) -> Result<Self> {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let pid = std::process::id();
+        let base = std::env::temp_dir();
+
+        for _ in 0..128 {
+            let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |dur| dur.as_nanos());
+            let dir = base.join(format!("diffvet-{label}-{pid}-{nanos:x}-{seq}"));
+            match create_private_dir(&dir) {
+                Ok(()) => {
+                    let index_path = dir.join("index");
+                    return Ok(Self { dir, index_path });
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(err) => return Err(Error::Io(err)),
+            }
+        }
+
+        Err(Error::Io(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "failed to allocate unique temporary index directory",
+        )))
+    }
+
+    fn path(&self) -> &Path {
+        &self.index_path
+    }
+}
+
+impl Drop for TempIndexGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+#[cfg(unix)]
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    use std::os::unix::fs::DirBuilderExt;
+    let mut builder = std::fs::DirBuilder::new();
+    builder.mode(0o700);
+    builder.create(path)
+}
+
+#[cfg(not(unix))]
+fn create_private_dir(path: &Path) -> std::io::Result<()> {
+    std::fs::create_dir(path)
+}
+
+/// Captures a lightweight git tree object representing the current working tree
+/// (tracked, staged, and untracked non-ignored files) via a temporary `GIT_INDEX_FILE`
+/// without mutating `HEAD`, the real staging index, or any working-tree files.
+pub(crate) fn snapshot_working_tree(repo_root: &Path) -> Result<String> {
+    let temp_index = TempIndexGuard::new("snapshot")?;
+    let real_index = resolve_git_index_path(repo_root)?;
+    if real_index.is_file() {
+        std::fs::copy(&real_index, temp_index.path())?;
+    }
+
+    let add_output = run_git_with_index(repo_root, temp_index.path(), &["add", "-A"])?;
+    if !add_output.status.success() {
+        return Err(Error::GitCommandFailed {
+            command: "git add -A (temporary checkpoint index)".to_owned(),
+            exit_code: add_output.status.code(),
+            stderr: String::from_utf8_lossy(&add_output.stderr)
+                .trim()
+                .to_owned(),
+        });
+    }
+
+    let tree_output = run_git_with_index(repo_root, temp_index.path(), &["write-tree"])?;
+    if !tree_output.status.success() {
+        return Err(Error::GitCommandFailed {
+            command: "git write-tree (temporary checkpoint index)".to_owned(),
+            exit_code: tree_output.status.code(),
+            stderr: String::from_utf8_lossy(&tree_output.stderr)
+                .trim()
+                .to_owned(),
+        });
+    }
+
+    let tree_sha = String::from_utf8_lossy(&tree_output.stdout)
+        .trim()
+        .to_owned();
+    if tree_sha.is_empty() {
+        return Err(Error::GitCommandFailed {
+            command: "git write-tree (temporary checkpoint index)".to_owned(),
+            exit_code: tree_output.status.code(),
+            stderr: "git write-tree returned an empty tree hash".to_owned(),
+        });
+    }
+    Ok(tree_sha)
+}
+
+/// Returns `true` when `tree_sha` exists in `repo_root`'s object database and is a tree object.
+pub(crate) fn verify_tree_object(repo_root: &Path, tree_sha: &str) -> Result<bool> {
+    if tree_sha.is_empty() || tree_sha.starts_with('-') {
+        return Ok(false);
+    }
+    let output = run_git_raw(repo_root, &["cat-file", "-t", tree_sha])?;
+    if !output.status.success() {
+        return Ok(false);
+    }
+    Ok(String::from_utf8_lossy(&output.stdout).trim() == "tree")
+}
+
+/// Raw delta output computed between a saved checkpoint tree object and the current working tree.
+pub(crate) struct TreeDeltaRaw {
+    /// Unified diff bytes for all paths present in `tree_sha` (modified or deleted in working tree).
+    pub patch_bytes: Vec<u8>,
+    /// Repository-relative paths present in the current working tree that did not exist in `tree_sha`,
+    /// paired with whether each path is currently untracked in the real git index.
+    pub added_paths: Vec<(PathBuf, bool)>,
+}
+
+/// Computes the diff between a saved git tree (`tree_sha`) and the current working tree
+/// using a disposable temporary index seeded with `git read-tree <tree_sha>`, without
+/// mutating the real index or writing any objects to `.git/objects`.
+pub(crate) fn diff_tree_against_working_tree(
+    repo_root: &Path,
+    tree_sha: &str,
+) -> Result<TreeDeltaRaw> {
+    let temp_index = TempIndexGuard::new("delta")?;
+
+    let read_output = run_git_with_index(repo_root, temp_index.path(), &["read-tree", tree_sha])?;
+    if !read_output.status.success() {
+        return Err(Error::GitCommandFailed {
+            command: format!("git read-tree {tree_sha}"),
+            exit_code: read_output.status.code(),
+            stderr: String::from_utf8_lossy(&read_output.stderr)
+                .trim()
+                .to_owned(),
+        });
+    }
+
+    let mut diff_args: Vec<&str> =
+        Vec::with_capacity(GIT_DIFF_CONFIG_ARGS.len() + 1 + GIT_DIFF_FLAGS.len() + 2);
+    diff_args.extend_from_slice(GIT_DIFF_CONFIG_ARGS);
+    diff_args.push("diff");
+    diff_args.extend_from_slice(GIT_DIFF_FLAGS);
+    diff_args.push(tree_sha);
+    diff_args.push("--");
+
+    let diff_output = run_git_with_index(repo_root, temp_index.path(), &diff_args)?;
+    if !diff_output.status.success() {
+        return Err(Error::GitCommandFailed {
+            command: format!("git {}", diff_args.join(" ")),
+            exit_code: diff_output.status.code(),
+            stderr: String::from_utf8_lossy(&diff_output.stderr)
+                .trim()
+                .to_owned(),
+        });
+    }
+
+    let others_args = ["ls-files", "--others", "--exclude-standard", "-z"];
+    let others_output = run_git_with_index(repo_root, temp_index.path(), &others_args)?;
+    if !others_output.status.success() {
+        return Err(Error::GitCommandFailed {
+            command: format!("git {}", others_args.join(" ")),
+            exit_code: others_output.status.code(),
+            stderr: String::from_utf8_lossy(&others_output.stderr)
+                .trim()
+                .to_owned(),
+        });
+    }
+
+    let real_untracked: HashSet<PathBuf> = list_untracked_files(repo_root)?.into_iter().collect();
+    let mut added_set: HashSet<PathBuf> = HashSet::new();
+    let mut added_paths: Vec<(PathBuf, bool)> = Vec::new();
+
+    for entry in parse_nul_paths(&others_output.stdout) {
+        if added_set.insert(entry.clone()) {
+            let is_untracked = real_untracked.contains(&entry);
+            added_paths.push((entry, is_untracked));
+        }
+    }
+
+    // Also include any newly force-staged (tracked-but-ignored) files present in the real index
+    // that were not in `tree_sha`, in O(changed files) time.
+    for staged_added in list_cached_added_since_tree(repo_root, tree_sha)? {
+        if added_set.insert(staged_added.clone()) {
+            added_paths.push((staged_added, false));
+        }
+    }
+
+    Ok(TreeDeltaRaw {
+        patch_bytes: diff_output.stdout,
+        added_paths,
+    })
+}
+
+fn list_cached_added_since_tree(repo_root: &Path, tree_sha: &str) -> Result<Vec<PathBuf>> {
+    let args = [
+        "diff",
+        "--cached",
+        "--name-only",
+        "--no-renames",
+        "--diff-filter=A",
+        "-z",
+        tree_sha,
+        "--",
+    ];
+    let output = run_git_raw(repo_root, &args)?;
+    if !output.status.success() {
+        return Err(Error::GitCommandFailed {
+            command: format!("git {}", args.join(" ")),
+            exit_code: output.status.code(),
+            stderr: String::from_utf8_lossy(&output.stderr).trim().to_owned(),
+        });
+    }
+    Ok(parse_nul_paths(&output.stdout))
+}
+
+fn parse_nul_paths(bytes: &[u8]) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for entry in bytes.split(|&b| b == 0) {
+        if !entry.is_empty() {
+            paths.push(bytes_to_path(entry.to_vec()));
+        }
+    }
+    paths
 }
 
 /// Runs `git diff` with deterministic formatting flags and extra caller arguments.
@@ -503,6 +777,16 @@ pub(crate) fn read_working_tree_file(repo_root: &Path, rel_path: &Path) -> Resul
 
 fn run_git_raw(dir: &Path, args: &[&str]) -> Result<Output> {
     let output = Command::new("git").arg("-C").arg(dir).args(args).output()?;
+    Ok(output)
+}
+
+fn run_git_with_index(dir: &Path, index_path: &Path, args: &[&str]) -> Result<Output> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .env("GIT_INDEX_FILE", index_path)
+        .args(args)
+        .output()?;
     Ok(output)
 }
 

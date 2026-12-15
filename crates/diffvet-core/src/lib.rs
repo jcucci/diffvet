@@ -6,6 +6,7 @@
 //! configuration, and the AIDLC prompt compiler.
 
 pub mod analysis;
+pub mod checkpoint;
 pub mod config;
 pub mod diff;
 pub mod error;
@@ -15,6 +16,12 @@ pub mod rules;
 pub use analysis::{
     AnalysisReport, FileAnalysis, FlagReason, HunkAnalysis, MechanicalReason, ReviewBudget,
     ReviewLane, build_analysis_report,
+};
+pub use checkpoint::{
+    CHECKPOINT_SCHEMA_VERSION, CHECKPOINTS_SUBDIR, Checkpoint, CheckpointDelta, CheckpointInput,
+    CheckpointResolution, CheckpointStore, CommentResolution, FindingResolution, ResolutionStatus,
+    ResolutionSummary, evaluate_checkpoint_resolution,
+    evaluate_checkpoint_resolution_with_delta_findings,
 };
 
 pub use config::{

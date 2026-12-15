@@ -18,7 +18,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 
 use diffvet_langs::{AstAnalysisOptions, LanguageRegistry};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::analysis::{AnalysisReport, build_analysis_report};
 use crate::config::glob::{GlobSet, matches_any_glob};
@@ -105,7 +105,7 @@ impl fmt::Display for RuleCategory {
 }
 
 /// Normalized smell finding produced by a [`Rule`] and anchored to exact diff coordinates.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Finding {
     /// Canonical identifier of the rule that produced this finding.
     pub rule_id: RuleId,

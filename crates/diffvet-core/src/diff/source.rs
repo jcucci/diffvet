@@ -284,7 +284,7 @@ impl DiffSource for StdinPatch {
 }
 
 #[derive(Clone, Copy)]
-enum AfterSource<'a> {
+pub(crate) enum AfterSource<'a> {
     WorkingTree,
     Index,
     Revision(&'a str),
@@ -292,7 +292,7 @@ enum AfterSource<'a> {
 
 /// Populates before/after contents for non-binary files in `files`, batching git blob
 /// lookups into a single `git cat-file --batch` invocation.
-fn populate_contents(
+pub(crate) fn populate_contents(
     repo_root: &Path,
     files: &mut [FileDiff],
     before_rev: Option<&str>,

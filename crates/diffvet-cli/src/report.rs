@@ -5,8 +5,9 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use diffvet_core::{
-    AnalysisReport, FileStatus, Finding, FlagReason, HunkId, MechanicalReason, ReviewBudget,
-    ReviewLane, RuleId, RuleSeverity, format_line_anchor, normalize_display_path,
+    AnalysisReport, CheckpointResolution, CommentAnchor, FileStatus, Finding, FlagReason, HunkId,
+    MechanicalReason, ResolutionStatus, ResolutionSummary, ReviewBudget, ReviewLane, RuleId,
+    RuleSeverity, format_line_anchor, normalize_display_path,
 };
 use serde::Serialize;
 
@@ -27,7 +28,8 @@ pub fn exceeds_threshold(report: &AnalysisReport, fail_on: Option<RuleSeverity>)
         .any(|finding| finding.severity >= threshold)
 }
 
-/// Formats `report` according to `format`.
+/// Formats `report` according to `format`, optionally appending round-2 checkpoint resolution
+/// tracking when running with `--since-last`.
 ///
 /// # Errors
 /// Returns [`diffvet_core::Error::NotImplemented`] for `OutputFormat::Sarif` (planned for v0.2.0)
@@ -36,11 +38,12 @@ pub fn format_check_report(
     report: &AnalysisReport,
     format: OutputFormat,
     fail_on: Option<RuleSeverity>,
+    resolution: Option<&CheckpointResolution>,
 ) -> diffvet_core::Result<String> {
     match format {
-        OutputFormat::Human => Ok(format_human(report)),
-        OutputFormat::Json => format_json(report, fail_on),
-        OutputFormat::Markdown => Ok(format_markdown(report)),
+        OutputFormat::Human => Ok(format_human(report, resolution)),
+        OutputFormat::Json => format_json(report, fail_on, resolution),
+        OutputFormat::Markdown => Ok(format_markdown(report, resolution)),
         OutputFormat::Sarif => Err(diffvet_core::Error::NotImplemented(
             "SARIF output format (planned for v0.2.0)",
         )),
@@ -49,7 +52,7 @@ pub fn format_check_report(
 
 /// Renders a clean, deterministic plain-text report for terminal and CI log consumption.
 #[must_use]
-pub fn format_human(report: &AnalysisReport) -> String {
+pub fn format_human(report: &AnalysisReport, resolution: Option<&CheckpointResolution>) -> String {
     let budget = &report.budget;
     let mut out = String::new();
 
@@ -73,37 +76,41 @@ pub fn format_human(report: &AnalysisReport) -> String {
 
     if report.findings.is_empty() {
         out.push_str("\nNo agent-smell findings detected.\n");
-        return out;
+    } else {
+        for group in ordered_finding_groups(report) {
+            out.push('\n');
+            match &group.lane_header {
+                Some(header) => {
+                    let _ = writeln!(out, "{} [{header}]", group.path);
+                }
+                None => {
+                    let _ = writeln!(out, "{}", group.path);
+                }
+            }
+
+            for finding in group.findings {
+                let sev_label = severity_upper_padded(finding.severity);
+                let anchor =
+                    format_line_anchor(&finding.path, finding.line_start, finding.line_end);
+                let _ = writeln!(
+                    out,
+                    "  {sev_label}  {anchor}  [{}]  {}",
+                    finding.rule_id, finding.title
+                );
+                let explanation = finding.explanation.trim();
+                if !explanation.is_empty() {
+                    let _ = writeln!(out, "         {explanation}");
+                }
+                let hint = finding.remediation_hint.trim();
+                if !hint.is_empty() {
+                    let _ = writeln!(out, "         Hint: {hint}");
+                }
+            }
+        }
     }
 
-    for group in ordered_finding_groups(report) {
-        out.push('\n');
-        match &group.lane_header {
-            Some(header) => {
-                let _ = writeln!(out, "{} [{header}]", group.path);
-            }
-            None => {
-                let _ = writeln!(out, "{}", group.path);
-            }
-        }
-
-        for finding in group.findings {
-            let sev_label = severity_upper_padded(finding.severity);
-            let anchor = format_line_anchor(&finding.path, finding.line_start, finding.line_end);
-            let _ = writeln!(
-                out,
-                "  {sev_label}  {anchor}  [{}]  {}",
-                finding.rule_id, finding.title
-            );
-            let explanation = finding.explanation.trim();
-            if !explanation.is_empty() {
-                let _ = writeln!(out, "         {explanation}");
-            }
-            let hint = finding.remediation_hint.trim();
-            if !hint.is_empty() {
-                let _ = writeln!(out, "         Hint: {hint}");
-            }
-        }
+    if let Some(res) = resolution {
+        append_human_checkpoint_resolution(&mut out, res);
     }
 
     out
@@ -116,6 +123,7 @@ pub fn format_human(report: &AnalysisReport) -> String {
 pub fn format_json(
     report: &AnalysisReport,
     fail_on: Option<RuleSeverity>,
+    resolution: Option<&CheckpointResolution>,
 ) -> diffvet_core::Result<String> {
     let passed = !exceeds_threshold(report, fail_on);
 
@@ -169,6 +177,8 @@ pub fn format_json(
         })
         .collect();
 
+    let checkpoint_resolution = resolution.map(build_json_checkpoint_resolution);
+
     let payload = CheckJsonReport {
         schema_version: CHECK_JSON_SCHEMA_VERSION,
         source_label: &report.source_label,
@@ -177,6 +187,7 @@ pub fn format_json(
         budget: &report.budget,
         files,
         findings,
+        checkpoint_resolution,
     };
 
     let mut json = serde_json::to_string_pretty(&payload)
@@ -187,7 +198,10 @@ pub fn format_json(
 
 /// Renders a GitHub-Flavored Markdown report suited for PR comments and CI job summaries.
 #[must_use]
-pub fn format_markdown(report: &AnalysisReport) -> String {
+pub fn format_markdown(
+    report: &AnalysisReport,
+    resolution: Option<&CheckpointResolution>,
+) -> String {
     let budget = &report.budget;
     let mut out = String::new();
 
@@ -212,46 +226,51 @@ pub fn format_markdown(report: &AnalysisReport) -> String {
 
     if report.findings.is_empty() {
         out.push_str("\nNo agent-smell findings detected.\n");
-        return out;
-    }
+    } else {
+        out.push_str("\n## Findings");
 
-    out.push_str("\n## Findings");
+        for group in ordered_finding_groups(report) {
+            let _ = writeln!(out, "\n\n### `{}`\n", group.path);
+            out.push_str("| Severity | Location | Rule | Summary |\n");
+            out.push_str("| :--- | :--- | :--- | :--- |\n");
 
-    for group in ordered_finding_groups(report) {
-        let _ = writeln!(out, "\n\n### `{}`\n", group.path);
-        out.push_str("| Severity | Location | Rule | Summary |\n");
-        out.push_str("| :--- | :--- | :--- | :--- |\n");
-
-        for finding in &group.findings {
-            let anchor = format_line_anchor(&finding.path, finding.line_start, finding.line_end);
-            let title = escape_markdown_table_cell(&finding.title);
-            let _ = writeln!(
-                out,
-                "| `{}` | `{anchor}` | `{}` | {title} |",
-                finding.severity, finding.rule_id
-            );
-        }
-
-        let remediations: Vec<(&Finding, &str)> = group
-            .findings
-            .iter()
-            .filter_map(|&finding| {
-                let hint = finding.remediation_hint.trim();
-                (!hint.is_empty()).then_some((finding, hint))
-            })
-            .collect();
-
-        if !remediations.is_empty() {
-            out.push_str("\n#### Remediation Guidance");
-            for (finding, hint) in remediations {
+            for finding in &group.findings {
                 let anchor =
                     format_line_anchor(&finding.path, finding.line_start, finding.line_end);
-                let _ = write!(out, "\n- `{anchor}` (`{}`): {hint}", finding.rule_id);
+                let title = escape_markdown_table_cell(&finding.title);
+                let _ = writeln!(
+                    out,
+                    "| `{}` | `{anchor}` | `{}` | {title} |",
+                    finding.severity, finding.rule_id
+                );
+            }
+
+            let remediations: Vec<(&Finding, &str)> = group
+                .findings
+                .iter()
+                .filter_map(|&finding| {
+                    let hint = finding.remediation_hint.trim();
+                    (!hint.is_empty()).then_some((finding, hint))
+                })
+                .collect();
+
+            if !remediations.is_empty() {
+                out.push_str("\n#### Remediation Guidance");
+                for (finding, hint) in remediations {
+                    let anchor =
+                        format_line_anchor(&finding.path, finding.line_start, finding.line_end);
+                    let _ = write!(out, "\n- `{anchor}` (`{}`): {hint}", finding.rule_id);
+                }
             }
         }
+
+        out.push('\n');
     }
 
-    out.push('\n');
+    if let Some(res) = resolution {
+        append_markdown_checkpoint_resolution(&mut out, res);
+    }
+
     out
 }
 
@@ -330,6 +349,160 @@ fn escape_markdown_table_cell(text: &str) -> String {
         .replace('|', "\\|")
 }
 
+const fn resolution_upper_padded(status: ResolutionStatus) -> &'static str {
+    match status {
+        ResolutionStatus::Resolved => "RESOLVED ",
+        ResolutionStatus::Modified => "MODIFIED ",
+        ResolutionStatus::Unchanged => "UNCHANGED",
+    }
+}
+
+fn format_comment_location(anchor: &CommentAnchor) -> String {
+    anchor
+        .format_location()
+        .unwrap_or_else(|| "overall".to_owned())
+}
+
+fn append_human_checkpoint_resolution(out: &mut String, res: &CheckpointResolution) {
+    let _ = writeln!(
+        out,
+        "\nCheckpoint Resolution ({}): {} resolved, {} modified, {} unchanged",
+        res.checkpoint_id, res.summary.resolved, res.summary.modified, res.summary.unchanged
+    );
+
+    if res.is_empty() {
+        out.push_str("  No previously flagged findings or comments recorded in this checkpoint.\n");
+        return;
+    }
+
+    if !res.findings.is_empty() {
+        out.push_str("\nPrevious Findings:\n");
+        for item in &res.findings {
+            let status = resolution_upper_padded(item.status);
+            let anchor = format_line_anchor(
+                &item.finding.path,
+                item.finding.line_start,
+                item.finding.line_end,
+            );
+            let _ = writeln!(
+                out,
+                "  [{status}]  {anchor}  [{}]  {}",
+                item.finding.rule_id, item.finding.title
+            );
+            let _ = writeln!(out, "               {}", item.detail);
+        }
+    }
+
+    if !res.comments.is_empty() {
+        out.push_str("\nPrevious Comments:\n");
+        for item in &res.comments {
+            let status = resolution_upper_padded(item.status);
+            let location = format_comment_location(&item.comment.anchor);
+            let first_line = item.comment.body.trim().lines().next().unwrap_or("").trim();
+            let _ = writeln!(out, "  [{status}]  {location}  {first_line}");
+            let _ = writeln!(out, "               {}", item.detail);
+        }
+    }
+}
+
+fn append_markdown_checkpoint_resolution(out: &mut String, res: &CheckpointResolution) {
+    out.push_str("\n## Checkpoint Resolution\n\n");
+    let _ = writeln!(out, "- **Baseline Checkpoint:** `{}`", res.checkpoint_id);
+    let _ = writeln!(
+        out,
+        "- **Status Summary:** {} resolved, {} modified, {} unchanged",
+        res.summary.resolved, res.summary.modified, res.summary.unchanged
+    );
+
+    if res.is_empty() {
+        out.push_str("\nNo previously flagged findings or comments recorded in this checkpoint.\n");
+        return;
+    }
+
+    if !res.findings.is_empty() {
+        out.push_str("\n### Previously Flagged Findings\n\n");
+        out.push_str("| Status | Location | Rule | Detail |\n");
+        out.push_str("| :--- | :--- | :--- | :--- |\n");
+        for item in &res.findings {
+            let anchor = format_line_anchor(
+                &item.finding.path,
+                item.finding.line_start,
+                item.finding.line_end,
+            );
+            let detail = escape_markdown_table_cell(&item.detail);
+            let _ = writeln!(
+                out,
+                "| `{}` | `{anchor}` | `{}` | {detail} |",
+                item.status, item.finding.rule_id
+            );
+        }
+    }
+
+    if !res.comments.is_empty() {
+        out.push_str("\n### Previous Reviewer Comments\n\n");
+        out.push_str("| Status | Location | Comment | Detail |\n");
+        out.push_str("| :--- | :--- | :--- | :--- |\n");
+        for item in &res.comments {
+            let location = format_comment_location(&item.comment.anchor);
+            let body = escape_markdown_table_cell(&item.comment.body);
+            let detail = escape_markdown_table_cell(&item.detail);
+            let _ = writeln!(
+                out,
+                "| `{}` | `{location}` | {body} | {detail} |",
+                item.status
+            );
+        }
+    }
+}
+
+fn build_json_checkpoint_resolution(res: &CheckpointResolution) -> JsonCheckpointResolution<'_> {
+    let findings = res
+        .findings
+        .iter()
+        .map(|item| JsonFindingResolution {
+            status: item.status,
+            rule_id: item.finding.rule_id,
+            severity: item.finding.severity,
+            path: normalize_display_path(&item.finding.path),
+            line_start: item.finding.line_start,
+            line_end: item.finding.line_end,
+            anchor: format_line_anchor(
+                &item.finding.path,
+                item.finding.line_start,
+                item.finding.line_end,
+            ),
+            title: &item.finding.title,
+            current_path: item.current_path.as_deref().map(normalize_display_path),
+            current_line_span: item.current_line_span,
+            detail: &item.detail,
+        })
+        .collect();
+
+    let comments = res
+        .comments
+        .iter()
+        .map(|item| JsonCommentResolution {
+            status: item.status,
+            location: format_comment_location(&item.comment.anchor),
+            body: &item.comment.body,
+            current_path: item.current_path.as_deref().map(normalize_display_path),
+            current_line_span: item.current_line_span,
+            detail: &item.detail,
+        })
+        .collect();
+
+    JsonCheckpointResolution {
+        checkpoint_id: &res.checkpoint_id,
+        checkpoint_tree_sha: &res.checkpoint_tree_sha,
+        checkpoint_created_at: &res.checkpoint_created_at,
+        checkpoint_branch: res.checkpoint_branch.as_deref(),
+        checkpoint_head_sha: res.checkpoint_head_sha.as_deref(),
+        summary: res.summary,
+        findings,
+        comments,
+    }
+}
+
 #[derive(Debug, Serialize)]
 struct CheckJsonReport<'a> {
     schema_version: u32,
@@ -339,6 +512,45 @@ struct CheckJsonReport<'a> {
     budget: &'a ReviewBudget,
     files: Vec<JsonFileAnalysis<'a>>,
     findings: Vec<JsonFinding<'a>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    checkpoint_resolution: Option<JsonCheckpointResolution<'a>>,
+}
+
+#[derive(Debug, Serialize)]
+struct JsonCheckpointResolution<'a> {
+    checkpoint_id: &'a str,
+    checkpoint_tree_sha: &'a str,
+    checkpoint_created_at: &'a str,
+    checkpoint_branch: Option<&'a str>,
+    checkpoint_head_sha: Option<&'a str>,
+    summary: ResolutionSummary,
+    findings: Vec<JsonFindingResolution<'a>>,
+    comments: Vec<JsonCommentResolution<'a>>,
+}
+
+#[derive(Debug, Serialize)]
+struct JsonFindingResolution<'a> {
+    status: ResolutionStatus,
+    rule_id: RuleId,
+    severity: RuleSeverity,
+    path: String,
+    line_start: u32,
+    line_end: u32,
+    anchor: String,
+    title: &'a str,
+    current_path: Option<String>,
+    current_line_span: Option<(u32, u32)>,
+    detail: &'a str,
+}
+
+#[derive(Debug, Serialize)]
+struct JsonCommentResolution<'a> {
+    status: ResolutionStatus,
+    location: String,
+    body: &'a str,
+    current_path: Option<String>,
+    current_line_span: Option<(u32, u32)>,
+    detail: &'a str,
 }
 
 #[derive(Debug, Serialize)]
@@ -445,7 +657,7 @@ mod tests {
 
         // Markdown formatter escapes pipes/newlines and includes ungrouped findings.
         assert_eq!(escape_markdown_table_cell("a | b\nc"), "a \\| b c");
-        let md = format_markdown(&report);
+        let md = format_markdown(&report, None);
         assert!(md.contains(
             "| `warn` | `src/lib.rs:L2-L2` | `code.stub-or-sleep` | Stub \\| TODO added |"
         ));
