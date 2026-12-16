@@ -61,6 +61,14 @@ Plug `diffvet` directly into your local AI coding agent loop—including **Antig
 - **Integration Guide & AIDLC Recipes:** [`docs/AGENT_INTEGRATIONS.md`](./docs/AGENT_INTEGRATIONS.md)
 - **Ready-to-Drop Skills & Hook Templates:** [`integrations/`](./integrations/README.md)
 
+## CI & GitHub Actions
+
+Run `diffvet check` on pull requests (`origin/<base>...HEAD`) with inline PR diff annotations (`--format github`) and **SARIF 2.1.0** uploads to GitHub Code Scanning (`--format sarif`):
+
+- **GitHub Actions & SARIF Guide (Copy-Paste Workflows):** [`docs/GITHUB_ACTIONS.md`](./docs/GITHUB_ACTIONS.md)
+- **Composite GitHub Action:** [`action.yml`](./action.yml) (`uses: jcucci/diffvet@main`)
+- **Reusable PR Workflow:** [`.github/workflows/diffvet-pr.yml`](./.github/workflows/diffvet-pr.yml)
+
 ## Development & CI
 
 `diffvet` targets Rust 2024 edition (`rust-version = "1.85"` in [`Cargo.toml`](./Cargo.toml)). Before opening or updating a pull request, run the same checks enforced by [`.github/workflows/ci.yml`](./.github/workflows/ci.yml):

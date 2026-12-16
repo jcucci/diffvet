@@ -49,10 +49,11 @@ pub use rules::{
     AstSkipReason, CodeComplexitySpikeRule, CodeDuplicateBlockRule, CodeMatchKind, CodePattern,
     CodeStubOrSleepRule, CommentDirective, CommentDirectiveKind, DepsUnexpectedLockfileRule,
     ErrSwallowedCatchRule, Finding, HeuristicRegistry, HunkLineMap, LanguageHeuristics,
-    LintSuppressionAddedRule, LockfileSpec, LogRemovedLoggingRule, LogVerboseDebugRule, Rule,
-    RuleCategory, RuleEngine, SecEnvOrSecretRule, SingleQuoteMode, SyntaxHook,
-    TestAssertionDropRule, TestSkippedOrDisabledRule, all_rules, builtin_language_heuristics,
-    builtin_lockfile_specs, tier1_rules, tier2_rules,
+    LintSuppressionAddedRule, LockfileSpec, LogRemovedLoggingRule, LogVerboseDebugRule,
+    RULE_CATALOG_HELP_URI, Rule, RuleCategory, RuleEngine, RuleMetadata, SecEnvOrSecretRule,
+    SingleQuoteMode, SyntaxHook, TestAssertionDropRule, TestSkippedOrDisabledRule,
+    all_rule_metadata, all_rules, builtin_language_heuristics, builtin_lockfile_specs,
+    rule_metadata, tier1_rules, tier2_rules,
 };
 
 /// Package version of `diffvet-core`.

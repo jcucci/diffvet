@@ -9,6 +9,7 @@
 pub mod ast_diff;
 pub(crate) mod helpers;
 pub mod heuristics;
+pub mod metadata;
 pub mod tier1;
 pub mod tier2;
 
@@ -32,6 +33,7 @@ pub use heuristics::{
     LanguageHeuristics, LockfileSpec, SingleQuoteMode, SyntaxHook, builtin_language_heuristics,
     builtin_lockfile_specs,
 };
+pub use metadata::{RULE_CATALOG_HELP_URI, RuleMetadata, all_rule_metadata, rule_metadata};
 pub use tier1::{
     CodeStubOrSleepRule, DepsUnexpectedLockfileRule, LintSuppressionAddedRule,
     LogRemovedLoggingRule, LogVerboseDebugRule, SecEnvOrSecretRule, TestSkippedOrDisabledRule,

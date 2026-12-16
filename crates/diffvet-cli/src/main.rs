@@ -15,8 +15,8 @@ use diffvet_core::{
     Staged, WorkingTree, deliver_prompt, evaluate_checkpoint_resolution_with_delta_findings,
 };
 
-use crate::cli::{CheckArgs, CheckpointAction, Cli, Command, OutputFormat, PromptArgs, ReviewArgs};
-use crate::report::{exceeds_threshold, format_check_report};
+use crate::cli::{CheckArgs, CheckpointAction, Cli, Command, PromptArgs, ReviewArgs};
+use crate::report::{exceeds_threshold, format_check_report, format_markdown, format_sarif};
 
 /// Exit code when `diffvet check` findings meet or exceed `--fail-on` per PRD section 4.5.
 const EXIT_THRESHOLD_EXCEEDED: u8 = 1;
@@ -154,12 +154,6 @@ fn run_check(
     options.skip_user_config = skip_user_config;
     let loaded = Config::load_with_options(&options)?;
 
-    if matches!(args.format, OutputFormat::Sarif) {
-        return Err(diffvet_core::Error::NotImplemented(
-            "SARIF output format (planned for v0.2.0)",
-        ));
-    }
-
     let engine = RuleEngine::with_all_defaults();
     let (analysis, resolution) = if args.since_last {
         let (checkpoint, delta_diff) = CheckpointDelta::latest(start_dir).load_with_checkpoint()?;
@@ -184,6 +178,16 @@ fn run_check(
         .map(crate::cli::SeverityThreshold::to_rule_severity);
     let rendered = format_check_report(&analysis, args.format, fail_on, resolution.as_ref())?;
 
+    if let Some(sarif_path) = &args.sarif_out {
+        let sarif_payload = format_sarif(&analysis, resolution.as_ref())?;
+        write_report_file(start_dir, sarif_path, sarif_payload.as_bytes())?;
+    }
+
+    if let Some(markdown_path) = &args.markdown_out {
+        let markdown_payload = format_markdown(&analysis, resolution.as_ref());
+        write_report_file(start_dir, markdown_path, markdown_payload.as_bytes())?;
+    }
+
     write_stdout_ignoring_broken_pipe(rendered.as_bytes())?;
 
     if exceeds_threshold(&analysis, fail_on) {
@@ -191,6 +195,21 @@ fn run_check(
     } else {
         Ok(ExitCode::SUCCESS)
     }
+}
+
+fn write_report_file(start_dir: &Path, target: &Path, bytes: &[u8]) -> diffvet_core::Result<()> {
+    let resolved = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        start_dir.join(target)
+    };
+    if let Some(parent) = resolved.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent)?;
+        }
+    }
+    std::fs::write(&resolved, bytes)?;
+    Ok(())
 }
 
 fn load_diff_source(
@@ -339,28 +358,49 @@ mod tests {
     use crate::cli::{CheckArgs, Command, OutputFormat, PromptArgs, ReviewArgs};
 
     #[test]
-    fn rejects_sarif_check_format_and_invalid_review_range() {
-        let cwd = Path::new(".");
+    fn rejects_non_git_directory_for_check_and_review() {
+        let temp_non_git =
+            std::env::temp_dir().join(format!("diffvet-unit-non-git-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&temp_non_git);
+
         let sarif_err = dispatch_in(
             &Command::Check(CheckArgs {
                 range: None,
                 staged: false,
                 since_last: false,
                 format: OutputFormat::Sarif,
+                sarif_out: None,
+                markdown_out: None,
                 fail_on: None,
             }),
-            cwd,
+            &temp_non_git,
             true,
         )
         .unwrap_err();
         assert!(matches!(
             sarif_err,
-            diffvet_core::Error::NotImplemented("SARIF output format (planned for v0.2.0)")
+            diffvet_core::Error::NotAGitRepository { .. }
         ));
 
-        let temp_non_git =
-            std::env::temp_dir().join(format!("diffvet-unit-non-git-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&temp_non_git);
+        let github_err = dispatch_in(
+            &Command::Check(CheckArgs {
+                range: None,
+                staged: false,
+                since_last: false,
+                format: OutputFormat::Github,
+                sarif_out: None,
+                markdown_out: None,
+                fail_on: None,
+            }),
+            &temp_non_git,
+            true,
+        )
+        .unwrap_err();
+        assert!(matches!(
+            github_err,
+            diffvet_core::Error::NotAGitRepository { .. }
+        ));
+
         let review_err = dispatch_in(
             &Command::Review(ReviewArgs {
                 range: None,

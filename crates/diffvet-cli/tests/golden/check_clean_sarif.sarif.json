@@ -1,0 +1,369 @@
+{
+  "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+  "version": "2.1.0",
+  "runs": [
+    {
+      "tool": {
+        "driver": {
+          "name": "diffvet",
+          "version": "{{VERSION}}",
+          "semanticVersion": "{{VERSION}}",
+          "informationUri": "https://github.com/jcucci/diffvet",
+          "rules": [
+            {
+              "id": "sec.env-or-secret",
+              "name": "SecEnvOrSecret",
+              "shortDescription": {
+                "text": "Edits to sensitive .env files or added secret/credential patterns"
+              },
+              "fullDescription": {
+                "text": "Detects edits to sensitive .env* files and newly added lines matching common secret, API token, private-key, connection-string, or hardcoded credential patterns."
+              },
+              "helpUri": "https://github.com/jcucci/diffvet/blob/main/PRD.md#43-agent-smell-engine--mechanical-classifiers",
+              "help": {
+                "text": "Detects edits to sensitive .env* files and newly added lines matching common secret, API token, private-key, connection-string, or hardcoded credential patterns. Remediation: Remove sensitive values and environment files from the diff, load secrets from environment variables or a secret manager, and rotate any exposed credentials.",
+                "markdown": "**Category:** Security\n\nDetects edits to sensitive .env* files and newly added lines matching common secret, API token, private-key, connection-string, or hardcoded credential patterns.\n\n**Remediation:** Remove sensitive values and environment files from the diff, load secrets from environment variables or a secret manager, and rotate any exposed credentials."
+              },
+              "defaultConfiguration": {
+                "level": "error"
+              },
+              "properties": {
+                "category": "Security",
+                "tags": [
+                  "diffvet",
+                  "agent-smell",
+                  "security"
+                ],
+                "precision": "high",
+                "security-severity": "8.0"
+              }
+            },
+            {
+              "id": "deps.unexpected-lockfile",
+              "name": "DepsUnexpectedLockfile",
+              "shortDescription": {
+                "text": "Lockfile modified without a corresponding dependency manifest edit"
+              },
+              "fullDescription": {
+                "text": "Detects edits to dependency lockfiles (such as Cargo.lock, package-lock.json, pnpm-lock.yaml, packages.lock.json, poetry.lock, or go.sum) when no corresponding dependency manifest was modified in the same diff."
+              },
+              "helpUri": "https://github.com/jcucci/diffvet/blob/main/PRD.md#43-agent-smell-engine--mechanical-classifiers",
+              "help": {
+                "text": "Detects edits to dependency lockfiles (such as Cargo.lock, package-lock.json, pnpm-lock.yaml, packages.lock.json, poetry.lock, or go.sum) when no corresponding dependency manifest was modified in the same diff. Remediation: Revert unintended lockfile changes or include the corresponding dependency manifest update if the dependency change is intentional.",
+                "markdown": "**Category:** Scope\n\nDetects edits to dependency lockfiles (such as Cargo.lock, package-lock.json, pnpm-lock.yaml, packages.lock.json, poetry.lock, or go.sum) when no corresponding dependency manifest was modified in the same diff.\n\n**Remediation:** Revert unintended lockfile changes or include the corresponding dependency manifest update if the dependency change is intentional."
+              },
+              "defaultConfiguration": {
+                "level": "warning"
+              },
+              "properties": {
+                "category": "Scope",
+                "tags": [
+                  "diffvet",
+                  "agent-smell",
+                  "scope",
+                  "dependencies"
+                ],
+                "precision": "high"
+              }
+            },
+            {
+              "id": "log.removed-logging",
+              "name": "LogRemovedLogging",
+              "shortDescription": {
+                "text": "Structured or production logging calls removed without replacement"
+              },
+              "fullDescription": {
+                "text": "Detects existing structured or production logger calls deleted in modified production hunks without a replacement logger call in the same hunk."
+              },
+              "helpUri": "https://github.com/jcucci/diffvet/blob/main/PRD.md#43-agent-smell-engine--mechanical-classifiers",
+              "help": {
+                "text": "Detects existing structured or production logger calls deleted in modified production hunks without a replacement logger call in the same hunk. Remediation: Restore the removed production logging or replace it with equivalent structured observability so failures remain diagnosable.",
+                "markdown": "**Category:** Observability\n\nDetects existing structured or production logger calls deleted in modified production hunks without a replacement logger call in the same hunk.\n\n**Remediation:** Restore the removed production logging or replace it with equivalent structured observability so failures remain diagnosable."
+              },
+              "defaultConfiguration": {
+                "level": "warning"
+              },
+              "properties": {
+                "category": "Observability",
+                "tags": [
+                  "diffvet",
+                  "agent-smell",
+                  "observability"
+                ],
+                "precision": "medium"
+              }
+            },
+            {
+              "id": "log.verbose-debug",
+              "name": "LogVerboseDebug",
+              "shortDescription": {
+                "text": "Burst of newly added debug or console logging in production code"
+              },
+              "fullDescription": {
+                "text": "Detects bursts of newly added debug or console logging statements (such as console.log, Debug.WriteLine, dbg!, println!, or print) left in production code."
+              },
+              "helpUri": "https://github.com/jcucci/diffvet/blob/main/PRD.md#43-agent-smell-engine--mechanical-classifiers",
+              "help": {
+                "text": "Detects bursts of newly added debug or console logging statements (such as console.log, Debug.WriteLine, dbg!, println!, or print) left in production code. Remediation: Remove temporary debug print statements or replace essential diagnostics with structured, level-appropriate logging.",
+                "markdown": "**Category:** Noise\n\nDetects bursts of newly added debug or console logging statements (such as console.log, Debug.WriteLine, dbg!, println!, or print) left in production code.\n\n**Remediation:** Remove temporary debug print statements or replace essential diagnostics with structured, level-appropriate logging."
+              },
+              "defaultConfiguration": {
+                "level": "warning"
+              },
+              "properties": {
+                "category": "Noise",
+                "tags": [
+                  "diffvet",
+                  "agent-smell",
+                  "noise",
+                  "logging"
+                ],
+                "precision": "medium"
+              }
+            },
+            {
+              "id": "lint.suppression-added",
+              "name": "LintSuppressionAdded",
+              "shortDescription": {
+                "text": "New compiler, type-checker, or linter suppression directive added"
+              },
+              "fullDescription": {
+                "text": "Detects newly added compiler, type-checker, or linter suppression directives (such as C# warning-disable pragmas, SuppressMessage attributes, TypeScript ts-ignore/ts-expect-error comments, eslint-disable comments, Rust allow attributes, Python noqa comments, or Go nolint directives)."
+              },
+              "helpUri": "https://github.com/jcucci/diffvet/blob/main/PRD.md#43-agent-smell-engine--mechanical-classifiers",
+              "help": {
+                "text": "Detects newly added compiler, type-checker, or linter suppression directives (such as C# warning-disable pragmas, SuppressMessage attributes, TypeScript ts-ignore/ts-expect-error comments, eslint-disable comments, Rust allow attributes, Python noqa comments, or Go nolint directives). Remediation: Fix the underlying compiler or linter warning instead of suppressing it, or document a narrow justification if the override is genuinely required.",
+                "markdown": "**Category:** Escape Hatch\n\nDetects newly added compiler, type-checker, or linter suppression directives (such as C# warning-disable pragmas, SuppressMessage attributes, TypeScript ts-ignore/ts-expect-error comments, eslint-disable comments, Rust allow attributes, Python noqa comments, or Go nolint directives).\n\n**Remediation:** Fix the underlying compiler or linter warning instead of suppressing it, or document a narrow justification if the override is genuinely required."
+              },
+              "defaultConfiguration": {
+                "level": "warning"
+              },
+              "properties": {
+                "category": "Escape Hatch",
+                "tags": [
+                  "diffvet",
+                  "agent-smell",
+                  "escape-hatch",
+                  "lint"
+                ],
+                "precision": "high"
+              }
+            },
+            {
+              "id": "code.stub-or-sleep",
+              "name": "CodeStubOrSleep",
+              "shortDescription": {
+                "text": "Newly added TODO/stub placeholder or hardcoded sleep/delay call"
+              },
+              "fullDescription": {
+                "text": "Detects newly added TODO/FIXME/unimplemented stubs or hardcoded sleep/delay workarounds (such as Task.Delay, Thread.Sleep, time.sleep, or setTimeout) introduced in the diff."
+              },
+              "helpUri": "https://github.com/jcucci/diffvet/blob/main/PRD.md#43-agent-smell-engine--mechanical-classifiers",
+              "help": {
+                "text": "Detects newly added TODO/FIXME/unimplemented stubs or hardcoded sleep/delay workarounds (such as Task.Delay, Thread.Sleep, time.sleep, or setTimeout) introduced in the diff. Remediation: Complete stubbed implementations and replace hardcoded sleeps or delays with deterministic synchronization.",
+                "markdown": "**Category:** Shortcut\n\nDetects newly added TODO/FIXME/unimplemented stubs or hardcoded sleep/delay workarounds (such as Task.Delay, Thread.Sleep, time.sleep, or setTimeout) introduced in the diff.\n\n**Remediation:** Complete stubbed implementations and replace hardcoded sleeps or delays with deterministic synchronization."
+              },
+              "defaultConfiguration": {
+                "level": "warning"
+              },
+              "properties": {
+                "category": "Shortcut",
+                "tags": [
+                  "diffvet",
+                  "agent-smell",
+                  "shortcut",
+                  "maintainability"
+                ],
+                "precision": "high"
+              }
+            },
+            {
+              "id": "test.skipped-or-disabled",
+              "name": "TestSkippedOrDisabled",
+              "shortDescription": {
+                "text": "Newly added test skip or ignore marker disabling test coverage"
+              },
+              "fullDescription": {
+                "text": "Detects newly added test skip or ignore markers (such as xUnit Skip properties, NUnit/MSTest Ignore attributes, Jest/Vitest skip calls, Rust ignore attributes, pytest skip markers, or Go t.Skip calls) that disable automated test coverage."
+              },
+              "helpUri": "https://github.com/jcucci/diffvet/blob/main/PRD.md#43-agent-smell-engine--mechanical-classifiers",
+              "help": {
+                "text": "Detects newly added test skip or ignore markers (such as xUnit Skip properties, NUnit/MSTest Ignore attributes, Jest/Vitest skip calls, Rust ignore attributes, pytest skip markers, or Go t.Skip calls) that disable automated test coverage. Remediation: Re-enable the skipped or ignored test and fix the underlying failure instead of disabling test coverage.",
+                "markdown": "**Category:** Tests\n\nDetects newly added test skip or ignore markers (such as xUnit Skip properties, NUnit/MSTest Ignore attributes, Jest/Vitest skip calls, Rust ignore attributes, pytest skip markers, or Go t.Skip calls) that disable automated test coverage.\n\n**Remediation:** Re-enable the skipped or ignored test and fix the underlying failure instead of disabling test coverage."
+              },
+              "defaultConfiguration": {
+                "level": "error"
+              },
+              "properties": {
+                "category": "Tests",
+                "tags": [
+                  "diffvet",
+                  "agent-smell",
+                  "tests",
+                  "reliability"
+                ],
+                "precision": "high"
+              }
+            },
+            {
+              "id": "test.assertion-drop",
+              "name": "TestAssertionDrop",
+              "shortDescription": {
+                "text": "Modified test function has fewer assertions than before"
+              },
+              "fullDescription": {
+                "text": "Compares before and after Tree-sitter ASTs to detect modified test functions whose total assertion call count decreased."
+              },
+              "helpUri": "https://github.com/jcucci/diffvet/blob/main/PRD.md#43-agent-smell-engine--mechanical-classifiers",
+              "help": {
+                "text": "Compares before and after Tree-sitter ASTs to detect modified test functions whose total assertion call count decreased. Remediation: Restore the removed assertions or explain why the behavioral invariant is verified elsewhere.",
+                "markdown": "**Category:** Tests\n\nCompares before and after Tree-sitter ASTs to detect modified test functions whose total assertion call count decreased.\n\n**Remediation:** Restore the removed assertions or explain why the behavioral invariant is verified elsewhere."
+              },
+              "defaultConfiguration": {
+                "level": "error"
+              },
+              "properties": {
+                "category": "Tests",
+                "tags": [
+                  "diffvet",
+                  "agent-smell",
+                  "tests",
+                  "reliability"
+                ],
+                "precision": "high"
+              }
+            },
+            {
+              "id": "err.swallowed-catch",
+              "name": "ErrSwallowedCatch",
+              "shortDescription": {
+                "text": "Newly introduced empty or silent-default error handler block"
+              },
+              "fullDescription": {
+                "text": "Uses before and after Tree-sitter AST comparison to detect newly introduced empty catch/except blocks or broad error handlers returning a silent default without logging or rethrowing."
+              },
+              "helpUri": "https://github.com/jcucci/diffvet/blob/main/PRD.md#43-agent-smell-engine--mechanical-classifiers",
+              "help": {
+                "text": "Uses before and after Tree-sitter AST comparison to detect newly introduced empty catch/except blocks or broad error handlers returning a silent default without logging or rethrowing. Remediation: Log the error with context, handle a specific expected failure case, or rethrow/propagate the error instead of swallowing it silently.",
+                "markdown": "**Category:** Reliability\n\nUses before and after Tree-sitter AST comparison to detect newly introduced empty catch/except blocks or broad error handlers returning a silent default without logging or rethrowing.\n\n**Remediation:** Log the error with context, handle a specific expected failure case, or rethrow/propagate the error instead of swallowing it silently."
+              },
+              "defaultConfiguration": {
+                "level": "warning"
+              },
+              "properties": {
+                "category": "Reliability",
+                "tags": [
+                  "diffvet",
+                  "agent-smell",
+                  "reliability",
+                  "error-handling"
+                ],
+                "precision": "high"
+              }
+            },
+            {
+              "id": "api.visibility-widened",
+              "name": "ApiVisibilityWidened",
+              "shortDescription": {
+                "text": "Production symbol visibility widened to public alongside test edits"
+              },
+              "fullDescription": {
+                "text": "Detects production symbols whose visibility widened (e.g., private/internal to public/pub/export) in a diff that also modifies tests."
+              },
+              "helpUri": "https://github.com/jcucci/diffvet/blob/main/PRD.md#43-agent-smell-engine--mechanical-classifiers",
+              "help": {
+                "text": "Detects production symbols whose visibility widened (e.g., private/internal to public/pub/export) in a diff that also modifies tests. Remediation: Keep internal helpers non-public and test behavior through the public API (or use crate/assembly-internal visibility) unless this symbol is intentionally part of the public contract.",
+                "markdown": "**Category:** Contract\n\nDetects production symbols whose visibility widened (e.g., private/internal to public/pub/export) in a diff that also modifies tests.\n\n**Remediation:** Keep internal helpers non-public and test behavior through the public API (or use crate/assembly-internal visibility) unless this symbol is intentionally part of the public contract."
+              },
+              "defaultConfiguration": {
+                "level": "note"
+              },
+              "properties": {
+                "category": "Contract",
+                "tags": [
+                  "diffvet",
+                  "agent-smell",
+                  "contract",
+                  "api"
+                ],
+                "precision": "medium"
+              }
+            },
+            {
+              "id": "code.complexity-spike",
+              "name": "CodeComplexitySpike",
+              "shortDescription": {
+                "text": "Newly added function exceeds size, nesting, or complexity thresholds"
+              },
+              "fullDescription": {
+                "text": "Detects newly added functions whose line count, block nesting depth, or cyclomatic complexity exceeds configured thresholds."
+              },
+              "helpUri": "https://github.com/jcucci/diffvet/blob/main/PRD.md#43-agent-smell-engine--mechanical-classifiers",
+              "help": {
+                "text": "Detects newly added functions whose line count, block nesting depth, or cyclomatic complexity exceeds configured thresholds. Remediation: Decompose this newly added function into smaller, focused helper functions and use early returns to reduce nesting.",
+                "markdown": "**Category:** Maintainability\n\nDetects newly added functions whose line count, block nesting depth, or cyclomatic complexity exceeds configured thresholds.\n\n**Remediation:** Decompose this newly added function into smaller, focused helper functions and use early returns to reduce nesting."
+              },
+              "defaultConfiguration": {
+                "level": "note"
+              },
+              "properties": {
+                "category": "Maintainability",
+                "tags": [
+                  "diffvet",
+                  "agent-smell",
+                  "maintainability",
+                  "complexity"
+                ],
+                "precision": "medium"
+              }
+            },
+            {
+              "id": "code.duplicate-block",
+              "name": "CodeDuplicateBlock",
+              "shortDescription": {
+                "text": "Newly added function or block duplicates an existing code block"
+              },
+              "fullDescription": {
+                "text": "Detects newly added functions or compound code blocks whose normalized AST/token fingerprint matches an existing block in the diff or modified files."
+              },
+              "helpUri": "https://github.com/jcucci/diffvet/blob/main/PRD.md#43-agent-smell-engine--mechanical-classifiers",
+              "help": {
+                "text": "Detects newly added functions or compound code blocks whose normalized AST/token fingerprint matches an existing block in the diff or modified files. Remediation: Extract the duplicated logic into a shared helper function to avoid diverging copies.",
+                "markdown": "**Category:** Duplication\n\nDetects newly added functions or compound code blocks whose normalized AST/token fingerprint matches an existing block in the diff or modified files.\n\n**Remediation:** Extract the duplicated logic into a shared helper function to avoid diverging copies."
+              },
+              "defaultConfiguration": {
+                "level": "note"
+              },
+              "properties": {
+                "category": "Duplication",
+                "tags": [
+                  "diffvet",
+                  "agent-smell",
+                  "duplication",
+                  "maintainability"
+                ],
+                "precision": "medium"
+              }
+            }
+          ]
+        }
+      },
+      "originalUriBaseIds": {
+        "%SRCROOT%": {
+          "description": {
+            "text": "The repository root directory."
+          }
+        }
+      },
+      "invocations": [
+        {
+          "executionSuccessful": true
+        }
+      ],
+      "results": [],
+      "properties": {
+        "sourceLabel": "working tree"
+      }
+    }
+  ]
+}
