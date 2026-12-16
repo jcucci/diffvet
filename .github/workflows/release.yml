@@ -1,0 +1,600 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Simulated SemVer tag for dry-run (e.g. v0.1.0 or v0.1.0-alpha.1). Defaults to v<workspace-version>."
+        type: string
+        required: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  validate:
+    name: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+      dry_run: ${{ steps.meta.outputs.dry_run }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+
+      - name: Validate tag, workspace versions, and release metadata
+        id: meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+
+          if [[ "${EVENT_NAME}" == "push" ]]; then
+            DRY_RUN="false"
+            TAG="${REF_NAME}"
+          else
+            DRY_RUN="true"
+            if [[ -n "${INPUT_TAG}" ]]; then
+              TAG="${INPUT_TAG}"
+            else
+              WS_VER="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+              TAG="v${WS_VER}"
+            fi
+          fi
+
+          if [[ ! "${TAG}" =~ ^v([0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?)$ ]]; then
+            echo "::error::Tag '${TAG}' is not valid SemVer (expected vX.Y.Z or vX.Y.Z-prerelease)."
+            exit 1
+          fi
+
+          VERSION="${BASH_REMATCH[1]}"
+          if [[ "${VERSION}" == *-* ]]; then
+            IS_PRERELEASE="true"
+          else
+            IS_PRERELEASE="false"
+          fi
+
+          echo "Tag: ${TAG} (version=${VERSION}, prerelease=${IS_PRERELEASE}, dry_run=${DRY_RUN})"
+
+          VERSION="${VERSION}" DRY_RUN="${DRY_RUN}" python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+          import sys
+          import tomllib
+
+          expected_version = os.environ["VERSION"]
+          dry_run = os.environ["DRY_RUN"] == "true"
+
+          with open("Cargo.toml", "rb") as fh:
+              root = tomllib.load(fh)
+
+          ws_version = root["workspace"]["package"]["version"]
+          if ws_version != expected_version:
+              msg = (
+                  f"[workspace.package].version ({ws_version}) does not match "
+                  f"tag version ({expected_version})"
+              )
+              if dry_run:
+                  print(f"::warning::{msg} (allowed in workflow_dispatch dry-run)")
+              else:
+                  print(f"::error::{msg}")
+                  sys.exit(1)
+
+          internal_deps = ["diffvet-langs", "diffvet-core", "diffvet-tui"]
+          ws_deps = root["workspace"]["dependencies"]
+          for dep in internal_deps:
+              spec = ws_deps.get(dep)
+              if not isinstance(spec, dict) or "path" not in spec or "version" not in spec:
+                  print(f"::error::[workspace.dependencies].{dep} must specify both path and version for crates.io")
+                  sys.exit(1)
+              if spec["version"] != ws_version:
+                  print(
+                      f"::error::[workspace.dependencies].{dep}.version ({spec['version']}) "
+                      f"does not match [workspace.package].version ({ws_version})"
+                  )
+                  sys.exit(1)
+
+          meta = json.loads(
+              subprocess.check_output(
+                  ["cargo", "metadata", "--no-deps", "--format-version", "1"],
+                  text=True,
+              )
+          )
+          expected_crates = {"diffvet-langs", "diffvet-core", "diffvet-tui", "diffvet"}
+          found_crates = {}
+          for pkg in meta["packages"]:
+              found_crates[pkg["name"]] = pkg
+              if pkg["version"] != ws_version:
+                  print(
+                      f"::error::Crate {pkg['name']} version ({pkg['version']}) "
+                      f"does not match workspace version ({ws_version})"
+                  )
+                  sys.exit(1)
+              for field in ("description", "license", "repository", "readme"):
+                  if not pkg.get(field):
+                      print(f"::error::Crate {pkg['name']} is missing required crates.io field '{field}'")
+                      sys.exit(1)
+
+          missing = expected_crates - set(found_crates)
+          if missing:
+              print(f"::error::Missing expected workspace crates: {sorted(missing)}")
+              sys.exit(1)
+
+          print(f"Verified workspace version {ws_version} and metadata across {sorted(found_crates)}.")
+          PY
+
+          {
+            echo "tag=${TAG}"
+            echo "version=${VERSION}"
+            echo "is_prerelease=${IS_PRERELEASE}"
+            echo "dry_run=${DRY_RUN}"
+          } >> "${GITHUB_OUTPUT}"
+
+      - name: Enforce tag points to a commit passing CI on main
+        if: steps.meta.outputs.dry_run == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMMIT_SHA: ${{ github.sha }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main
+          if ! git merge-base --is-ancestor "${COMMIT_SHA}" refs/remotes/origin/main; then
+            echo "::error::Tagged commit ${COMMIT_SHA} is not an ancestor of origin/main. Release tags must point to commits on main."
+            exit 1
+          fi
+          echo "Verified ${COMMIT_SHA} is on origin/main."
+
+          RUN_ID="$(
+            gh api "repos/${REPO}/actions/workflows/ci.yml/runs?head_sha=${COMMIT_SHA}&branch=main&event=push&status=completed&per_page=100" \
+              --jq '[.workflow_runs[] | select(.conclusion == "success")][0].id // empty'
+          )"
+
+          if [[ -z "${RUN_ID}" ]]; then
+            echo "::error::No successful CI workflow run (.github/workflows/ci.yml) found on main for commit ${COMMIT_SHA}."
+            exit 1
+          fi
+
+          REQUIRED_JOBS=("fmt" "clippy" "test (ubuntu-latest)" "test (macos-latest)")
+          JOBS_JSON="$(gh api "repos/${REPO}/actions/runs/${RUN_ID}/jobs?per_page=100")"
+
+          for job_name in "${REQUIRED_JOBS[@]}"; do
+            conclusion="$(
+              printf '%s' "${JOBS_JSON}" | python3 -c '
+          import json, sys
+          target = sys.argv[1]
+          data = json.load(sys.stdin)
+          matches = [j.get("conclusion") for j in data.get("jobs", []) if j.get("name") == target]
+          print(matches[0] if matches else "")
+          ' "${job_name}"
+            )"
+            if [[ "${conclusion}" != "success" ]]; then
+              echo "::error::Required CI job '${job_name}' in run ${RUN_ID} did not succeed (conclusion='${conclusion:-missing}')."
+              exit 1
+            fi
+          done
+
+          echo "Verified CI run ${RUN_ID} passed all required jobs on main for ${COMMIT_SHA}."
+
+      - name: Verify CHANGELOG.md entry for release
+        env:
+          VERSION: ${{ steps.meta.outputs.version }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.is_prerelease }}
+          DRY_RUN: ${{ steps.meta.outputs.dry_run }}
+        run: |
+          set -euo pipefail
+          if bash scripts/extract-changelog.sh "${VERSION}" CHANGELOG.md > /dev/null; then
+            echo "Found CHANGELOG.md section for ${VERSION}."
+          elif [[ "${IS_PRERELEASE}" == "true" || "${DRY_RUN}" == "true" ]]; then
+            echo "::warning::No '## [${VERSION}]' section in CHANGELOG.md; will fall back to Unreleased / generated release notes."
+          else
+            echo "::error::Stable release ${VERSION} requires a '## [${VERSION}] - YYYY-MM-DD' section in CHANGELOG.md."
+            exit 1
+          fi
+
+  package-verify:
+    name: package-verify
+    needs: validate
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Verify diffvet-langs package and publish dry-run
+        run: |
+          cargo package --locked -p diffvet-langs
+          cargo publish --dry-run --locked -p diffvet-langs
+
+      - name: Verify workspace crate packaging manifests and file lists
+        run: |
+          cargo package --workspace --locked --no-verify
+          for crate in diffvet-langs diffvet-core diffvet-tui diffvet; do
+            echo "=== Package list: ${crate} ==="
+            cargo package --list --locked -p "${crate}"
+          done
+
+  build:
+    name: build (${{ matrix.target }})
+    needs: validate
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-22.04
+            archive: tar.gz
+            smoke_test: true
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-22.04
+            archive: tar.gz
+            smoke_test: true
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            archive: tar.gz
+            smoke_test: true
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            archive: tar.gz
+            smoke_test: true
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            archive: tar.gz
+            smoke_test: false
+          - target: x86_64-pc-windows-msvc
+            os: windows-latest
+            archive: zip
+            smoke_test: true
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Install musl C toolchain
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+
+      - name: Build release binary
+        env:
+          TARGET: ${{ matrix.target }}
+          CC_x86_64_unknown_linux_musl: musl-gcc
+        run: cargo build --release --locked --target "${TARGET}" -p diffvet
+        shell: bash
+
+      - name: Smoke-test built binary
+        env:
+          TARGET: ${{ matrix.target }}
+          SMOKE_TEST: ${{ matrix.smoke_test }}
+          ARCHIVE: ${{ matrix.archive }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${ARCHIVE}" == "zip" ]]; then
+            BIN="target/${TARGET}/release/diffvet.exe"
+          else
+            BIN="target/${TARGET}/release/diffvet"
+          fi
+
+          ls -lh "${BIN}"
+
+          if [[ "${SMOKE_TEST}" == "true" ]]; then
+            "${BIN}" --version
+          elif [[ "${TARGET}" == "x86_64-apple-darwin" ]]; then
+            file "${BIN}" | grep -q "x86_64"
+          fi
+
+      - name: Package release archive
+        env:
+          TAG: ${{ needs.validate.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+          ARCHIVE: ${{ matrix.archive }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE_NAME="diffvet-${TAG}-${TARGET}"
+          mkdir -p "dist/${STAGE_NAME}"
+
+          if [[ "${ARCHIVE}" == "zip" ]]; then
+            cp "target/${TARGET}/release/diffvet.exe" "dist/${STAGE_NAME}/diffvet.exe"
+          else
+            cp "target/${TARGET}/release/diffvet" "dist/${STAGE_NAME}/diffvet"
+            chmod +x "dist/${STAGE_NAME}/diffvet"
+          fi
+
+          cp LICENSE README.md CHANGELOG.md "dist/${STAGE_NAME}/"
+
+          if [[ "${ARCHIVE}" == "zip" ]]; then
+            pwsh -NoProfile -Command "Compress-Archive -Path 'dist/${STAGE_NAME}' -DestinationPath 'dist/${STAGE_NAME}.zip' -Force"
+          else
+            tar -C dist -czf "dist/${STAGE_NAME}.tar.gz" "${STAGE_NAME}"
+          fi
+
+          rm -rf "dist/${STAGE_NAME}"
+          ls -lh "dist/${STAGE_NAME}.${ARCHIVE}"
+
+      - name: Upload target archive
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: archive-${{ matrix.target }}
+          path: dist/diffvet-${{ needs.validate.outputs.tag }}-${{ matrix.target }}.${{ matrix.archive }}
+          if-no-files-found: error
+          retention-days: 7
+
+  release:
+    name: release
+    needs:
+      - validate
+      - package-verify
+      - build
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Download all target archives
+        uses: actions/download-artifact@95815c38cf2ff2164869cbab79da8d1f422bc89e # v4.2.1
+        with:
+          pattern: archive-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate and verify SHA256SUMS
+        run: |
+          set -euo pipefail
+          ls -lh dist/
+          (
+            cd dist
+            LC_ALL=C sha256sum diffvet-*.tar.gz diffvet-*.zip | sort -k2 > SHA256SUMS
+            cat SHA256SUMS
+            sha256sum -c SHA256SUMS
+          )
+
+      - name: Prepare release notes
+        id: notes
+        env:
+          VERSION: ${{ needs.validate.outputs.version }}
+          TAG: ${{ needs.validate.outputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if bash scripts/extract-changelog.sh "${VERSION}" CHANGELOG.md > dist/release-notes.md 2>/dev/null; then
+            echo "source=changelog" >> "${GITHUB_OUTPUT}"
+          elif bash scripts/extract-changelog.sh "Unreleased" CHANGELOG.md > dist/release-notes.md 2>/dev/null; then
+            echo "source=unreleased" >> "${GITHUB_OUTPUT}"
+          else
+            : > dist/release-notes.md
+            echo "source=generated" >> "${GITHUB_OUTPUT}"
+          fi
+
+          if [[ -s dist/release-notes.md ]]; then
+            {
+              echo ""
+              echo "## Verification"
+              echo ""
+              echo "Verify archive integrity with \`SHA256SUMS\`:"
+              echo ""
+              echo "\`\`\`bash"
+              echo "sha256sum -c SHA256SUMS --ignore-missing"
+              echo "\`\`\`"
+              echo ""
+              echo "**Full Changelog**: https://github.com/${REPO}/blob/${TAG}/CHANGELOG.md"
+            } >> dist/release-notes.md
+          fi
+
+      - name: Upload consolidated release bundle
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: release-bundle-${{ needs.validate.outputs.tag }}
+          path: dist/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Publish GitHub Release
+        if: needs.validate.outputs.dry_run == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.validate.outputs.tag }}
+          IS_PRERELEASE: ${{ needs.validate.outputs.is_prerelease }}
+          NOTES_SOURCE: ${{ steps.notes.outputs.source }}
+        run: |
+          set -euo pipefail
+
+          RELEASE_ARGS=()
+          if [[ "${IS_PRERELEASE}" == "true" ]]; then
+            RELEASE_ARGS+=(--prerelease)
+          fi
+
+          if [[ "${NOTES_SOURCE}" == "generated" ]]; then
+            RELEASE_ARGS+=(--generate-notes)
+          else
+            RELEASE_ARGS+=(--notes-file dist/release-notes.md)
+          fi
+
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            echo "GitHub Release ${TAG} already exists; updating assets and metadata."
+            gh release upload "${TAG}" dist/diffvet-*.tar.gz dist/diffvet-*.zip dist/SHA256SUMS --clobber
+            if [[ "${NOTES_SOURCE}" != "generated" ]]; then
+              gh release edit "${TAG}" --title "diffvet ${TAG}" --notes-file dist/release-notes.md
+            fi
+          else
+            gh release create "${TAG}" \
+              dist/diffvet-*.tar.gz \
+              dist/diffvet-*.zip \
+              dist/SHA256SUMS \
+              --title "diffvet ${TAG}" \
+              --verify-tag \
+              "${RELEASE_ARGS[@]}"
+          fi
+
+      - name: Dry-run summary
+        if: needs.validate.outputs.dry_run == 'true'
+        env:
+          TAG: ${{ needs.validate.outputs.tag }}
+        run: |
+          echo "Dry-run complete for ${TAG}. GitHub Release and crates.io publishing were skipped."
+          echo "Inspect the 'release-bundle-${TAG}' workflow artifact for archives, SHA256SUMS, and release notes."
+
+  publish-crates:
+    name: publish-crates
+    needs:
+      - validate
+      - package-verify
+      - release
+    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.validate.outputs.dry_run == 'false'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: release
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+
+      - name: Determine crates.io authentication mode
+        id: auth-mode
+        env:
+          HAS_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN != '' }}
+        run: |
+          if [[ "${HAS_REGISTRY_TOKEN}" == "true" ]]; then
+            echo "use_oidc=false" >> "${GITHUB_OUTPUT}"
+            echo "Using CARGO_REGISTRY_TOKEN secret for crates.io authentication."
+          else
+            echo "use_oidc=true" >> "${GITHUB_OUTPUT}"
+            echo "Using OIDC Trusted Publishing for crates.io authentication."
+          fi
+
+      - name: Authenticate with crates.io via OIDC Trusted Publishing
+        if: steps.auth-mode.outputs.use_oidc == 'true'
+        id: crates-auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+
+      - name: Publish crates in dependency order
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN || steps.crates-auth.outputs.token }}
+          VERSION: ${{ needs.validate.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${CARGO_REGISTRY_TOKEN}" ]]; then
+            echo "::error::No crates.io publishing token available. Configure OIDC Trusted Publishing (see RELEASING.md) or set CARGO_REGISTRY_TOKEN."
+            exit 1
+          fi
+
+          USER_AGENT="diffvet-release-workflow (+https://github.com/jcucci/diffvet)"
+          CRATES=("diffvet-langs" "diffvet-core" "diffvet-tui" "diffvet")
+
+          is_published() {
+            local crate="$1"
+            local ver="$2"
+            local code
+            code="$(
+              curl -sS --connect-timeout 10 --max-time 30 --retry 3 --retry-delay 2 \
+                -o /dev/null -w '%{http_code}' \
+                -H "User-Agent: ${USER_AGENT}" \
+                "https://crates.io/api/v1/crates/${crate}/${ver}"
+            )"
+            if [[ "${code}" == "200" ]]; then
+              return 0
+            elif [[ "${code}" == "404" ]]; then
+              return 1
+            else
+              echo "::error::Unexpected HTTP status ${code} checking crates.io for ${crate} ${ver}."
+              exit 1
+            fi
+          }
+
+          wait_for_sparse_index() {
+            local crate="$1"
+            local ver="$2"
+            local prefix1="${crate:0:2}"
+            local prefix2="${crate:2:2}"
+            local index_url="https://index.crates.io/${prefix1}/${prefix2}/${crate}"
+
+            echo "Waiting for ${crate} ${ver} to appear in crates.io sparse index..."
+            for attempt in $(seq 1 24); do
+              if curl -fsSL --connect-timeout 10 --max-time 30 -H "User-Agent: ${USER_AGENT}" "${index_url}" 2>/dev/null | grep -Fq "\"vers\":\"${ver}\""; then
+                echo "${crate} ${ver} is visible in crates.io sparse index (attempt ${attempt})."
+                return 0
+              fi
+              sleep 5
+            done
+
+            echo "::error::Timed out waiting for ${crate} ${ver} in crates.io sparse index."
+            exit 1
+          }
+
+          last_index=$((${#CRATES[@]} - 1))
+          for i in "${!CRATES[@]}"; do
+            crate="${CRATES[$i]}"
+            if is_published "${crate}" "${VERSION}"; then
+              echo "${crate} ${VERSION} is already published on crates.io; skipping."
+            else
+              echo "Publishing ${crate} ${VERSION}..."
+              cargo publish --locked -p "${crate}"
+            fi
+
+            if [[ "${i}" -lt "${last_index}" ]]; then
+              wait_for_sparse_index "${crate}" "${VERSION}"
+            fi
+          done
