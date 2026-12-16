@@ -16,6 +16,13 @@ AI coding agents make writing code cheap, shifting the real bottleneck to **revi
 2. **Flow-First Review TUI (`diffvet review`):** A Ratatui terminal interface built for Inbox-Zero momentum—risk-ordered hunks, one-keystroke bulk collapsing of mechanical noise (version bumps, lockfiles, formatting), inline smell triage, and round-2 checkpoint diffs.
 3. **Closed-Loop AIDLC Gate:** Outputs either one clean, `file:line`-anchored **Agent Feedback Prompt** (combining confirmed smells + your review notes) or a configurable **Proceed Prompt** to trigger the next step in your local workflow (commit, PR, etc.).
 
+## Agent Harness Integrations
+
+Plug `diffvet` directly into your local AI coding agent loop—including **Antigravity (`agy`)**, **Claude Code**, **OpenAI Codex CLI**, and **generic Git hooks** (`pre-commit` / `pre-push`):
+
+- **Integration Guide & AIDLC Recipes:** [`docs/AGENT_INTEGRATIONS.md`](./docs/AGENT_INTEGRATIONS.md)
+- **Ready-to-Drop Skills & Hook Templates:** [`integrations/`](./integrations/README.md)
+
 ## Development & CI
 
 `diffvet` targets Rust 2024 edition (`rust-version = "1.85"` in [`Cargo.toml`](./Cargo.toml)). Before opening or updating a pull request, run the same checks enforced by [`.github/workflows/ci.yml`](./.github/workflows/ci.yml):

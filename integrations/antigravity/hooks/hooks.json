@@ -1,0 +1,11 @@
+{
+  "diffvet-shift-left": {
+    "Stop": [
+      {
+        "type": "command",
+        "command": "./hooks/diffvet-stop-check.sh",
+        "timeout": 15
+      }
+    ]
+  }
+}

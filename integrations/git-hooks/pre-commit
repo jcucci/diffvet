@@ -1,0 +1,48 @@
+#!/usr/bin/env sh
+# Generic Git `pre-commit` hook for `diffvet` shift-left smell gating.
+#
+# Runs deterministic Tier 1 + Tier 2 smell checks on staged changes before a
+# commit is created.
+#
+# Environment variables:
+#   DIFFVET_FAIL_ON=error|warn|info  Severity threshold (default: error)
+#   DIFFVET_REQUIRED=1               Fail the commit if `diffvet` is missing (default: 0)
+#   DIFFVET_SKIP=1                   Skip the hook for a single commit
+
+set -eu
+
+if [ "${DIFFVET_SKIP:-0}" = "1" ]; then
+  exit 0
+fi
+
+if ! command -v diffvet >/dev/null 2>&1; then
+  if [ "${DIFFVET_REQUIRED:-0}" = "1" ]; then
+    printf 'diffvet pre-commit hook: `diffvet` is not installed on PATH (set DIFFVET_SKIP=1 to bypass).\n' >&2
+    exit 1
+  fi
+  printf 'diffvet pre-commit hook: `diffvet` not found on PATH; skipping check.\n' >&2
+  exit 0
+fi
+
+# Skip cleanly when nothing is staged.
+if git diff --cached --quiet -- 2>/dev/null; then
+  exit 0
+fi
+
+FAIL_ON="${DIFFVET_FAIL_ON:-error}"
+
+set +e
+diffvet check --staged --fail-on "$FAIL_ON"
+STATUS=$?
+set -e
+
+if [ "$STATUS" -eq 1 ]; then
+  printf '\ndiffvet blocked commit (findings >= %s).\n' "$FAIL_ON" >&2
+  printf 'Fix the reported smells, re-stage your edits, or review interactively with `diffvet review --staged`.\n' >&2
+  exit 1
+elif [ "$STATUS" -ne 0 ]; then
+  printf '\ndiffvet encountered a runtime or configuration error (exit %s).\n' "$STATUS" >&2
+  exit "$STATUS"
+fi
+
+exit 0
