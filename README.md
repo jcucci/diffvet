@@ -16,6 +16,44 @@ AI coding agents make writing code cheap, shifting the real bottleneck to **revi
 2. **Flow-First Review TUI (`diffvet review`):** A Ratatui terminal interface built for Inbox-Zero momentum—risk-ordered hunks, one-keystroke bulk collapsing of mechanical noise (version bumps, lockfiles, formatting), inline smell triage, and round-2 checkpoint diffs.
 3. **Closed-Loop AIDLC Gate:** Outputs either one clean, `file:line`-anchored **Agent Feedback Prompt** (combining confirmed smells + your review notes) or a configurable **Proceed Prompt** to trigger the next step in your local workflow (commit, PR, etc.).
 
+## Installation
+
+### Pre-built Binaries (GitHub Releases)
+
+Download the archive for your platform from [GitHub Releases](https://github.com/jcucci/diffvet/releases) (`x86_64`/`aarch64` Linux, `aarch64`/`x86_64` macOS, `x86_64` Windows), verify against `SHA256SUMS`, and place `diffvet` on your `PATH`:
+
+```bash
+# Example (Linux x86_64 — replace VERSION with the desired release tag)
+VERSION=v0.1.0
+curl -LO "https://github.com/jcucci/diffvet/releases/download/${VERSION}/diffvet-${VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+curl -LO "https://github.com/jcucci/diffvet/releases/download/${VERSION}/SHA256SUMS"
+sha256sum -c SHA256SUMS --ignore-missing
+tar -xzf "diffvet-${VERSION}-x86_64-unknown-linux-gnu.tar.gz"
+install -m 755 "diffvet-${VERSION}-x86_64-unknown-linux-gnu/diffvet" ~/.local/bin/diffvet
+```
+
+### Quick Binary Install via `cargo-binstall`
+
+```bash
+cargo binstall diffvet
+```
+
+### Install from `crates.io`
+
+Requires Rust `1.85+` and a C compiler (for Tree-sitter grammars):
+
+```bash
+cargo install --locked diffvet
+```
+
+### Build from Source
+
+```bash
+git clone https://github.com/jcucci/diffvet.git
+cd diffvet
+cargo install --locked --path crates/diffvet-cli
+```
+
 ## Agent Harness Integrations
 
 Plug `diffvet` directly into your local AI coding agent loop—including **Antigravity (`agy`)**, **Claude Code**, **OpenAI Codex CLI**, and **generic Git hooks** (`pre-commit` / `pre-push`):
@@ -41,6 +79,10 @@ Pull requests targeting `main` must pass the following GitHub Actions status che
 - `clippy`
 - `test (ubuntu-latest)`
 - `test (macos-latest)`
+
+### Releases
+
+For versioning, tagging, dry-runs, cross-platform binary packaging, and `crates.io` OIDC Trusted Publishing, see [`RELEASING.md`](./RELEASING.md).
 
 ## License
 

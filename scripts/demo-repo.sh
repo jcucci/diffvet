@@ -509,6 +509,6 @@ if [[ "${RUN_TUI}" -eq 0 ]]; then
   exit 0
 fi
 
-cargo build --locked --manifest-path "${REPO_ROOT}/Cargo.toml" -p diffvet-cli
+cargo build --locked --manifest-path "${REPO_ROOT}/Cargo.toml" -p diffvet
 cd "${WORK_DIR}"
 exec env XDG_CONFIG_HOME="${XDG_DIR}" "${REPO_ROOT}/target/debug/diffvet" review ${REVIEW_ARGS[@]+"${REVIEW_ARGS[@]}"}

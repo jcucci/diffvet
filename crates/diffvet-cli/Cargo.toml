@@ -1,10 +1,11 @@
 [package]
-name = "diffvet-cli"
+name = "diffvet"
 description = "Fast, flow-first terminal code reviewer and deterministic agent-smell linter."
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
+readme.workspace = true
 repository.workspace = true
 homepage.workspace = true
 authors.workspace = true
@@ -14,6 +15,15 @@ categories.workspace = true
 [[bin]]
 name = "diffvet"
 path = "src/main.rs"
+
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-{ target }.tar.gz"
+bin-dir = "{ name }-v{ version }-{ target }/{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-url = "{ repo }/releases/download/v{ version }/{ name }-v{ version }-{ target }.zip"
+pkg-fmt = "zip"
 
 [dependencies]
 clap.workspace = true

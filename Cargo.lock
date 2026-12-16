@@ -225,7 +225,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "diffvet-cli"
+name = "diffvet"
 version = "0.1.0"
 dependencies = [
  "clap",
