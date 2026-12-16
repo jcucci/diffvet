@@ -18,6 +18,7 @@ use diffvet_core::{
 
 use crate::composer::{CommentComposer, CommentEntry, ComposerEvent, format_anchor_badge};
 use crate::context::{ContextExpansionOutcome, HunkContextExpansion, next_hunk_context_expansion};
+use crate::editor_handoff::{EditorHandoffError, EditorHandoffOutcome, EditorHandoffRequest};
 use crate::highlight::{FileHighlights, build_file_highlights};
 use crate::keymap::{DispatchOutcome, KeyDispatcher, Keymap, key_event_to_stroke};
 use crate::search::{SearchDirection, SearchInputEvent, SearchMatch, SearchState};
@@ -731,6 +732,7 @@ pub struct AppState {
     search: SearchState,
     overlay: ActiveOverlay,
     composer: Option<CommentComposer>,
+    pending_editor_handoff: Option<EditorHandoffRequest>,
     gate_verdict: Option<GateVerdictState>,
     status_message: Option<String>,
     should_quit: bool,
@@ -783,6 +785,7 @@ impl AppState {
             search: SearchState::new(),
             overlay: ActiveOverlay::None,
             composer: None,
+            pending_editor_handoff: None,
             gate_verdict: None,
             status_message: None,
             should_quit: false,
@@ -898,6 +901,40 @@ impl AppState {
     #[must_use]
     pub const fn comment_composer(&self) -> Option<&CommentComposer> {
         self.composer.as_ref()
+    }
+
+    /// Returns `true` when the comment composer has requested an external `$EDITOR` handoff.
+    #[must_use]
+    pub const fn has_pending_editor_handoff(&self) -> bool {
+        self.pending_editor_handoff.is_some()
+    }
+
+    /// Takes any pending [`EditorHandoffRequest`] queued by pressing `Ctrl+E` inside the comment
+    /// composer so the terminal event loop can suspend the TUI and spawn `$VISUAL` / `$EDITOR`.
+    pub fn take_pending_editor_handoff(&mut self) -> Option<EditorHandoffRequest> {
+        self.pending_editor_handoff.take()
+    }
+
+    /// Applies the outcome of an external `$VISUAL` / `$EDITOR` handoff back into the active
+    /// [`CommentComposer`], preserving the draft on errors or unchanged exits.
+    pub fn apply_editor_handoff_result(
+        &mut self,
+        result: Result<EditorHandoffOutcome, EditorHandoffError>,
+    ) {
+        match result {
+            Ok(EditorHandoffOutcome::Updated(body)) => {
+                if let Some(composer) = self.composer.as_mut() {
+                    composer.replace_body(&body);
+                }
+                self.status_message = Some("Loaded comment from external editor".to_owned());
+            }
+            Ok(EditorHandoffOutcome::Unchanged) => {
+                self.status_message = Some("External editor closed with no changes".to_owned());
+            }
+            Err(err) => {
+                self.status_message = Some(format!("Editor handoff failed: {err}"));
+            }
+        }
     }
 
     /// Returns the active [`GateVerdictState`] when [`ActiveOverlay::GateVerdict`] is open.
@@ -1191,11 +1228,13 @@ impl AppState {
 
     /// Handles a normalized [`KeyStroke`] at explicit timestamp `now` (deterministic for tests).
     pub fn handle_key_stroke_at(&mut self, stroke: KeyStroke, now: Instant) {
-        // `Ctrl+C` (without Alt/Shift) always terminates cleanly regardless of overlay or bindings.
+        // `Ctrl+C` (without Alt/Shift) cancels inside the comment composer without killing the
+        // session, and terminates cleanly everywhere else regardless of overlay or bindings.
         if stroke.modifiers.ctrl
             && !stroke.modifiers.alt
             && !stroke.modifiers.shift
             && stroke.code == KeyCode::Char('c')
+            && self.overlay != ActiveOverlay::Comment
         {
             self.should_quit = true;
             return;
@@ -1346,6 +1385,94 @@ impl AppState {
                 self.rebuild_current_diff_view_preserving_cursor();
                 self.status_message = Some("Deleted comment".to_owned());
             }
+            ComposerEvent::OpenExternalEditor => {
+                self.pending_editor_handoff = self.build_editor_handoff_request();
+            }
+        }
+    }
+
+    fn build_editor_handoff_request(&self) -> Option<EditorHandoffRequest> {
+        let composer = self.composer.as_ref()?;
+        let anchor = composer.anchor();
+        let anchor_label = format_anchor_badge(anchor);
+        let context_lines = self.collect_editor_context_lines(anchor);
+        Some(EditorHandoffRequest {
+            current_body: composer.body(),
+            anchor_label,
+            context_lines,
+        })
+    }
+
+    fn collect_editor_context_lines(&self, anchor: &CommentAnchor) -> Vec<String> {
+        const MAX_CONTEXT_LINES: usize = 12;
+
+        match anchor {
+            CommentAnchor::LineRange { .. } | CommentAnchor::Hunk { .. } => {
+                let target_hunk = self.diff_view.active_hunk_index();
+
+                // If the cursor is on a collapsed hunk header, read lines directly from `FileDiff`
+                // so `$EDITOR` still receives the hunk's code context without bleeding into other hunks.
+                if let Some(hunk_idx) = target_hunk {
+                    if let Some(hunk) = self
+                        .selected_file_diff()
+                        .and_then(|fd| fd.hunks.get(hunk_idx))
+                    {
+                        if self.collapsed_hunks.contains(&hunk.id) {
+                            return format_hunk_editor_context(hunk, MAX_CONTEXT_LINES);
+                        }
+                    }
+                }
+
+                let rows = &self.diff_view.rows;
+                if rows.is_empty() {
+                    return Vec::new();
+                }
+
+                let center = self.diff_view.cursor.min(rows.len().saturating_sub(1));
+                let (hunk_start, hunk_end) = target_hunk.map_or((0, rows.len()), |hunk_idx| {
+                    let mut lo = center;
+                    while lo > 0 && row_belongs_to_hunk(&rows[lo - 1], hunk_idx) {
+                        lo -= 1;
+                    }
+                    let mut hi = center.saturating_add(1);
+                    while hi < rows.len() && row_belongs_to_hunk(&rows[hi], hunk_idx) {
+                        hi += 1;
+                    }
+                    (lo, hi)
+                });
+
+                let start = center.saturating_sub(5).max(hunk_start);
+                let end = start.saturating_add(MAX_CONTEXT_LINES).min(hunk_end);
+                let mut out = Vec::with_capacity(end.saturating_sub(start));
+                for row in &rows[start..end] {
+                    if let Some(formatted) = format_diff_row_for_editor(row) {
+                        out.push(formatted);
+                    }
+                }
+                out
+            }
+            CommentAnchor::File { path } => self
+                .report
+                .files
+                .iter()
+                .find(|f| &f.path == path)
+                .map_or_else(Vec::new, |file| {
+                    vec![format!(
+                        "{} (+{} -{}, {} hunks)",
+                        file.path.display(),
+                        file.additions,
+                        file.deletions,
+                        file.hunks.len()
+                    )]
+                }),
+            CommentAnchor::Overall => vec![format!(
+                "{} ({} files, +{} -{}, {} hunks)",
+                self.diff.source_label,
+                self.report.budget.total_files,
+                self.report.budget.lines_added,
+                self.report.budget.lines_removed,
+                self.report.budget.total_hunks,
+            )],
         }
     }
 
@@ -3470,6 +3597,74 @@ fn anchor_hunk_findings(
     }
 
     (anchored, trailing)
+}
+
+fn row_belongs_to_hunk(row: &DiffRow, target_hunk: usize) -> bool {
+    match row {
+        DiffRow::HunkHeader { hunk_index, .. }
+        | DiffRow::DiffLine { hunk_index, .. }
+        | DiffRow::ExpandedContext { hunk_index, .. } => *hunk_index == target_hunk,
+        DiffRow::InlineFinding { hunk_index, .. } | DiffRow::InlineComment { hunk_index, .. } => {
+            *hunk_index == Some(target_hunk)
+        }
+        DiffRow::Notice(_) => false,
+    }
+}
+
+fn format_diff_row_for_editor(row: &DiffRow) -> Option<String> {
+    match row {
+        DiffRow::HunkHeader { header, .. } => Some(header.clone()),
+        DiffRow::DiffLine {
+            kind,
+            old_line_no,
+            new_line_no,
+            content,
+            ..
+        } => {
+            let sign = match kind {
+                DiffLineKind::Added => '+',
+                DiffLineKind::Removed => '-',
+                DiffLineKind::Context => ' ',
+            };
+            let line_no = new_line_no
+                .or(*old_line_no)
+                .map_or_else(|| "    ".to_owned(), |n| format!("{n:>4}"));
+            Some(format!("{line_no} | {sign}{content}"))
+        }
+        DiffRow::ExpandedContext {
+            old_line_no,
+            new_line_no,
+            content,
+            ..
+        } => {
+            let line_no = new_line_no
+                .or(*old_line_no)
+                .map_or_else(|| "    ".to_owned(), |n| format!("{n:>4}"));
+            Some(format!("{line_no} |  {content}"))
+        }
+        DiffRow::InlineFinding { .. } | DiffRow::InlineComment { .. } | DiffRow::Notice(_) => None,
+    }
+}
+
+fn format_hunk_editor_context(hunk: &Hunk, max_lines: usize) -> Vec<String> {
+    let mut out = Vec::with_capacity(max_lines);
+    if max_lines == 0 {
+        return out;
+    }
+    out.push(hunk.header.clone());
+    for line in hunk.lines.iter().take(max_lines.saturating_sub(1)) {
+        let sign = match line.kind {
+            DiffLineKind::Added => '+',
+            DiffLineKind::Removed => '-',
+            DiffLineKind::Context => ' ',
+        };
+        let line_no = line
+            .new_line_no
+            .or(line.old_line_no)
+            .map_or_else(|| "    ".to_owned(), |n| format!("{n:>4}"));
+        out.push(format!("{line_no} | {sign}{}", line.content));
+    }
+    out
 }
 
 fn row_code_content(row: &DiffRow) -> Option<&str> {

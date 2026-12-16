@@ -8,6 +8,7 @@
 
 pub mod composer;
 pub mod context;
+pub mod editor_handoff;
 pub mod highlight;
 pub mod keymap;
 pub mod search;
@@ -18,12 +19,18 @@ pub mod ui;
 pub mod verdict;
 
 pub use composer::{
-    CommentComposer, CommentEntry, ComposerEvent, ComposerMode, anchor_kind_label,
+    CommentComposer, CommentEntry, ComposerEvent, ComposerMode, VisualRange, anchor_kind_label,
     format_anchor_badge,
 };
 pub use context::{
     ContextExpansionOutcome, ExpandedContextLine, HunkContextExpansion, SURROUNDING_CONTEXT_STEP,
     next_hunk_context_expansion,
+};
+pub use editor_handoff::{
+    EDITOR_SCISSORS_LINE, EditorCommand, EditorHandoffError, EditorHandoffOutcome,
+    EditorHandoffRequest, format_editor_buffer, parse_editor_command, resolve_editor_command,
+    resolve_editor_command_from, run_editor_handoff, run_editor_handoff_with_command,
+    strip_editor_comments,
 };
 pub use highlight::{
     FileHighlights, SearchHighlightOverlay, build_file_highlights, render_diff_code_spans,

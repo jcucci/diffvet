@@ -417,7 +417,7 @@ fn fast_commenting_anchors_line_hunk_file_and_overall_notes() {
     );
 
     type_text(&mut state, "Replace todo with HMAC verification");
-    state.handle_key_stroke(key(KeyCode::Enter));
+    state.handle_key_stroke(ctrl('s'));
     assert_eq!(state.overlay(), ActiveOverlay::None);
     assert_eq!(state.comments().len(), 1);
     assert_eq!(state.hunk_state(&auth_hunk0), HunkReviewState::Commented);
@@ -441,7 +441,7 @@ fn fast_commenting_anchors_line_hunk_file_and_overall_notes() {
         }
     );
     type_text(&mut state, "Add unit tests for expired tokens");
-    state.handle_key_stroke(key(KeyCode::Enter));
+    state.handle_key_stroke(ctrl('s'));
 
     state.handle_key_stroke(KeyStroke::char('c'));
     state.handle_key_stroke(key(KeyCode::Tab));
@@ -462,7 +462,7 @@ fn inline_comments_support_editing_and_deletion() {
     state.handle_key_stroke(KeyStroke::char('c'));
     state.handle_key_stroke(key(KeyCode::Tab)); // File anchor
     type_text(&mut state, "Initial file note");
-    state.handle_key_stroke(key(KeyCode::Enter));
+    state.handle_key_stroke(ctrl('s'));
     assert_eq!(state.comments().len(), 1);
 
     let comment_row = state
@@ -481,14 +481,15 @@ fn inline_comments_support_editing_and_deletion() {
         .expect("file-level inline comment row");
     state.diff_view_mut().jump_to_row(comment_row);
 
-    // Edit existing comment via `c`.
+    // Edit existing comment via `c` (opens in Vim Normal mode; `cc` replaces the line).
     state.handle_key_stroke(KeyStroke::char('c'));
     assert!(state.comment_composer().unwrap().editing_id().is_some());
     let edit_modal = buffer_to_text(&render_to_buffer(&mut state, 100, 28));
     assert!(edit_modal.contains("Edit Comment"), "modal:\n{edit_modal}");
-    state.handle_key_stroke(ctrl('u'));
+    state.handle_key_stroke(KeyStroke::char('c'));
+    state.handle_key_stroke(KeyStroke::char('c'));
     type_text(&mut state, "Updated file note");
-    state.handle_key_stroke(key(KeyCode::Enter));
+    state.handle_key_stroke(ctrl('s'));
     assert_eq!(state.comments()[0].comment.body, "Updated file note");
 
     // Delete inline comment directly with `d`.
@@ -691,7 +692,7 @@ approve_prompt = "Ship it: commit and open PR."
     state.handle_key_stroke(KeyStroke::char('f'));
     state.handle_key_stroke(KeyStroke::char('c'));
     type_text(&mut state, "Replace placeholder with signature validation");
-    state.handle_key_stroke(key(KeyCode::Enter));
+    state.handle_key_stroke(ctrl('s'));
     state.approve_mechanical_lane();
 
     // Open Gate Verdict via custom chord `space v`.
@@ -753,7 +754,7 @@ fn gate_verdict_dispatch_persists_prompt_and_autosaves_checkpoint_only_on_reques
     rc_state.handle_key_stroke(KeyStroke::char('f'));
     rc_state.handle_key_stroke(KeyStroke::char('c'));
     type_text(&mut rc_state, "Verify signature");
-    rc_state.handle_key_stroke(key(KeyCode::Enter));
+    rc_state.handle_key_stroke(ctrl('s'));
     rc_state.handle_key_stroke(KeyStroke::char('v'));
     rc_state.handle_key_stroke(key(KeyCode::Enter));
     let ReviewOutcome::Submitted(rc_submission) = rc_state.into_outcome() else {
@@ -827,7 +828,8 @@ fn handles_file_and_hook_dispatch_and_renders_all_modals_cleanly_on_tiny_termina
     for (w, h) in [(40, 12), (20, 8), (10, 4), (1, 1)] {
         let _ = render_to_buffer(&mut state, w, h);
     }
-    state.handle_key_stroke(key(KeyCode::Esc));
+    state.handle_key_stroke(key(KeyCode::Esc)); // Insert -> Normal
+    state.handle_key_stroke(key(KeyCode::Esc)); // Double-Esc cancels composer
 
     state.handle_key_stroke(KeyStroke::char('v'));
     assert_eq!(state.overlay(), ActiveOverlay::GateVerdict);
@@ -972,10 +974,10 @@ fn regression_comment_modal_scrolls_long_lines_and_expanded_context_comments_mar
     type_text(&mut state, long_comment);
     let modal = buffer_to_text(&render_to_buffer(&mut state, 80, 24));
     assert!(modal.contains("TAIL_VISIBLE"), "modal:\n{modal}");
-    assert!(modal.contains('█'), "cursor hidden in modal:\n{modal}");
+    assert!(modal.contains('▎'), "cursor hidden in modal:\n{modal}");
 
     // Submitting marks the enclosing hunk as `Commented` even though line 1 was expanded context.
-    state.handle_key_stroke(key(KeyCode::Enter));
+    state.handle_key_stroke(ctrl('s'));
     assert_eq!(state.hunk_state(&hunk_id), HunkReviewState::Commented);
 }
 
@@ -1056,7 +1058,7 @@ fn regression_narrow_terminal_round2_banner_verdict_g_scroll_and_commented_mecha
     state.select_file_by_analysis_index(mech_idx);
     state.handle_key_stroke(KeyStroke::char('c'));
     type_text(&mut state, "Check lockfile bump");
-    state.handle_key_stroke(key(KeyCode::Enter));
+    state.handle_key_stroke(ctrl('s'));
     state.approve_mechanical_lane();
     assert!(state.show_mechanical());
 
