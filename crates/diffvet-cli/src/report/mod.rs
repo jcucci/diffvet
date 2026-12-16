@@ -1,5 +1,8 @@
-//! Deterministic `diffvet check` report formatters (`human`, `json`, `markdown`) and
-//! `--fail-on` severity threshold evaluation.
+//! Deterministic `diffvet check` report formatters (`human`, `json`, `markdown`, `sarif`,
+//! `github`) and `--fail-on` severity threshold evaluation.
+
+pub mod github;
+pub mod sarif;
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -12,6 +15,9 @@ use diffvet_core::{
 use serde::Serialize;
 
 use crate::cli::OutputFormat;
+
+pub use github::format_github;
+pub use sarif::format_sarif;
 
 /// Version identifier stamped onto `diffvet check --format json` payloads.
 pub const CHECK_JSON_SCHEMA_VERSION: u32 = 1;
@@ -32,8 +38,7 @@ pub fn exceeds_threshold(report: &AnalysisReport, fail_on: Option<RuleSeverity>)
 /// tracking when running with `--since-last`.
 ///
 /// # Errors
-/// Returns [`diffvet_core::Error::NotImplemented`] for `OutputFormat::Sarif` (planned for v0.2.0)
-/// or an I/O/serialization error if JSON rendering fails.
+/// Returns [`diffvet_core::Error::Io`] if JSON or SARIF serialization fails.
 pub fn format_check_report(
     report: &AnalysisReport,
     format: OutputFormat,
@@ -44,9 +49,8 @@ pub fn format_check_report(
         OutputFormat::Human => Ok(format_human(report, resolution)),
         OutputFormat::Json => format_json(report, fail_on, resolution),
         OutputFormat::Markdown => Ok(format_markdown(report, resolution)),
-        OutputFormat::Sarif => Err(diffvet_core::Error::NotImplemented(
-            "SARIF output format (planned for v0.2.0)",
-        )),
+        OutputFormat::Sarif => format_sarif(report, resolution),
+        OutputFormat::Github => Ok(format_github(report)),
     }
 }
 
@@ -274,13 +278,13 @@ pub fn format_markdown(
     out
 }
 
-struct FileFindingGroup<'a> {
-    path: String,
-    lane_header: Option<String>,
-    findings: Vec<&'a Finding>,
+pub(crate) struct FileFindingGroup<'a> {
+    pub(crate) path: String,
+    pub(crate) lane_header: Option<String>,
+    pub(crate) findings: Vec<&'a Finding>,
 }
 
-fn ordered_finding_groups(report: &AnalysisReport) -> Vec<FileFindingGroup<'_>> {
+pub(crate) fn ordered_finding_groups(report: &AnalysisReport) -> Vec<FileFindingGroup<'_>> {
     let mut groups = Vec::new();
     let mut covered = vec![false; report.findings.len()];
 
@@ -597,14 +601,15 @@ struct JsonFinding<'a> {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::path::PathBuf;
+pub(crate) mod test_helpers {
+    use diffvet_core::ReviewBudget;
 
-    use diffvet_core::{AnalysisReport, Finding, ReviewBudget, RuleId, RuleSeverity};
-
-    use super::{escape_markdown_table_cell, exceeds_threshold, format_markdown};
-
-    fn empty_budget(total_findings: usize, error: usize, warn: usize, info: usize) -> ReviewBudget {
+    pub fn empty_budget(
+        total_findings: usize,
+        error: usize,
+        warn: usize,
+        info: usize,
+    ) -> ReviewBudget {
         ReviewBudget {
             total_files: 0,
             flagged_files: 0,
@@ -630,6 +635,16 @@ mod tests {
             info_findings: info,
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use diffvet_core::{AnalysisReport, Finding, RuleId, RuleSeverity};
+
+    use super::test_helpers::empty_budget;
+    use super::{escape_markdown_table_cell, exceeds_threshold, format_markdown};
 
     #[test]
     fn threshold_evaluation_handles_all_severities() {

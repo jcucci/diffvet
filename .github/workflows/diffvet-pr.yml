@@ -1,0 +1,327 @@
+# Reusable GitHub Actions workflow for running `diffvet check` on pull requests.
+#
+# Self-contained with SHA-pinned third-party actions so callers pinning this
+# workflow to a release tag or commit SHA get reproducible, immutable execution.
+#
+# Caller workflows should declare minimal permissions:
+#   - `contents: read` (for inline PR annotations and job summaries)
+#   - `security-events: write` (additionally required when `upload-sarif: true`)
+#
+# See `docs/GITHUB_ACTIONS.md` for copy-paste usage examples.
+name: diffvet PR Check
+
+on:
+  workflow_call:
+    inputs:
+      range:
+        description: >-
+          Optional explicit git revision range (defaults to `origin/<base>...HEAD`
+          on pull requests).
+        type: string
+        required: false
+        default: ""
+      fail-on:
+        description: >-
+          Fail the check when findings meet or exceed this severity (`info`,
+          `warn`, `error`, or empty string to report without failing).
+        type: string
+        required: false
+        default: "error"
+      annotations:
+        description: Emit GitHub Actions inline PR annotations (`--format github`).
+        type: boolean
+        required: false
+        default: true
+      sarif:
+        description: Generate a SARIF 2.1.0 report file (`--sarif-out`).
+        type: boolean
+        required: false
+        default: false
+      upload-sarif:
+        description: >-
+          Upload the generated SARIF 2.1.0 file to GitHub Code Scanning
+          (caller must grant `security-events: write`).
+        type: boolean
+        required: false
+        default: false
+      sarif-file:
+        description: Output path for the SARIF 2.1.0 file.
+        type: string
+        required: false
+        default: "diffvet.sarif"
+      sarif-category:
+        description: Category identifier for GitHub Code Scanning uploads.
+        type: string
+        required: false
+        default: "diffvet"
+      summary:
+        description: Write the Markdown report to `$GITHUB_STEP_SUMMARY`.
+        type: boolean
+        required: false
+        default: true
+      working-directory:
+        description: Repository directory in which to run `diffvet`.
+        type: string
+        required: false
+        default: "."
+      version:
+        description: "`diffvet` release version to install (`latest` or a SemVer tag like `v0.2.0`)."
+        type: string
+        required: false
+        default: "latest"
+      runs-on:
+        description: GitHub Actions runner label.
+        type: string
+        required: false
+        default: "ubuntu-latest"
+
+jobs:
+  diffvet:
+    name: diffvet
+    runs-on: ${{ inputs.runs-on }}
+    timeout-minutes: 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          fetch-depth: 0
+
+      - name: Install diffvet
+        shell: bash
+        env:
+          DIFFVET_VERSION: ${{ inputs.version }}
+          DIFFVET_FAIL_ON: ${{ inputs.fail-on }}
+          GH_TOKEN: ${{ github.token }}
+          RUNNER_OS: ${{ runner.os }}
+          RUNNER_ARCH: ${{ runner.arch }}
+        run: |
+          set -euo pipefail
+
+          case "${DIFFVET_FAIL_ON}" in
+            ""|"info"|"warn"|"error") ;;
+            *)
+              echo "::error::Invalid 'fail-on' input '${DIFFVET_FAIL_ON}'. Expected 'info', 'warn', 'error', or empty."
+              exit 2
+              ;;
+          esac
+
+          case "${RUNNER_OS}:${RUNNER_ARCH}" in
+            Linux:X64)
+              TARGET="x86_64-unknown-linux-gnu"
+              ARCHIVE="tar.gz"
+              ;;
+            Linux:ARM64)
+              TARGET="aarch64-unknown-linux-gnu"
+              ARCHIVE="tar.gz"
+              ;;
+            macOS:ARM64)
+              TARGET="aarch64-apple-darwin"
+              ARCHIVE="tar.gz"
+              ;;
+            macOS:X64)
+              TARGET="x86_64-apple-darwin"
+              ARCHIVE="tar.gz"
+              ;;
+            Windows:X64)
+              TARGET="x86_64-pc-windows-msvc"
+              ARCHIVE="zip"
+              ;;
+            *)
+              echo "::error::Unsupported runner platform '${RUNNER_OS}/${RUNNER_ARCH}'."
+              exit 2
+              ;;
+          esac
+
+          API_AUTH_ARGS=()
+          if [[ -n "${GH_TOKEN}" ]]; then
+            API_AUTH_ARGS=(-H "Authorization: Bearer ${GH_TOKEN}")
+          fi
+
+          if [[ "${DIFFVET_VERSION}" == "latest" ]]; then
+            RELEASE_JSON="$(
+              curl -fsSL --retry 3 --retry-delay 2 \
+                -H "Accept: application/vnd.github+json" \
+                "${API_AUTH_ARGS[@]}" \
+                "https://api.github.com/repos/jcucci/diffvet/releases/latest"
+            )"
+            if command -v jq >/dev/null 2>&1; then
+              TAG="$(printf '%s' "${RELEASE_JSON}" | jq -r '.tag_name // empty')"
+            else
+              TAG="$(printf '%s' "${RELEASE_JSON}" | python3 -c 'import json,sys; print(json.load(sys.stdin).get("tag_name", ""))')"
+            fi
+            if [[ -z "${TAG}" ]]; then
+              echo "::error::Could not determine the latest diffvet release tag from GitHub Releases."
+              exit 2
+            fi
+          elif [[ "${DIFFVET_VERSION}" == v* ]]; then
+            TAG="${DIFFVET_VERSION}"
+          else
+            TAG="v${DIFFVET_VERSION}"
+          fi
+
+          if [[ ! "${TAG}" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
+            echo "::error::Invalid diffvet release tag '${TAG}'. Expected SemVer format 'vX.Y.Z' or 'vX.Y.Z-prerelease'."
+            exit 2
+          fi
+
+          STAGE="diffvet-${TAG}-${TARGET}"
+          ASSET="${STAGE}.${ARCHIVE}"
+          BASE_URL="https://github.com/jcucci/diffvet/releases/download/${TAG}"
+          INSTALL_DIR="${RUNNER_TEMP}/diffvet-${TAG}"
+          mkdir -p "${INSTALL_DIR}"
+
+          echo "Downloading diffvet ${TAG} (${TARGET})..."
+          curl -fsSL --retry 3 --retry-delay 2 \
+            -o "${INSTALL_DIR}/${ASSET}" "${BASE_URL}/${ASSET}"
+          curl -fsSL --retry 3 --retry-delay 2 \
+            -o "${INSTALL_DIR}/SHA256SUMS" "${BASE_URL}/SHA256SUMS"
+
+          (
+            cd "${INSTALL_DIR}"
+            EXPECTED_LINE="$(
+              awk -v asset="${ASSET}" '{ f = $2; sub(/^\*/, "", f); if (f == asset) { print $1 "  " f; exit } }' SHA256SUMS
+            )"
+            if [[ -z "${EXPECTED_LINE}" ]]; then
+              echo "::error::Checksum entry for '${ASSET}' not found in SHA256SUMS."
+              exit 2
+            fi
+            if command -v sha256sum >/dev/null 2>&1; then
+              printf '%s\n' "${EXPECTED_LINE}" | sha256sum -c -
+            else
+              printf '%s\n' "${EXPECTED_LINE}" | shasum -a 256 -c -
+            fi
+
+            if [[ "${ARCHIVE}" == "zip" ]]; then
+              unzip -q -o "${ASSET}"
+            else
+              tar -xzf "${ASSET}"
+            fi
+          )
+
+          BIN_DIR="${INSTALL_DIR}/${STAGE}"
+          echo "${BIN_DIR}" >> "${GITHUB_PATH}"
+          "${BIN_DIR}/diffvet" --version
+
+      - name: Resolve git diff range
+        id: range
+        shell: bash
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          INPUT_RANGE: ${{ inputs.range }}
+          PR_BASE_REF: ${{ github.base_ref }}
+          EVENT_BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+
+          if [[ -n "${INPUT_RANGE}" ]]; then
+            RANGE="${INPUT_RANGE}"
+          elif [[ -n "${PR_BASE_REF}" ]]; then
+            BASE_REMOTE="origin/${PR_BASE_REF}"
+            if ! git rev-parse --verify --quiet "${BASE_REMOTE}^{commit}" >/dev/null; then
+              git fetch --no-tags origin "+refs/heads/${PR_BASE_REF}:refs/remotes/origin/${PR_BASE_REF}"
+            fi
+            if ! git merge-base "${BASE_REMOTE}" HEAD >/dev/null 2>&1; then
+              echo "::error::Could not find a merge-base between '${BASE_REMOTE}' and HEAD."
+              exit 2
+            fi
+            RANGE="${BASE_REMOTE}...HEAD"
+          elif [[ -n "${EVENT_BEFORE}" && "${EVENT_BEFORE}" != "0000000000000000000000000000000000000000" ]] \
+            && git rev-parse --verify --quiet "${EVENT_BEFORE}^{commit}" >/dev/null \
+            && git merge-base "${EVENT_BEFORE}" HEAD >/dev/null 2>&1; then
+            RANGE="${EVENT_BEFORE}...HEAD"
+          elif git rev-parse --verify --quiet "HEAD~1^{commit}" >/dev/null; then
+            RANGE="HEAD~1..HEAD"
+          else
+            echo "::error::Unable to infer a git diff range automatically. Pass the 'range' input explicitly."
+            exit 2
+          fi
+
+          echo "Resolved diff range: ${RANGE}"
+          echo "range=${RANGE}" >> "${GITHUB_OUTPUT}"
+
+      - name: Run diffvet check
+        id: check
+        shell: bash
+        working-directory: ${{ inputs.working-directory }}
+        env:
+          DIFF_RANGE: ${{ steps.range.outputs.range }}
+          INPUT_FAIL_ON: ${{ inputs.fail-on }}
+          INPUT_ANNOTATIONS: ${{ inputs.annotations }}
+          INPUT_SARIF: ${{ inputs.sarif }}
+          INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
+          INPUT_UPLOAD_SARIF: ${{ inputs.upload-sarif }}
+          INPUT_SUMMARY: ${{ inputs.summary }}
+        run: |
+          set -euo pipefail
+
+          NEED_SARIF="false"
+          if [[ "${INPUT_SARIF}" == "true" || "${INPUT_UPLOAD_SARIF}" == "true" ]]; then
+            NEED_SARIF="true"
+            if [[ -z "${INPUT_SARIF_FILE}" ]]; then
+              echo "::error::Input 'sarif-file' must not be empty when SARIF generation or upload is enabled."
+              exit 2
+            fi
+          fi
+
+          CHECK_ARGS=("${DIFF_RANGE}")
+          if [[ "${INPUT_ANNOTATIONS}" == "true" ]]; then
+            CHECK_ARGS+=(--format github)
+          else
+            CHECK_ARGS+=(--format human)
+          fi
+
+          if [[ -n "${INPUT_FAIL_ON}" ]]; then
+            CHECK_ARGS+=(--fail-on "${INPUT_FAIL_ON}")
+          fi
+
+          if [[ "${NEED_SARIF}" == "true" ]]; then
+            CHECK_ARGS+=(--sarif-out "${INPUT_SARIF_FILE}")
+          fi
+
+          SUMMARY_TMP=""
+          if [[ "${INPUT_SUMMARY}" == "true" && -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+            SUMMARY_TMP="${RUNNER_TEMP}/diffvet-summary-${RANDOM}.md"
+            CHECK_ARGS+=(--markdown-out "${SUMMARY_TMP}")
+          fi
+
+          EXIT_CODE=0
+          diffvet check "${CHECK_ARGS[@]}" || EXIT_CODE=$?
+
+          if [[ "${EXIT_CODE}" -ne 0 && "${EXIT_CODE}" -ne 1 ]]; then
+            echo "exit-code=${EXIT_CODE}" >> "${GITHUB_OUTPUT}"
+            echo "sarif-file=" >> "${GITHUB_OUTPUT}"
+            exit "${EXIT_CODE}"
+          fi
+
+          RESOLVED_SARIF=""
+          if [[ "${NEED_SARIF}" == "true" ]]; then
+            SARIF_DIR="$(cd "$(dirname "${INPUT_SARIF_FILE}")" && (pwd -W 2>/dev/null || pwd))"
+            RESOLVED_SARIF="${SARIF_DIR}/$(basename "${INPUT_SARIF_FILE}")"
+            echo "Generated SARIF 2.1.0 report at ${RESOLVED_SARIF}"
+          fi
+
+          if [[ -n "${SUMMARY_TMP}" && -f "${SUMMARY_TMP}" ]]; then
+            cat "${SUMMARY_TMP}" >> "${GITHUB_STEP_SUMMARY}"
+            rm -f "${SUMMARY_TMP}"
+          fi
+
+          echo "exit-code=${EXIT_CODE}" >> "${GITHUB_OUTPUT}"
+          echo "sarif-file=${RESOLVED_SARIF}" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload SARIF report to GitHub Code Scanning
+        if: inputs.upload-sarif && steps.check.outputs.sarif-file != ''
+        uses: github/codeql-action/upload-sarif@6c5e0c29fc5fd9142d11e4ec66d615dd8aeeb0fc # v3
+        with:
+          sarif_file: ${{ steps.check.outputs.sarif-file }}
+          category: ${{ inputs.sarif-category }}
+
+      - name: Enforce diffvet check threshold
+        if: steps.check.outputs.exit-code != '0'
+        shell: bash
+        env:
+          CHECK_EXIT_CODE: ${{ steps.check.outputs.exit-code }}
+          INPUT_FAIL_ON: ${{ inputs.fail-on }}
+        run: |
+          set -euo pipefail
+          echo "::error::diffvet check failed (findings met or exceeded '--fail-on ${INPUT_FAIL_ON}')."
+          exit "${CHECK_EXIT_CODE}"

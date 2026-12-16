@@ -1,5 +1,7 @@
 //! Command-line argument definitions for the `diffvet` binary.
 
+use std::path::PathBuf;
+
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 /// Fast, flow-first terminal code reviewer and deterministic agent-smell linter.
@@ -59,9 +61,15 @@ pub struct CheckArgs {
     /// Check delta since the last saved checkpoint.
     #[arg(long, conflicts_with_all = ["range", "staged"])]
     pub since_last: bool,
-    /// Output format for findings.
+    /// Output format for findings printed to stdout.
     #[arg(long, value_enum, default_value_t = OutputFormat::Human)]
     pub format: OutputFormat,
+    /// Also write a SARIF 2.1.0 report to this file path in the same analysis pass.
+    #[arg(long, value_name = "PATH")]
+    pub sarif_out: Option<PathBuf>,
+    /// Also write a Markdown report to this file path in the same analysis pass.
+    #[arg(long, value_name = "PATH")]
+    pub markdown_out: Option<PathBuf>,
     /// Exit with a non-zero status when findings meet or exceed this severity.
     #[arg(long, value_enum)]
     pub fail_on: Option<SeverityThreshold>,
@@ -76,8 +84,10 @@ pub enum OutputFormat {
     Json,
     /// Markdown report output.
     Markdown,
-    /// SARIF 2.1.0 output for CI annotations.
+    /// SARIF 2.1.0 output for GitHub Code Scanning and CI tools.
     Sarif,
+    /// GitHub Actions workflow annotation commands (`::error`, `::warning`, `::notice`).
+    Github,
 }
 
 /// Severity thresholds for `diffvet check --fail-on`.
@@ -144,6 +154,8 @@ pub struct InitArgs {
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
+
     use clap::{CommandFactory, Parser};
 
     use super::{
@@ -224,6 +236,8 @@ mod tests {
                 staged: true,
                 since_last: false,
                 format: OutputFormat::Json,
+                sarif_out: None,
+                markdown_out: None,
                 fail_on: Some(SeverityThreshold::Error),
             })
         );
@@ -236,7 +250,50 @@ mod tests {
                 staged: false,
                 since_last: true,
                 format: OutputFormat::Human,
+                sarif_out: None,
+                markdown_out: None,
                 fail_on: None,
+            })
+        );
+
+        let sarif = Cli::try_parse_from(["diffvet", "check", "--format", "sarif"]).unwrap();
+        assert_eq!(
+            sarif.command,
+            Command::Check(CheckArgs {
+                range: None,
+                staged: false,
+                since_last: false,
+                format: OutputFormat::Sarif,
+                sarif_out: None,
+                markdown_out: None,
+                fail_on: None,
+            })
+        );
+
+        let github = Cli::try_parse_from([
+            "diffvet",
+            "check",
+            "origin/main...HEAD",
+            "--format",
+            "github",
+            "--sarif-out",
+            "out/diffvet.sarif",
+            "--markdown-out",
+            "out/summary.md",
+            "--fail-on",
+            "warn",
+        ])
+        .unwrap();
+        assert_eq!(
+            github.command,
+            Command::Check(CheckArgs {
+                range: Some("origin/main...HEAD".to_owned()),
+                staged: false,
+                since_last: false,
+                format: OutputFormat::Github,
+                sarif_out: Some(PathBuf::from("out/diffvet.sarif")),
+                markdown_out: Some(PathBuf::from("out/summary.md")),
+                fail_on: Some(SeverityThreshold::Warn),
             })
         );
     }

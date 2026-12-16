@@ -84,6 +84,139 @@ mod helpers {
         assert_eq!(actual, expected, "golden mismatch for {relative_path}");
     }
 
+    pub fn assert_sarif_golden(actual: &str, expected_template: &str, relative_path: &str) {
+        let version = env!("CARGO_PKG_VERSION");
+        let normalized_actual = actual.replace(
+            &format!("\"version\": \"{version}\""),
+            "\"version\": \"{{VERSION}}\"",
+        );
+        let normalized_actual = normalized_actual.replace(
+            &format!("\"semanticVersion\": \"{version}\""),
+            "\"semanticVersion\": \"{{VERSION}}\"",
+        );
+        assert_golden(&normalized_actual, expected_template, relative_path);
+    }
+
+    /// Validates a parsed SARIF 2.1.0 JSON document for schema structure, required fields,
+    /// GitHub Code Scanning compatibility, and rule/result cross-reference integrity.
+    pub fn assert_valid_sarif_2_1_0(doc: &serde_json::Value) {
+        assert_eq!(
+            doc["$schema"].as_str(),
+            Some("https://json.schemastore.org/sarif-2.1.0.json")
+        );
+        assert_eq!(doc["version"].as_str(), Some("2.1.0"));
+
+        let runs = doc["runs"].as_array().expect("SARIF runs must be an array");
+        assert_eq!(runs.len(), 1);
+        assert!(
+            runs[0]["originalUriBaseIds"]["%SRCROOT%"]["description"]["text"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty()),
+            "SARIF run must declare %SRCROOT% in originalUriBaseIds"
+        );
+
+        let rule_ids = assert_valid_sarif_driver(&runs[0]["tool"]["driver"]);
+
+        let invocations = runs[0]["invocations"]
+            .as_array()
+            .expect("SARIF invocations must be an array");
+        assert_eq!(invocations.len(), 1);
+        assert_eq!(invocations[0]["executionSuccessful"].as_bool(), Some(true));
+
+        let results = runs[0]["results"]
+            .as_array()
+            .expect("SARIF results must be an array");
+        for result in results {
+            assert_valid_sarif_result(result, &rule_ids);
+        }
+    }
+
+    fn assert_valid_sarif_driver(driver: &serde_json::Value) -> Vec<String> {
+        use std::collections::BTreeSet;
+
+        assert_eq!(driver["name"].as_str(), Some("diffvet"));
+        assert_eq!(driver["version"].as_str(), Some(env!("CARGO_PKG_VERSION")));
+        assert_eq!(
+            driver["semanticVersion"].as_str(),
+            Some(env!("CARGO_PKG_VERSION"))
+        );
+        assert!(
+            driver["informationUri"]
+                .as_str()
+                .is_some_and(|u| u.starts_with("https://"))
+        );
+
+        let rules = driver["rules"]
+            .as_array()
+            .expect("SARIF driver.rules must be an array");
+        assert_eq!(rules.len(), diffvet_core::RuleId::ALL.len());
+
+        let mut seen = BTreeSet::new();
+        let mut rule_ids = Vec::with_capacity(rules.len());
+        for rule in rules {
+            let id = rule["id"].as_str().expect("rule.id");
+            assert!(seen.insert(id.to_owned()), "duplicate rule id: {id}");
+            rule_ids.push(id.to_owned());
+            assert!(
+                rule["shortDescription"]["text"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty())
+            );
+            assert!(
+                rule["fullDescription"]["text"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty())
+            );
+            assert!(rule["help"]["text"].as_str().is_some_and(|s| !s.is_empty()));
+            assert!(
+                rule["help"]["markdown"]
+                    .as_str()
+                    .is_some_and(|s| !s.is_empty())
+            );
+            assert!(matches!(
+                rule["defaultConfiguration"]["level"].as_str(),
+                Some("error" | "warning" | "note" | "none")
+            ));
+        }
+        rule_ids
+    }
+
+    fn assert_valid_sarif_result(result: &serde_json::Value, rule_ids: &[String]) {
+        let rule_id = result["ruleId"].as_str().expect("result.ruleId");
+        let rule_index = usize::try_from(result["ruleIndex"].as_u64().expect("ruleIndex"))
+            .expect("ruleIndex fits in usize");
+        assert_eq!(rule_ids.get(rule_index).map(String::as_str), Some(rule_id));
+        assert!(matches!(
+            result["level"].as_str(),
+            Some("error" | "warning" | "note" | "none")
+        ));
+        assert!(
+            result["message"]["text"]
+                .as_str()
+                .is_some_and(|s| !s.is_empty())
+        );
+
+        let locations = result["locations"]
+            .as_array()
+            .expect("result.locations must be an array");
+        assert_ne!(locations.len(), 0);
+        for loc in locations {
+            let phys = &loc["physicalLocation"];
+            let uri = phys["artifactLocation"]["uri"]
+                .as_str()
+                .expect("artifactLocation.uri");
+            assert!(!uri.is_empty() && !uri.contains('\\') && !uri.contains(' '));
+            assert_eq!(
+                phys["artifactLocation"]["uriBaseId"].as_str(),
+                Some("%SRCROOT%")
+            );
+            let start_line = phys["region"]["startLine"].as_u64().expect("startLine");
+            let end_line = phys["region"]["endLine"].as_u64().expect("endLine");
+            assert!(start_line >= 1);
+            assert!(end_line >= start_line);
+        }
+    }
+
     pub const SYNTHETIC_STRIPE_KEY: &str = concat!("sk_live_", "51AbCdEfGhIjKlMnOpQrStUvWxYz1234");
 
     /// Builds a deterministic git repo with Tier 1 + Tier 2 findings, a Core Logic file, and a
@@ -147,8 +280,8 @@ mod helpers {
 }
 
 use helpers::{
-    SYNTHETIC_STRIPE_KEY, TempDir, assert_golden, init_git_repo, run_diffvet, run_git,
-    setup_findings_fixture_repo,
+    SYNTHETIC_STRIPE_KEY, TempDir, assert_golden, assert_sarif_golden, assert_valid_sarif_2_1_0,
+    init_git_repo, run_diffvet, run_git, setup_findings_fixture_repo,
 };
 
 #[test]
@@ -200,6 +333,101 @@ fn golden_check_outputs_human_markdown_and_json_with_findings() {
         &json_stdout,
         include_str!("golden/check_findings_json.json"),
         "tests/golden/check_findings_json.json",
+    );
+
+    // SARIF 2.1.0 format with --fail-on warn => exit 1 and schema-valid SARIF
+    let sarif = run_diffvet(
+        &repo,
+        &xdg,
+        &["check", "--format", "sarif", "--fail-on", "warn"],
+    );
+    assert_eq!(
+        sarif.status.code(),
+        Some(1),
+        "stderr: {}",
+        String::from_utf8_lossy(&sarif.stderr)
+    );
+    let sarif_stdout = String::from_utf8(sarif.stdout).unwrap();
+    let sarif_parsed: Value = serde_json::from_str(&sarif_stdout).expect("valid SARIF JSON");
+    assert_valid_sarif_2_1_0(&sarif_parsed);
+    assert_eq!(
+        sarif_parsed["runs"][0]["results"].as_array().unwrap().len(),
+        3
+    );
+    assert_sarif_golden(
+        &sarif_stdout,
+        include_str!("golden/check_findings_sarif.sarif.json"),
+        "tests/golden/check_findings_sarif.sarif.json",
+    );
+
+    // GitHub Actions annotation format with --fail-on error => exit 1
+    let github = run_diffvet(
+        &repo,
+        &xdg,
+        &["check", "--format", "github", "--fail-on", "error"],
+    );
+    assert_eq!(
+        github.status.code(),
+        Some(1),
+        "stderr: {}",
+        String::from_utf8_lossy(&github.stderr)
+    );
+    let github_stdout = String::from_utf8(github.stdout).unwrap();
+    assert_golden(
+        &github_stdout,
+        include_str!("golden/check_findings_github.txt"),
+        "tests/golden/check_findings_github.txt",
+    );
+}
+
+#[test]
+fn check_single_pass_writes_sarif_and_markdown_alongside_github_annotations() {
+    let dir = TempDir::new("single-pass-outputs");
+    let xdg = dir.path().join("xdg");
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(&xdg).unwrap();
+    setup_findings_fixture_repo(&repo);
+
+    let sarif_file = dir.path().join("nested/diffvet.sarif");
+    let markdown_file = dir.path().join("nested/summary.md");
+    let single_pass = run_diffvet(
+        &repo,
+        &xdg,
+        &[
+            "check",
+            "--format",
+            "github",
+            "--sarif-out",
+            sarif_file.to_str().unwrap(),
+            "--markdown-out",
+            markdown_file.to_str().unwrap(),
+            "--fail-on",
+            "error",
+        ],
+    );
+    assert_eq!(single_pass.status.code(), Some(1));
+
+    let github_stdout = String::from_utf8(single_pass.stdout).unwrap();
+    assert_golden(
+        &github_stdout,
+        include_str!("golden/check_findings_github.txt"),
+        "tests/golden/check_findings_github.txt",
+    );
+
+    let sarif_written = fs::read_to_string(&sarif_file).unwrap();
+    let sarif_parsed: Value = serde_json::from_str(&sarif_written).expect("valid SARIF JSON");
+    assert_valid_sarif_2_1_0(&sarif_parsed);
+    assert_sarif_golden(
+        &sarif_written,
+        include_str!("golden/check_findings_sarif.sarif.json"),
+        "tests/golden/check_findings_sarif.sarif.json",
+    );
+
+    let markdown_written = fs::read_to_string(&markdown_file).unwrap();
+    assert_golden(
+        &markdown_written,
+        include_str!("golden/check_findings_markdown.md"),
+        "tests/golden/check_findings_markdown.md",
     );
 }
 
@@ -255,6 +483,100 @@ fn golden_check_outputs_clean_diff_for_human_markdown_and_json() {
         &String::from_utf8(json.stdout).unwrap(),
         include_str!("golden/check_clean_json.json"),
         "tests/golden/check_clean_json.json",
+    );
+
+    let sarif = run_diffvet(
+        &repo,
+        &xdg,
+        &["check", "--format", "sarif", "--fail-on", "info"],
+    );
+    assert_eq!(sarif.status.code(), Some(0));
+    let sarif_stdout = String::from_utf8(sarif.stdout).unwrap();
+    let sarif_parsed: Value = serde_json::from_str(&sarif_stdout).expect("valid SARIF JSON");
+    assert_valid_sarif_2_1_0(&sarif_parsed);
+    assert_eq!(
+        sarif_parsed["runs"][0]["results"].as_array().unwrap().len(),
+        0
+    );
+    assert_sarif_golden(
+        &sarif_stdout,
+        include_str!("golden/check_clean_sarif.sarif.json"),
+        "tests/golden/check_clean_sarif.sarif.json",
+    );
+
+    let github = run_diffvet(
+        &repo,
+        &xdg,
+        &["check", "--format", "github", "--fail-on", "info"],
+    );
+    assert_eq!(github.status.code(), Some(0));
+    assert_eq!(String::from_utf8(github.stdout).unwrap(), "");
+}
+
+#[test]
+fn check_sarif_and_github_handle_empty_diff_and_special_character_paths() {
+    let dir = TempDir::new("sarif-github-edge");
+    let xdg = dir.path().join("xdg");
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(&xdg).unwrap();
+    init_git_repo(&repo);
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/base.rs"), "fn ok() {}\n").unwrap();
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "initial"]);
+
+    // 1. Completely empty diff (no modified/untracked files)
+    let empty_sarif = run_diffvet(
+        &repo,
+        &xdg,
+        &["check", "--format", "sarif", "--fail-on", "info"],
+    );
+    assert_eq!(empty_sarif.status.code(), Some(0));
+    let parsed_empty: Value =
+        serde_json::from_slice(&empty_sarif.stdout).expect("valid empty-diff SARIF");
+    assert_valid_sarif_2_1_0(&parsed_empty);
+    assert_eq!(
+        parsed_empty["runs"][0]["results"].as_array().unwrap().len(),
+        0
+    );
+
+    let empty_github = run_diffvet(
+        &repo,
+        &xdg,
+        &["check", "--format", "github", "--fail-on", "info"],
+    );
+    assert_eq!(empty_github.status.code(), Some(0));
+    assert_eq!(String::from_utf8(empty_github.stdout).unwrap(), "");
+
+    // 2. Special characters in file path (spaces, comma, percent)
+    let special_dir = repo.join("src/dir with space");
+    fs::create_dir_all(&special_dir).unwrap();
+    fs::write(
+        special_dir.join("file,100%.rs"),
+        "fn work() {\n    // TODO: fix 100%, handle: edge\n}\n",
+    )
+    .unwrap();
+
+    let special_sarif = run_diffvet(&repo, &xdg, &["check", "--format", "sarif"]);
+    assert_eq!(special_sarif.status.code(), Some(0));
+    let parsed_special: Value =
+        serde_json::from_slice(&special_sarif.stdout).expect("valid SARIF for special path");
+    assert_valid_sarif_2_1_0(&parsed_special);
+    let results = parsed_special["runs"][0]["results"].as_array().unwrap();
+    assert_eq!(results.len(), 1);
+    assert_eq!(
+        results[0]["locations"][0]["physicalLocation"]["artifactLocation"]["uri"],
+        "src/dir%20with%20space/file%2C100%25.rs"
+    );
+
+    let special_github = run_diffvet(&repo, &xdg, &["check", "--format", "github"]);
+    assert_eq!(special_github.status.code(), Some(0));
+    let gh_out = String::from_utf8(special_github.stdout).unwrap();
+    assert!(
+        gh_out.starts_with(
+            "::warning file=src/dir with space/file%2C100%25.rs,line=2,title=[code.stub-or-sleep] "
+        ),
+        "unexpected github output: {gh_out}"
     );
 }
 
@@ -367,10 +689,10 @@ fn check_enforces_fail_on_thresholds_staged_ranges_config_overrides_and_exit_cod
     assert_eq!(bad_range.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&bad_range.stderr).contains("invalid commit range"));
 
-    // Unsupported SARIF format -> exit code 2:
-    let sarif = run_diffvet(&repo, &xdg, &["check", "--format", "sarif"]);
-    assert_eq!(sarif.status.code(), Some(2));
-    assert!(String::from_utf8_lossy(&sarif.stderr).contains("SARIF"));
+    // Invalid `--format` value -> exit code 2:
+    let bad_fmt = run_diffvet(&repo, &xdg, &["check", "--format", "bogus"]);
+    assert_eq!(bad_fmt.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad_fmt.stderr).contains("invalid value"));
 
     // Outside a git repository -> exit code 2:
     let non_repo = dir.path().join("not-a-repo");
@@ -378,6 +700,77 @@ fn check_enforces_fail_on_thresholds_staged_ranges_config_overrides_and_exit_cod
     let outside = run_diffvet(&non_repo, &xdg, &["check"]);
     assert_eq!(outside.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&outside.stderr).contains("not a git repository"));
+}
+
+#[test]
+fn check_sarif_and_github_honor_config_overrides_and_fail_on() {
+    let dir = TempDir::new("sarif-github-overrides");
+    let xdg = dir.path().join("xdg");
+    let repo = dir.path().join("repo");
+    fs::create_dir_all(&xdg).unwrap();
+    init_git_repo(&repo);
+    fs::create_dir_all(repo.join("src")).unwrap();
+
+    fs::write(repo.join("src/secret.rs"), "const EMPTY: &str = \"\";\n").unwrap();
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "initial"]);
+
+    fs::write(
+        repo.join("src/secret.rs"),
+        format!("const SECRET: &str = \"{SYNTHETIC_STRIPE_KEY}\";\n"),
+    )
+    .unwrap();
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "add secret"]);
+
+    fs::write(
+        repo.join(REPO_CONFIG_FILE_NAME),
+        "[rules]\n\"sec.env-or-secret\" = \"info\"\n",
+    )
+    .unwrap();
+
+    let sarif = run_diffvet(
+        &repo,
+        &xdg,
+        &[
+            "check",
+            "HEAD~1..HEAD",
+            "--format",
+            "sarif",
+            "--fail-on",
+            "error",
+        ],
+    );
+    assert_eq!(sarif.status.code(), Some(0));
+    let sarif_json: Value = serde_json::from_slice(&sarif.stdout).expect("valid SARIF JSON");
+    assert_valid_sarif_2_1_0(&sarif_json);
+    assert!(
+        sarif_json["runs"][0]["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r["ruleId"] == "sec.env-or-secret" && r["level"] == "note"),
+        "expected overridden sec.env-or-secret finding to have SARIF level `note`"
+    );
+
+    let github = run_diffvet(
+        &repo,
+        &xdg,
+        &[
+            "check",
+            "HEAD~1..HEAD",
+            "--format",
+            "github",
+            "--fail-on",
+            "error",
+        ],
+    );
+    assert_eq!(github.status.code(), Some(0));
+    let github_out = String::from_utf8(github.stdout).unwrap();
+    assert!(
+        github_out.contains("::notice file=src/secret.rs,line=1,title=[sec.env-or-secret]"),
+        "expected overridden sec.env-or-secret finding to emit ::notice, got: {github_out}"
+    );
 }
 
 #[test]

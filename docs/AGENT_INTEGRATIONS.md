@@ -55,7 +55,7 @@ diffvet check --format markdown --fail-on error
 | `--staged` | Analyzes staged changes only (`git diff --cached`). |
 | `<RANGE>` | Analyzes a git revision range (e.g., `origin/main...HEAD`). Mutually exclusive with `--staged` and `--since-last`. |
 | `--since-last` | Analyzes the delta since the latest saved review checkpoint and appends the Checkpoint Resolution checklist (`resolved`, `modified`, `unchanged`). |
-| `--format <fmt>` | `human` (default), `json` (structured schema v1 with `passed`, `budget`, `files`, `findings`, and optional `checkpoint_resolution`), or `markdown` (best for LLM agent consumption). `sarif` is reserved and planned for `v0.2.0` (currently exits `2`). |
+| `--format <fmt>` | `human` (default), `json` (structured schema v1 with `passed`, `budget`, `files`, `findings`, and optional `checkpoint_resolution`), `markdown` (best for LLM agent consumption), `sarif` (SARIF 2.1.0 JSON for GitHub Code Scanning), or `github` (GitHub Actions workflow annotation commands). |
 | `--fail-on <sev>` | Sets exit code `1` when any finding meets or exceeds `info`, `warn`, or `error`. Omit to always exit `0` when analysis succeeds. |
 
 **Exit Codes (for agent loops, hooks, and CI):**
