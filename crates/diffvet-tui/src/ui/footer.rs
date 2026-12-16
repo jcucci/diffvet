@@ -2,13 +2,14 @@
 
 use std::fmt::Write as _;
 
-use diffvet_core::ThemeToken;
+use diffvet_core::{EditorMode, ThemeToken};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::Paragraph;
 
+use crate::composer::ComposerMode;
 use crate::state::{ActiveOverlay, AppState, FocusPane};
 use crate::ui::{display_width, sanitize_display_text, truncate_path_left, truncate_right};
 
@@ -209,24 +210,7 @@ fn hints_for_overlay(state: &AppState) -> Vec<crate::keymap::FooterHint> {
 
     match state.overlay() {
         ActiveOverlay::Help { .. } => state.keymap().footer_hints(true),
-        ActiveOverlay::Comment => vec![
-            crate::keymap::FooterHint {
-                keys: "Enter/Ctrl+S".to_owned(),
-                label: "save",
-            },
-            crate::keymap::FooterHint {
-                keys: "Tab".to_owned(),
-                label: "scope",
-            },
-            crate::keymap::FooterHint {
-                keys: "Ctrl+J".to_owned(),
-                label: "newline",
-            },
-            crate::keymap::FooterHint {
-                keys: "Esc".to_owned(),
-                label: "cancel",
-            },
-        ],
+        ActiveOverlay::Comment => comment_footer_hints(state),
         ActiveOverlay::Round2Checklist { .. } => vec![
             crate::keymap::FooterHint {
                 keys: "j/k".to_owned(),
@@ -260,6 +244,49 @@ fn hints_for_overlay(state: &AppState) -> Vec<crate::keymap::FooterHint> {
             },
         ],
         ActiveOverlay::None => state.keymap().footer_hints(false),
+    }
+}
+
+fn comment_footer_hints(state: &AppState) -> Vec<crate::keymap::FooterHint> {
+    let Some(composer) = state.comment_composer() else {
+        return Vec::new();
+    };
+    let hint = |keys: &str, label: &'static str| crate::keymap::FooterHint {
+        keys: keys.to_owned(),
+        label,
+    };
+
+    match composer.editor_mode() {
+        EditorMode::Standard => vec![
+            hint("Enter/Ctrl+S", "save"),
+            hint("Ctrl+E", "$EDITOR"),
+            hint("Tab", "scope"),
+            hint("Ctrl+J", "newline"),
+            hint("Esc", "cancel"),
+        ],
+        EditorMode::Vim => match composer.mode() {
+            ComposerMode::Normal => vec![
+                hint("i/a", "insert"),
+                hint("v", "visual"),
+                hint("Ctrl+S/:wq", "save"),
+                hint("Ctrl+E", "$EDITOR"),
+                hint("q/Esc×2", "cancel"),
+            ],
+            ComposerMode::Insert => vec![
+                hint("Esc", "normal"),
+                hint("Ctrl+S/Ctrl+Enter", "save"),
+                hint("Ctrl+E", "$EDITOR"),
+                hint("Tab", "scope"),
+                hint("Ctrl+C", "cancel"),
+            ],
+            ComposerMode::Visual => vec![
+                hint("d/c/y", "operate"),
+                hint("Esc", "normal"),
+                hint("Ctrl+S", "save"),
+                hint("Ctrl+E", "$EDITOR"),
+                hint("Ctrl+C", "cancel"),
+            ],
+        },
     }
 }
 

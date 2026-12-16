@@ -19,6 +19,7 @@ use crossterm::terminal::{
 use ratatui::Terminal;
 use ratatui::backend::CrosstermBackend;
 
+use crate::editor_handoff::run_editor_handoff;
 use crate::state::{AppState, ReviewOutcome, ReviewSessionInput};
 use crate::ui;
 
@@ -87,6 +88,44 @@ impl TerminalGuard {
     pub fn terminal_mut(&mut self) -> &mut Terminal<CrosstermBackend<Stdout>> {
         &mut self.terminal
     }
+
+    /// Temporarily suspends raw mode and leaves the alternate screen while running `f` (such as
+    /// spawning an external `$VISUAL` / `$EDITOR` process), then cleanly re-enters raw mode and
+    /// the alternate screen and forces a full Ratatui redraw.
+    ///
+    /// If `f` panics while suspended, the terminal is already restored to normal mode and the
+    /// panic hook will not attempt a redundant restore. If re-entering raw mode or the alternate
+    /// screen fails, terminal state is restored cleanly before returning the [`io::Error`].
+    ///
+    /// # Errors
+    /// Returns [`io::Error`] if re-entering raw mode, re-entering the alternate screen, or
+    /// clearing the terminal buffer fails.
+    pub fn suspend_with<T, F>(&mut self, f: F) -> io::Result<T>
+    where
+        F: FnOnce() -> T,
+    {
+        suspend_cycle(restore_terminal_if_active, f, || {
+            self.resume_after_suspend()
+        })
+    }
+
+    fn resume_after_suspend(&mut self) -> io::Result<()> {
+        enable_raw_mode()?;
+        TERMINAL_ACTIVE.store(true, Ordering::SeqCst);
+
+        let mut stdout = io::stdout();
+        if let Err(err) = execute!(stdout, EnterAlternateScreen, Hide) {
+            restore_terminal_if_active();
+            return Err(err);
+        }
+
+        if let Err(err) = self.terminal.clear() {
+            restore_terminal_if_active();
+            return Err(err);
+        }
+
+        Ok(())
+    }
 }
 
 impl Drop for TerminalGuard {
@@ -104,6 +143,18 @@ fn install_panic_hook_once() {
             previous(panic_info);
         }));
     });
+}
+
+fn suspend_cycle<S, R, F, T>(suspend: S, f: F, resume: R) -> io::Result<T>
+where
+    S: FnOnce(),
+    F: FnOnce() -> T,
+    R: FnOnce() -> io::Result<()>,
+{
+    suspend();
+    let outcome = f();
+    resume()?;
+    Ok(outcome)
 }
 
 /// Idempotently restores raw mode, leaves the alternate screen, and reveals the terminal cursor
@@ -127,17 +178,14 @@ pub(crate) fn restore_terminal_if_active() {
 pub fn run_review(input: ReviewSessionInput) -> diffvet_core::Result<ReviewOutcome> {
     let mut guard = TerminalGuard::enter()?;
     let mut state = AppState::new(input);
-    run_event_loop(guard.terminal_mut(), &mut state)?;
+    run_event_loop(&mut guard, &mut state)?;
     // Explicitly restore the terminal before returning so downstream stdout/clipboard/hook
     // dispatch never writes into the alternate screen.
     drop(guard);
     Ok(state.into_outcome())
 }
 
-fn run_event_loop(
-    terminal: &mut Terminal<CrosstermBackend<Stdout>>,
-    state: &mut AppState,
-) -> io::Result<()> {
+fn run_event_loop(guard: &mut TerminalGuard, state: &mut AppState) -> io::Result<()> {
     let mut needs_redraw = true;
     let mut last_rendered_sec = state.elapsed().as_secs();
 
@@ -146,8 +194,16 @@ fn run_event_loop(
             break;
         }
 
+        if let Some(request) = state.take_pending_editor_handoff() {
+            let handoff_result = guard.suspend_with(|| run_editor_handoff(&request))?;
+            state.apply_editor_handoff_result(handoff_result);
+            needs_redraw = true;
+        }
+
         if needs_redraw {
-            terminal.draw(|frame| ui::render(frame, state))?;
+            guard
+                .terminal_mut()
+                .draw(|frame| ui::render(frame, state))?;
             last_rendered_sec = state.elapsed().as_secs();
             needs_redraw = false;
         }
@@ -201,7 +257,48 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use super::{ScopedRestore, TERMINAL_ACTIVE, restore_terminal_if_active};
+    use super::{ScopedRestore, TERMINAL_ACTIVE, restore_terminal_if_active, suspend_cycle};
+
+    #[test]
+    fn suspend_cycle_restores_before_editor_resumes_after_and_leaves_restored_on_panic() {
+        let active = Arc::new(AtomicBool::new(true));
+        let active_s = Arc::clone(&active);
+        let active_f = Arc::clone(&active);
+        let active_r = Arc::clone(&active);
+
+        let result = suspend_cycle(
+            move || active_s.store(false, Ordering::SeqCst),
+            move || {
+                // Terminal must be inactive (restored) while external editor runs.
+                assert!(!active_f.load(Ordering::SeqCst));
+                "editor-done"
+            },
+            move || {
+                active_r.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(result, "editor-done");
+        assert!(active.load(Ordering::SeqCst));
+
+        // If external callback panics while suspended, terminal stays cleanly restored (inactive).
+        let panic_active = Arc::new(AtomicBool::new(true));
+        let ps = Arc::clone(&panic_active);
+        let pr = Arc::clone(&panic_active);
+        let caught = panic::catch_unwind(move || {
+            let _ = suspend_cycle(
+                move || ps.store(false, Ordering::SeqCst),
+                || panic!("simulated editor panic"),
+                move || {
+                    pr.store(true, Ordering::SeqCst);
+                    Ok(())
+                },
+            );
+        });
+        assert!(caught.is_err());
+        assert!(!panic_active.load(Ordering::SeqCst));
+    }
 
     #[test]
     fn restore_terminal_is_idempotent_when_inactive() {
