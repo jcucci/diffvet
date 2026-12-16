@@ -1,0 +1,24 @@
+## Local Code Review Gate (`diffvet`)
+
+This repository uses [`diffvet`](https://github.com/jcucci/diffvet) as a local human-in-the-loop quality gate.
+
+### Before Handing Off Changes
+1. Run deterministic agent-smell checks before finishing a task:
+   ```bash
+   diffvet check --format markdown --fail-on error
+   ```
+2. If `diffvet check` exits `1`, fix every reported finding at its `path:Lstart-Lend` coordinate (do not silence smells by adding linter suppressions, weakening tests, or editing `.diffvet.toml` severities), then re-run until exit code `0`.
+3. Clean up unintended `warn` smells (debug print bursts, swallowed catches, unexpected lockfile changes) and invite the human reviewer to run `diffvet review`.
+4. Never invoke interactive `diffvet review` yourself—it launches a Ratatui TUI for the human reviewer.
+
+### Applying Human Review Feedback (Round 2)
+1. When asked to address review feedback, either read the pasted prompt or pull the latest saved gate prompt directly:
+   ```bash
+   diffvet prompt
+   ```
+2. For a `REQUEST_CHANGES` prompt, resolve every confirmed finding and reviewer comment, run the project's test/lint suite, and verify the round-2 delta against the saved checkpoint:
+   ```bash
+   diffvet check --since-last --format markdown --fail-on error
+   ```
+   Confirm previously flagged findings show `resolved` and commented locations show `modified`, then ask the human to run `diffvet review --since-last`.
+3. For an `APPROVE` prompt, follow the approved next-stage instructions (commit, branch sync, PR) while honoring repository branch protections.
