@@ -126,6 +126,10 @@ jobs:
               TARGET="x86_64-pc-windows-msvc"
               ARCHIVE="zip"
               ;;
+            Windows:ARM64)
+              TARGET="aarch64-pc-windows-msvc"
+              ARCHIVE="zip"
+              ;;
             *)
               echo "::error::Unsupported runner platform '${RUNNER_OS}/${RUNNER_ARCH}'."
               exit 2

@@ -34,9 +34,11 @@ The `build` job produces stripped release binaries (`[profile.release]` uses `lt
 | `x86_64-unknown-linux-gnu` | `ubuntu-22.04` | `diffvet-vX.Y.Z-x86_64-unknown-linux-gnu.tar.gz` |
 | `x86_64-unknown-linux-musl` | `ubuntu-22.04` (`musl-tools`) | `diffvet-vX.Y.Z-x86_64-unknown-linux-musl.tar.gz` |
 | `aarch64-unknown-linux-gnu` | `ubuntu-24.04-arm` | `diffvet-vX.Y.Z-aarch64-unknown-linux-gnu.tar.gz` |
-| `aarch64-apple-darwin` | `macos-latest` | `diffvet-vX.Y.Z-aarch64-apple-darwin.tar.gz` |
+| `aarch64-unknown-linux-musl` | `ubuntu-24.04-arm` (`musl-tools`) | `diffvet-vX.Y.Z-aarch64-unknown-linux-musl.tar.gz` |
 | `x86_64-apple-darwin` | `macos-latest` (cross) | `diffvet-vX.Y.Z-x86_64-apple-darwin.tar.gz` |
+| `aarch64-apple-darwin` | `macos-latest` | `diffvet-vX.Y.Z-aarch64-apple-darwin.tar.gz` |
 | `x86_64-pc-windows-msvc` | `windows-latest` | `diffvet-vX.Y.Z-x86_64-pc-windows-msvc.zip` |
+| `aarch64-pc-windows-msvc` | `windows-11-arm` | `diffvet-vX.Y.Z-aarch64-pc-windows-msvc.zip` |
 
 All archives are checksummed into `SHA256SUMS` and attached to the GitHub Release before `publish-crates` runs, so `cargo binstall diffvet` resolves pre-built binaries as soon as `diffvet` is published on `crates.io`.
 
@@ -109,7 +111,7 @@ git checkout -b chore/release-vX.Y.Z
    ```bash
    gh workflow run release.yml --ref main -f tag=vX.Y.Z
    ```
-   A `workflow_dispatch` run always executes in dry-run mode: it validates versions, packages crates, builds all 6 cross-platform binaries, generates and verifies `SHA256SUMS`, and uploads `release-bundle-vX.Y.Z` without creating a GitHub Release or publishing to `crates.io`.
+   A `workflow_dispatch` run always executes in dry-run mode: it validates versions, packages crates, builds all 8 cross-platform binaries, generates and verifies `SHA256SUMS`, and uploads `release-bundle-vX.Y.Z` without creating a GitHub Release or publishing to `crates.io`.
 
 ### 3. Tag and Publish
 
@@ -132,7 +134,7 @@ Once `.github/workflows/release.yml` finishes:
    ```bash
    gh release view vX.Y.Z
    ```
-   Confirm all 6 target archives plus `SHA256SUMS` are attached and the release notes rendered cleanly.
+   Confirm all 8 target archives plus `SHA256SUMS` are attached and the release notes rendered cleanly.
 2. **Verify `crates.io` publication:**
    Confirm `diffvet-langs`, `diffvet-core`, `diffvet-tui`, and `diffvet` are live at version `X.Y.Z`.
 3. **Verify user install paths:**

@@ -268,6 +268,10 @@ jobs:
             os: ubuntu-24.04-arm
             archive: tar.gz
             smoke_test: true
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-24.04-arm
+            archive: tar.gz
+            smoke_test: true
           - target: aarch64-apple-darwin
             os: macos-latest
             archive: tar.gz
@@ -278,6 +282,10 @@ jobs:
             smoke_test: false
           - target: x86_64-pc-windows-msvc
             os: windows-latest
+            archive: zip
+            smoke_test: true
+          - target: aarch64-pc-windows-msvc
+            os: windows-11-arm
             archive: zip
             smoke_test: true
     runs-on: ${{ matrix.os }}
@@ -298,7 +306,7 @@ jobs:
           key: release-${{ matrix.target }}
 
       - name: Install musl C toolchain
-        if: matrix.target == 'x86_64-unknown-linux-musl'
+        if: endsWith(matrix.target, '-linux-musl')
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends musl-tools
@@ -307,6 +315,7 @@ jobs:
         env:
           TARGET: ${{ matrix.target }}
           CC_x86_64_unknown_linux_musl: musl-gcc
+          CC_aarch64_unknown_linux_musl: musl-gcc
         run: cargo build --release --locked --target "${TARGET}" -p diffvet
         shell: bash
 
@@ -398,6 +407,11 @@ jobs:
             cd dist
             LC_ALL=C sha256sum diffvet-*.tar.gz diffvet-*.zip | sort -k2 > SHA256SUMS
             cat SHA256SUMS
+            ARCHIVE_COUNT="$(wc -l < SHA256SUMS | tr -d ' ')"
+            if [[ "${ARCHIVE_COUNT}" -ne 8 ]]; then
+              echo "::error::Expected 8 release archives in SHA256SUMS, found ${ARCHIVE_COUNT}."
+              exit 1
+            fi
             sha256sum -c SHA256SUMS
           )
 
