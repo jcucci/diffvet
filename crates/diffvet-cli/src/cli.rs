@@ -11,18 +11,28 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
     version,
     about = "Flow-first terminal code reviewer and deterministic agent-smell linter",
     long_about = None,
+    after_help = "Running `diffvet` with no subcommand defaults to `diffvet review`.",
     propagate_version = true
 )]
 pub struct Cli {
-    /// Subcommand to execute.
+    /// Subcommand to execute (defaults to `review` when omitted).
     #[command(subcommand)]
-    pub command: Command,
+    pub command: Option<Command>,
+}
+
+impl Cli {
+    /// Resolves the parsed subcommand, defaulting to [`Command::Review`] when omitted.
+    #[must_use]
+    pub fn into_command(self) -> Command {
+        self.command
+            .unwrap_or_else(|| Command::Review(ReviewArgs::default()))
+    }
 }
 
 /// Top-level `diffvet` subcommands.
 #[derive(Debug, Subcommand, PartialEq, Eq)]
 pub enum Command {
-    /// Launch interactive Ratatui review TUI.
+    /// Launch interactive Ratatui review TUI (default when no subcommand is given).
     Review(ReviewArgs),
     /// Run deterministic smell analysis headlessly (CI / agent self-check).
     Check(CheckArgs),
@@ -35,7 +45,7 @@ pub enum Command {
 }
 
 /// Arguments for `diffvet review`.
-#[derive(Debug, Args, PartialEq, Eq)]
+#[derive(Debug, Args, PartialEq, Eq, Default)]
 pub struct ReviewArgs {
     /// Optional git revision range to review (e.g. `origin/main...HEAD`).
     pub range: Option<String>,
@@ -156,7 +166,7 @@ pub struct InitArgs {
 mod tests {
     use std::path::PathBuf;
 
-    use clap::{CommandFactory, Parser};
+    use clap::{CommandFactory, Parser, error::ErrorKind};
 
     use super::{
         CheckArgs, CheckpointAction, CheckpointArgs, Cli, Command, InitArgs, OutputFormat,
@@ -169,40 +179,90 @@ mod tests {
     }
 
     #[test]
+    fn defaults_bare_invocation_to_review() {
+        let cli = Cli::try_parse_from(["diffvet"]).unwrap();
+        assert_eq!(cli.command, None);
+        assert_eq!(cli.into_command(), Command::Review(ReviewArgs::default()));
+        assert_eq!(
+            ReviewArgs::default(),
+            ReviewArgs {
+                range: None,
+                staged: false,
+                since_last: false,
+                output: None,
+            }
+        );
+    }
+
+    #[test]
+    fn preserves_help_version_and_rejects_unknown_flags() {
+        for flag in ["--help", "-h"] {
+            let err = Cli::try_parse_from(["diffvet", flag]).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::DisplayHelp);
+            let rendered = err.to_string();
+            assert!(
+                rendered.contains("defaults to `diffvet review`"),
+                "expected help text for `{flag}` to mention default review behavior, got:\n{rendered}"
+            );
+        }
+
+        for flag in ["--version", "-V"] {
+            let err = Cli::try_parse_from(["diffvet", flag]).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::DisplayVersion);
+        }
+
+        let unknown_flag = Cli::try_parse_from(["diffvet", "--unknown-flag"]).unwrap_err();
+        assert_eq!(unknown_flag.kind(), ErrorKind::UnknownArgument);
+
+        let unknown_subcommand = Cli::try_parse_from(["diffvet", "not-a-command"]).unwrap_err();
+        assert_eq!(unknown_subcommand.kind(), ErrorKind::InvalidSubcommand);
+    }
+
+    #[test]
     fn parses_review_subcommand() {
+        let bare_review = Cli::try_parse_from(["diffvet", "review"]).unwrap();
+        assert_eq!(
+            bare_review.command,
+            Some(Command::Review(ReviewArgs::default()))
+        );
+        assert_eq!(
+            bare_review.into_command(),
+            Command::Review(ReviewArgs::default())
+        );
+
         let range_cli =
             Cli::try_parse_from(["diffvet", "review", "main..HEAD", "--output", "stdout"]).unwrap();
 
         assert_eq!(
             range_cli.command,
-            Command::Review(ReviewArgs {
+            Some(Command::Review(ReviewArgs {
                 range: Some("main..HEAD".to_owned()),
                 staged: false,
                 since_last: false,
                 output: Some("stdout".to_owned()),
-            })
+            }))
         );
 
         let staged_cli = Cli::try_parse_from(["diffvet", "review", "--staged"]).unwrap();
         assert_eq!(
             staged_cli.command,
-            Command::Review(ReviewArgs {
+            Some(Command::Review(ReviewArgs {
                 range: None,
                 staged: true,
                 since_last: false,
                 output: None,
-            })
+            }))
         );
 
         let since_last_cli = Cli::try_parse_from(["diffvet", "review", "--since-last"]).unwrap();
         assert_eq!(
             since_last_cli.command,
-            Command::Review(ReviewArgs {
+            Some(Command::Review(ReviewArgs {
                 range: None,
                 staged: false,
                 since_last: true,
                 output: None,
-            })
+            }))
         );
     }
 
@@ -231,7 +291,7 @@ mod tests {
 
         assert_eq!(
             cli.command,
-            Command::Check(CheckArgs {
+            Some(Command::Check(CheckArgs {
                 range: None,
                 staged: true,
                 since_last: false,
@@ -239,13 +299,13 @@ mod tests {
                 sarif_out: None,
                 markdown_out: None,
                 fail_on: Some(SeverityThreshold::Error),
-            })
+            }))
         );
 
         let since_last = Cli::try_parse_from(["diffvet", "check", "--since-last"]).unwrap();
         assert_eq!(
             since_last.command,
-            Command::Check(CheckArgs {
+            Some(Command::Check(CheckArgs {
                 range: None,
                 staged: false,
                 since_last: true,
@@ -253,13 +313,13 @@ mod tests {
                 sarif_out: None,
                 markdown_out: None,
                 fail_on: None,
-            })
+            }))
         );
 
         let sarif = Cli::try_parse_from(["diffvet", "check", "--format", "sarif"]).unwrap();
         assert_eq!(
             sarif.command,
-            Command::Check(CheckArgs {
+            Some(Command::Check(CheckArgs {
                 range: None,
                 staged: false,
                 since_last: false,
@@ -267,7 +327,7 @@ mod tests {
                 sarif_out: None,
                 markdown_out: None,
                 fail_on: None,
-            })
+            }))
         );
 
         let github = Cli::try_parse_from([
@@ -286,7 +346,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             github.command,
-            Command::Check(CheckArgs {
+            Some(Command::Check(CheckArgs {
                 range: Some("origin/main...HEAD".to_owned()),
                 staged: false,
                 since_last: false,
@@ -294,23 +354,23 @@ mod tests {
                 sarif_out: Some(PathBuf::from("out/diffvet.sarif")),
                 markdown_out: Some(PathBuf::from("out/summary.md")),
                 fail_on: Some(SeverityThreshold::Warn),
-            })
+            }))
         );
     }
 
     #[test]
     fn parses_prompt_checkpoint_and_init_subcommands() {
         let prompt = Cli::try_parse_from(["diffvet", "prompt"]).unwrap();
-        assert_eq!(prompt.command, Command::Prompt(PromptArgs::default()));
+        assert_eq!(prompt.command, Some(Command::Prompt(PromptArgs::default())));
 
         let prompt_copy = Cli::try_parse_from(["diffvet", "prompt", "--copy"]).unwrap();
         assert_eq!(
             prompt_copy.command,
-            Command::Prompt(PromptArgs {
+            Some(Command::Prompt(PromptArgs {
                 copy: true,
                 output: None,
                 run_hook: false,
-            })
+            }))
         );
 
         let prompt_file =
@@ -318,11 +378,11 @@ mod tests {
                 .unwrap();
         assert_eq!(
             prompt_file.command,
-            Command::Prompt(PromptArgs {
+            Some(Command::Prompt(PromptArgs {
                 copy: false,
                 output: Some("file:out.md".to_owned()),
                 run_hook: true,
-            })
+            }))
         );
 
         assert!(
@@ -332,23 +392,26 @@ mod tests {
         let list = Cli::try_parse_from(["diffvet", "checkpoint", "list"]).unwrap();
         assert_eq!(
             list.command,
-            Command::Checkpoint(CheckpointArgs {
+            Some(Command::Checkpoint(CheckpointArgs {
                 action: CheckpointAction::List,
-            })
+            }))
         );
 
         let clear = Cli::try_parse_from(["diffvet", "checkpoint", "clear"]).unwrap();
         assert_eq!(
             clear.command,
-            Command::Checkpoint(CheckpointArgs {
+            Some(Command::Checkpoint(CheckpointArgs {
                 action: CheckpointAction::Clear,
-            })
+            }))
         );
 
         let init = Cli::try_parse_from(["diffvet", "init"]).unwrap();
-        assert_eq!(init.command, Command::Init(InitArgs { force: false }));
+        assert_eq!(init.command, Some(Command::Init(InitArgs { force: false })));
 
         let init_force = Cli::try_parse_from(["diffvet", "init", "--force"]).unwrap();
-        assert_eq!(init_force.command, Command::Init(InitArgs { force: true }));
+        assert_eq!(
+            init_force.command,
+            Some(Command::Init(InitArgs { force: true }))
+        );
     }
 }

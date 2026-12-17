@@ -106,9 +106,10 @@ fn review_loads_working_tree_staged_range_and_since_last_then_reports_non_tty_cl
     run_git(&repo, &["add", "lib.rs"]);
     fs::write(repo.join("lib.rs"), "pub fn v() -> i32 { 4 }\n").unwrap();
 
-    // All four review source modes parse config + diff cleanly and exit cleanly with code 2
-    // reporting TTY requirement when invoked non-interactively (piped stdin/stdout).
+    // Bare `diffvet` and all four review source modes parse config + diff cleanly and exit cleanly
+    // with code 2 reporting TTY requirement when invoked non-interactively (piped stdin/stdout).
     for args in [
+        &[][..],
         &["review"][..],
         &["review", "--staged"][..],
         &["review", "HEAD~1..HEAD"][..],
@@ -129,12 +130,50 @@ fn review_loads_working_tree_staged_range_and_since_last_then_reports_non_tty_cl
         );
     }
 
-    // Outside a git repository, `diffvet review` reports git repo error before attempting TTY.
-    let non_git_out = run_diffvet(&non_git, &xdg, &["review"]);
-    assert_eq!(non_git_out.status.code(), Some(2));
+    // Outside a git repository, bare `diffvet` and `diffvet review` both report a git repo error
+    // before attempting TTY initialization.
+    for args in [&[][..], &["review"][..]] {
+        let non_git_out = run_diffvet(&non_git, &xdg, args);
+        assert_eq!(non_git_out.status.code(), Some(2), "args={args:?}");
+        assert!(
+            String::from_utf8_lossy(&non_git_out.stderr).contains("not a git repository"),
+            "args={args:?} stderr: {}",
+            String::from_utf8_lossy(&non_git_out.stderr)
+        );
+    }
+}
+
+#[test]
+fn help_version_and_unknown_flag_behavior_preserved() {
+    let tmp = TempDir::new("help-version");
+    let xdg = tmp.path().join("xdg");
+    fs::create_dir_all(&xdg).unwrap();
+
+    for flag in ["--help", "-h"] {
+        let out = run_diffvet(tmp.path(), &xdg, &[flag]);
+        assert_eq!(out.status.code(), Some(0), "flag={flag}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.contains("defaults to `diffvet review`"),
+            "expected `{flag}` output to mention default review behavior, got:\n{stdout}"
+        );
+    }
+
+    for flag in ["--version", "-V"] {
+        let out = run_diffvet(tmp.path(), &xdg, &[flag]);
+        assert_eq!(out.status.code(), Some(0), "flag={flag}");
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(
+            stdout.starts_with(&format!("diffvet {}", env!("CARGO_PKG_VERSION"))),
+            "unexpected `{flag}` output: {stdout}"
+        );
+    }
+
+    let unknown = run_diffvet(tmp.path(), &xdg, &["--unknown-flag"]);
+    assert_eq!(unknown.status.code(), Some(2));
     assert!(
-        String::from_utf8_lossy(&non_git_out.stderr).contains("not a git repository"),
+        String::from_utf8_lossy(&unknown.stderr).contains("--unknown-flag"),
         "stderr: {}",
-        String::from_utf8_lossy(&non_git_out.stderr)
+        String::from_utf8_lossy(&unknown.stderr)
     );
 }

@@ -13,8 +13,29 @@ AI coding agents make writing code cheap, shifting the real bottleneck to **revi
 `diffvet` combines three pieces in one fast binary + reusable Rust library:
 
 1. **Deterministic Agent-Smell Linter (`diffvet check`):** Local, sub-second diff + Tree-sitter AST analysis across C#, TypeScript/JS, Rust, Go, and Python—usable locally by agents/humans or in CI.
-2. **Flow-First Review TUI (`diffvet review`):** A Ratatui terminal interface built for Inbox-Zero momentum—risk-ordered hunks, one-keystroke bulk collapsing of mechanical noise (version bumps, lockfiles, formatting), inline smell triage, and round-2 checkpoint diffs.
+2. **Flow-First Review TUI (`diffvet` / `diffvet review`):** A Ratatui terminal interface built for Inbox-Zero momentum—risk-ordered hunks, one-keystroke bulk collapsing of mechanical noise (version bumps, lockfiles, formatting), inline smell triage, and round-2 checkpoint diffs.
 3. **Closed-Loop AIDLC Gate:** Outputs either one clean, `file:line`-anchored **Agent Feedback Prompt** (combining confirmed smells + your review notes) or a configurable **Proceed Prompt** to trigger the next step in your local workflow (commit, PR, etc.).
+
+## Quick Usage
+
+```bash
+# Launch the interactive review TUI against your working tree (defaults to `diffvet review`)
+diffvet
+
+# Review staged changes, a commit range, or only changes since the last checkpoint
+diffvet review --staged
+diffvet review origin/main...HEAD
+diffvet review --since-last
+
+# Run headless deterministic smell analysis (locally or in CI)
+diffvet check
+diffvet check --staged --fail-on warn
+
+# Print or copy the last compiled AIDLC gate prompt, manage checkpoints, or scaffold `.diffvet.toml`
+diffvet prompt
+diffvet checkpoint list
+diffvet init
+```
 
 ## Installation
 
