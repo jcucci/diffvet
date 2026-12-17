@@ -22,7 +22,7 @@ use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::text::Span;
 use ratatui::widgets::{Block, BorderType};
 
-use crate::state::{ActiveOverlay, AppState, FocusPane};
+use crate::state::{ActiveOverlay, AppState, FocusPane, SIDEBAR_MIN_DIFF_WIDTH, sidebar_pane_gap};
 
 /// Converts a configured [`BorderStyle`] into the corresponding Ratatui [`BorderType`].
 #[must_use]
@@ -79,23 +79,32 @@ pub fn render(frame: &mut Frame<'_>, state: &mut AppState) {
         round2::render_banner(frame, banner_area, state);
     }
 
-    let sidebar_width = compute_sidebar_width(body_area.width);
-    if sidebar_width == 0 {
-        // Ultra-narrow terminal fallback: dedicate full width to the focused pane.
-        match state.focus() {
-            FocusPane::Sidebar => sidebar::render(frame, body_area, state),
-            FocusPane::Diff => diff_pane::render(frame, body_area, state),
+    state.set_layout_body_width(body_area.width);
+
+    if state.show_sidebar() {
+        let sidebar_width = state.effective_sidebar_width(body_area.width);
+        if sidebar_width == 0 {
+            // Ultra-narrow terminal fallback: dedicate full width to the focused pane.
+            match state.focus() {
+                FocusPane::Sidebar => sidebar::render(frame, body_area, state),
+                FocusPane::Diff => diff_pane::render(frame, body_area, state),
+            }
+        } else {
+            let pane_gap = sidebar_pane_gap(body_area.width);
+            let body = Layout::default()
+                .direction(Direction::Horizontal)
+                .spacing(pane_gap)
+                .constraints([
+                    Constraint::Length(sidebar_width),
+                    Constraint::Min(SIDEBAR_MIN_DIFF_WIDTH),
+                ])
+                .split(body_area);
+
+            sidebar::render(frame, body[0], state);
+            diff_pane::render(frame, body[1], state);
         }
     } else {
-        let pane_gap = if body_area.width >= 85 { 2 } else { 1 };
-        let body = Layout::default()
-            .direction(Direction::Horizontal)
-            .spacing(pane_gap)
-            .constraints([Constraint::Length(sidebar_width), Constraint::Min(20)])
-            .split(body_area);
-
-        sidebar::render(frame, body[0], state);
-        diff_pane::render(frame, body[1], state);
+        diff_pane::render(frame, body_area, state);
     }
 
     footer::render(frame, footer_area, state);
@@ -107,19 +116,6 @@ pub fn render(frame: &mut Frame<'_>, state: &mut AppState) {
         ActiveOverlay::Round2Checklist { .. } => round2::render_overlay(frame, area, state),
         ActiveOverlay::GateVerdict => verdict_modal::render(frame, area, state),
     }
-}
-
-/// Computes a responsive sidebar width that works crisply at `80` columns (`24` cols)
-/// and caps comfortably at `36` columns on wide monitors.
-#[must_use]
-fn compute_sidebar_width(total_width: u16) -> u16 {
-    if total_width < 46 {
-        return 0;
-    }
-    let proportional = total_width.saturating_mul(30) / 100;
-    proportional
-        .clamp(22, 36)
-        .min(total_width.saturating_sub(24))
 }
 
 /// Returns the terminal cell display width of `text` using Ratatui's Unicode width calculation.

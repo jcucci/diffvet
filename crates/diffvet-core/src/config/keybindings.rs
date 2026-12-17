@@ -75,6 +75,12 @@ pub enum KeyAction {
     DismissSmell,
     /// Toggle visibility of the Mechanical lane (`m`).
     ToggleMechanical,
+    /// Toggle visibility of the file sidebar pane (`s`).
+    ToggleSidebar,
+    /// Widen the file sidebar pane (`>`).
+    SidebarGrow,
+    /// Narrow the file sidebar pane (`<`).
+    SidebarShrink,
     /// Cycle diff pane line-number gutter mode (`#`).
     ToggleLineNumbers,
     /// Expand surrounding diff/AST context (`e`).
@@ -122,6 +128,9 @@ impl KeyAction {
         Self::KeepSmell,
         Self::DismissSmell,
         Self::ToggleMechanical,
+        Self::ToggleSidebar,
+        Self::SidebarGrow,
+        Self::SidebarShrink,
         Self::ToggleLineNumbers,
         Self::ExpandContext,
         Self::GateVerdict,
@@ -165,6 +174,9 @@ impl KeyAction {
             Self::KeepSmell => "keep_smell",
             Self::DismissSmell => "dismiss_smell",
             Self::ToggleMechanical => "toggle_mechanical",
+            Self::ToggleSidebar => "toggle_sidebar",
+            Self::SidebarGrow => "sidebar_grow",
+            Self::SidebarShrink => "sidebar_shrink",
             Self::ToggleLineNumbers => "toggle_line_numbers",
             Self::ExpandContext => "expand_context",
             Self::GateVerdict => "gate_verdict",
@@ -209,6 +221,9 @@ impl KeyAction {
             Self::KeepSmell => "f",
             Self::DismissSmell => "d",
             Self::ToggleMechanical => "m",
+            Self::ToggleSidebar => "s",
+            Self::SidebarGrow => ">",
+            Self::SidebarShrink => "<",
             Self::ToggleLineNumbers => "#",
             Self::ExpandContext => "e",
             Self::GateVerdict => "v",
@@ -255,6 +270,9 @@ impl FromStr for KeyAction {
             "keep_smell" => Ok(Self::KeepSmell),
             "dismiss_smell" => Ok(Self::DismissSmell),
             "toggle_mechanical" => Ok(Self::ToggleMechanical),
+            "toggle_sidebar" => Ok(Self::ToggleSidebar),
+            "sidebar_grow" => Ok(Self::SidebarGrow),
+            "sidebar_shrink" => Ok(Self::SidebarShrink),
             "toggle_line_numbers" => Ok(Self::ToggleLineNumbers),
             "expand_context" => Ok(Self::ExpandContext),
             "gate_verdict" => Ok(Self::GateVerdict),
@@ -855,7 +873,22 @@ mod tests {
         assert_eq!(config.get(KeyAction::FocusDiff).to_string(), "ctrl+l");
         assert_eq!(config.get(KeyAction::SearchBackward).to_string(), "\\");
         assert_eq!(config.get(KeyAction::NextUnreviewed).to_string(), "space");
+        assert_eq!(config.get(KeyAction::ToggleSidebar).to_string(), "s");
+        assert_eq!(config.get(KeyAction::SidebarGrow).to_string(), ">");
+        assert_eq!(config.get(KeyAction::SidebarShrink).to_string(), "<");
         assert_eq!(config.get(KeyAction::ToggleLineNumbers).to_string(), "#");
+        assert_eq!(
+            "toggle_sidebar".parse::<KeyAction>(),
+            Ok(KeyAction::ToggleSidebar)
+        );
+        assert_eq!(
+            "sidebar_grow".parse::<KeyAction>(),
+            Ok(KeyAction::SidebarGrow)
+        );
+        assert_eq!(
+            "sidebar_shrink".parse::<KeyAction>(),
+            Ok(KeyAction::SidebarShrink)
+        );
         assert_eq!(
             "toggle_line_numbers".parse::<KeyAction>(),
             Ok(KeyAction::ToggleLineNumbers)

@@ -280,6 +280,9 @@ impl Keymap {
                 KeyAction::ToggleMechanical,
                 "Toggle Mechanical lane visibility",
             ),
+            (KeyAction::ToggleSidebar, "Toggle file sidebar visibility"),
+            (KeyAction::SidebarGrow, "Widen file sidebar pane"),
+            (KeyAction::SidebarShrink, "Narrow file sidebar pane"),
             (
                 KeyAction::ToggleLineNumbers,
                 "Cycle line-number gutter mode",
@@ -498,6 +501,10 @@ impl Keymap {
         hints.push(FooterHint {
             keys: self.binding_label(KeyAction::GateVerdict),
             label: "verdict",
+        });
+        hints.push(FooterHint {
+            keys: self.binding_label(KeyAction::ToggleSidebar),
+            label: "sidebar",
         });
 
         hints
@@ -1246,5 +1253,82 @@ next_unreviewed = "enter"
         let mut release = KeyEvent::new(CrosstermKeyCode::Char('q'), CrosstermModifiers::NONE);
         release.kind = KeyEventKind::Release;
         assert_eq!(key_event_to_stroke(release), None);
+    }
+
+    #[test]
+    fn dispatches_sidebar_toggle_and_counted_resize_actions_and_exposes_help_entries() {
+        let keymap = Keymap::default();
+        let mut dispatcher = KeyDispatcher::new();
+
+        // Default `s` -> ToggleSidebar.
+        assert_eq!(
+            dispatcher.feed(KeyStroke::char('s'), &keymap),
+            DispatchOutcome::Action {
+                action: KeyAction::ToggleSidebar,
+                count: None,
+            }
+        );
+
+        // Shifted Crossterm `>` / `<` normalize cleanly and honor numeric count prefixes (`5>`, `3<`).
+        let grow_stroke = key_event_to_stroke(KeyEvent::new(
+            CrosstermKeyCode::Char('>'),
+            CrosstermModifiers::SHIFT,
+        ))
+        .expect("shifted `>` should normalize");
+        assert_eq!(grow_stroke, KeyStroke::char('>'));
+        assert_eq!(
+            dispatcher.feed(KeyStroke::char('5'), &keymap),
+            DispatchOutcome::Pending
+        );
+        assert_eq!(
+            dispatcher.feed(grow_stroke, &keymap),
+            DispatchOutcome::Action {
+                action: KeyAction::SidebarGrow,
+                count: Some(5),
+            }
+        );
+
+        let shrink_stroke = key_event_to_stroke(KeyEvent::new(
+            CrosstermKeyCode::Char('<'),
+            CrosstermModifiers::SHIFT,
+        ))
+        .expect("shifted `<` should normalize");
+        assert_eq!(shrink_stroke, KeyStroke::char('<'));
+        assert_eq!(
+            dispatcher.feed(KeyStroke::char('3'), &keymap),
+            DispatchOutcome::Pending
+        );
+        assert_eq!(
+            dispatcher.feed(shrink_stroke, &keymap),
+            DispatchOutcome::Action {
+                action: KeyAction::SidebarShrink,
+                count: Some(3),
+            }
+        );
+
+        // Help overlay exposes all three sidebar actions under "View & Session".
+        let help_groups = keymap.help_groups();
+        let session = help_groups
+            .iter()
+            .find(|g| g.title == "View & Session")
+            .expect("View & Session help group");
+        assert!(
+            session
+                .entries
+                .iter()
+                .any(|e| e.action == Some(KeyAction::ToggleSidebar) && e.binding == "s")
+        );
+        assert!(
+            session
+                .entries
+                .iter()
+                .any(|e| e.action == Some(KeyAction::SidebarGrow) && e.binding == ">")
+        );
+        assert!(
+            session
+                .entries
+                .iter()
+                .any(|e| e.action == Some(KeyAction::SidebarShrink) && e.binding == "<")
+        );
     }
 }
