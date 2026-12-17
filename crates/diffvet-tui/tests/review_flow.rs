@@ -1425,3 +1425,462 @@ fn regression_hidden_mechanical_lane_is_never_entered_by_approve_advance() {
         mech_hidden.status_message()
     );
 }
+
+const WORKER_BEFORE: &str = concat!(
+    "use std::fmt;\n",
+    "use std::collections::HashMap;\n",
+    "\n",
+    "fn pad_a() -> i32 { 1 }\n",
+    "fn pad_b() -> i32 { 2 }\n",
+    "fn pad_c() -> i32 { 3 }\n",
+    "fn pad_d() -> i32 { 4 }\n",
+    "fn pad_e() -> i32 { 5 }\n",
+    "\n",
+    "fn compute_one(x: i32) -> i32 {\n",
+    "    x + 1\n",
+    "}\n",
+    "\n",
+    "fn pad_f() -> i32 { 6 }\n",
+    "fn pad_g() -> i32 { 7 }\n",
+    "fn pad_h() -> i32 { 8 }\n",
+    "fn pad_i() -> i32 { 9 }\n",
+    "fn pad_j() -> i32 { 10 }\n",
+    "\n",
+    "fn format_only(a: i32, b: i32) -> i32 {\n",
+    "    a+b\n",
+    "}\n",
+    "\n",
+    "fn pad_k() -> i32 { 11 }\n",
+    "fn pad_l() -> i32 { 12 }\n",
+    "fn pad_m() -> i32 { 13 }\n",
+    "fn pad_n() -> i32 { 14 }\n",
+    "fn pad_o() -> i32 { 15 }\n",
+    "\n",
+    "fn flagged_step(v: i32) -> i32 {\n",
+    "    v\n",
+    "}\n",
+    "\n",
+    "fn pad_p() -> i32 { 16 }\n",
+    "fn pad_q() -> i32 { 17 }\n",
+    "fn pad_r() -> i32 { 18 }\n",
+    "fn pad_s() -> i32 { 19 }\n",
+    "fn pad_t() -> i32 { 20 }\n",
+    "\n",
+    "fn final_step(v: i32) -> i32 {\n",
+    "    v\n",
+    "}\n",
+);
+
+const WORKER_AFTER: &str = concat!(
+    "use std::collections::HashMap;\n",
+    "use std::fmt;\n",
+    "\n",
+    "fn pad_a() -> i32 { 1 }\n",
+    "fn pad_b() -> i32 { 2 }\n",
+    "fn pad_c() -> i32 { 3 }\n",
+    "fn pad_d() -> i32 { 4 }\n",
+    "fn pad_e() -> i32 { 5 }\n",
+    "\n",
+    "fn compute_one(x: i32) -> i32 {\n",
+    "    let out = x + 10;\n",
+    "    out\n",
+    "}\n",
+    "\n",
+    "fn pad_f() -> i32 { 6 }\n",
+    "fn pad_g() -> i32 { 7 }\n",
+    "fn pad_h() -> i32 { 8 }\n",
+    "fn pad_i() -> i32 { 9 }\n",
+    "fn pad_j() -> i32 { 10 }\n",
+    "\n",
+    "fn format_only(a: i32, b: i32) -> i32 {\n",
+    "    a + b\n",
+    "}\n",
+    "\n",
+    "fn pad_k() -> i32 { 11 }\n",
+    "fn pad_l() -> i32 { 12 }\n",
+    "fn pad_m() -> i32 { 13 }\n",
+    "fn pad_n() -> i32 { 14 }\n",
+    "fn pad_o() -> i32 { 15 }\n",
+    "\n",
+    "fn flagged_step(v: i32) -> i32 {\n",
+    "    todo!(\"implement step\");\n",
+    "    v\n",
+    "}\n",
+    "\n",
+    "fn pad_p() -> i32 { 16 }\n",
+    "fn pad_q() -> i32 { 17 }\n",
+    "fn pad_r() -> i32 { 18 }\n",
+    "fn pad_s() -> i32 { 19 }\n",
+    "fn pad_t() -> i32 { 20 }\n",
+    "\n",
+    "fn final_step(v: i32) -> i32 {\n",
+    "    let res = v * 2;\n",
+    "    res\n",
+    "}\n",
+);
+
+const WORKER_PATCH: &str = concat!(
+    "diff --git a/src/worker.rs b/src/worker.rs\n",
+    "index 1111111..2222222 100644\n",
+    "--- a/src/worker.rs\n",
+    "+++ b/src/worker.rs\n",
+    "@@ -1,3 +1,3 @@\n",
+    "-use std::fmt;\n",
+    " use std::collections::HashMap;\n",
+    "+use std::fmt;\n",
+    " \n",
+    "@@ -10,3 +10,4 @@ fn compute_one()\n",
+    " fn compute_one(x: i32) -> i32 {\n",
+    "-    x + 1\n",
+    "+    let out = x + 10;\n",
+    "+    out\n",
+    " }\n",
+    "@@ -20,3 +21,3 @@ fn format_only()\n",
+    " fn format_only(a: i32, b: i32) -> i32 {\n",
+    "-    a+b\n",
+    "+    a + b\n",
+    " }\n",
+    "@@ -30,3 +31,4 @@ fn flagged_step()\n",
+    " fn flagged_step(v: i32) -> i32 {\n",
+    "-    v\n",
+    "+    todo!(\"implement step\");\n",
+    "+    v\n",
+    " }\n",
+    "@@ -40,3 +42,4 @@ fn final_step()\n",
+    " fn final_step(v: i32) -> i32 {\n",
+    "-    v\n",
+    "+    let res = v * 2;\n",
+    "+    res\n",
+    " }\n",
+    "diff --git a/src/next.rs b/src/next.rs\n",
+    "index 3333333..4444444 100644\n",
+    "--- a/src/next.rs\n",
+    "+++ b/src/next.rs\n",
+    "@@ -1,3 +1,3 @@ fn next_fn()\n",
+    " fn next_fn(v: i32) -> i32 {\n",
+    "-    v\n",
+    "+    v + 1\n",
+    " }\n",
+    "diff --git a/Cargo.toml b/Cargo.toml\n",
+    "index 5555555..6666666 100644\n",
+    "--- a/Cargo.toml\n",
+    "+++ b/Cargo.toml\n",
+    "@@ -1,4 +1,4 @@\n",
+    " [package]\n",
+    " name = \"demo\"\n",
+    "-version = \"0.1.0\"\n",
+    "+version = \"0.2.0\"\n",
+    " edition = \"2024\"\n",
+);
+
+const IDENTICAL_HUNKS_SOURCE: &str = concat!(
+    "fn helper_top() -> i32 {\n",
+    "    let v = 1;\n",
+    "    v + 1\n",
+    "}\n",
+    "fn pad1() {}\n",
+    "fn pad2() {}\n",
+    "fn pad3() {}\n",
+    "fn pad4() {}\n",
+    "fn helper_mid() -> i32 {\n",
+    "    let v = 1;\n",
+    "    v + 1\n",
+    "}\n",
+    "fn pad5() {}\n",
+    "fn pad6() {}\n",
+    "fn pad7() {}\n",
+    "fn pad8() {}\n",
+    "fn helper_collapsed() -> i32 {\n",
+    "    let v = 1;\n",
+    "    v + 1\n",
+    "}\n",
+    "fn pad9() {}\n",
+    "fn pad10() {}\n",
+    "fn pad11() {}\n",
+    "fn pad12() {}\n",
+    "fn helper_tail() -> i32 {\n",
+    "    todo!(\"finish tail\");\n",
+    "    1\n",
+    "}\n",
+);
+
+const IDENTICAL_HUNKS_PATCH: &str = concat!(
+    "diff --git a/src/same.rs b/src/same.rs\n",
+    "--- a/src/same.rs\n",
+    "+++ b/src/same.rs\n",
+    "@@ -1,4 +1,4 @@ fn helper_top()\n",
+    " fn helper_top() -> i32 {\n",
+    "     let v = 1;\n",
+    "-    v\n",
+    "+    v + 1\n",
+    " }\n",
+    "@@ -9,4 +9,4 @@ fn helper_mid()\n",
+    " fn helper_mid() -> i32 {\n",
+    "     let v = 1;\n",
+    "-    v\n",
+    "+    v + 1\n",
+    " }\n",
+    "@@ -17,4 +17,4 @@ fn helper_collapsed()\n",
+    " fn helper_collapsed() -> i32 {\n",
+    "     let v = 1;\n",
+    "-    v\n",
+    "+    v + 1\n",
+    " }\n",
+    "@@ -25,3 +25,4 @@ fn helper_tail()\n",
+    " fn helper_tail() -> i32 {\n",
+    "+    todo!(\"finish tail\");\n",
+    "     1\n",
+    " }\n",
+    "diff --git a/src/second.rs b/src/second.rs\n",
+    "--- a/src/second.rs\n",
+    "+++ b/src/second.rs\n",
+    "@@ -1,3 +1,3 @@ fn second()\n",
+    " fn second(x: i32) -> i32 {\n",
+    "-    x\n",
+    "+    x + 1\n",
+    " }\n",
+);
+
+#[test]
+fn regression_issue_48_mixed_mechanical_hunks_advance_sequentially_with_show_mechanical_toggled() {
+    let mut files = parse_unified_diff(WORKER_PATCH.as_bytes()).unwrap();
+    files[0].set_contents(
+        Some(WORKER_BEFORE.as_bytes().to_vec()),
+        Some(WORKER_AFTER.as_bytes().to_vec()),
+    );
+    let diff = DiffSet::new("working tree", None, files);
+    let config = Config::default();
+    let report = RuleEngine::with_all_defaults().analyze_report(&diff, &config);
+
+    let worker_idx = report
+        .files
+        .iter()
+        .position(|f| f.path == Path::new("src/worker.rs"))
+        .unwrap();
+    let lanes: Vec<_> = report.files[worker_idx]
+        .hunks
+        .iter()
+        .map(|h| h.lane)
+        .collect();
+    // Confirm Tree-sitter AST analysis classifies hunks 0 (import-only) and 2 (formatting-only)
+    // as Mechanical inside a Flagged file.
+    assert_eq!(
+        lanes,
+        vec![
+            diffvet_core::ReviewLane::Mechanical,
+            diffvet_core::ReviewLane::CoreLogic,
+            diffvet_core::ReviewLane::Mechanical,
+            diffvet_core::ReviewLane::Flagged,
+            diffvet_core::ReviewLane::CoreLogic,
+        ]
+    );
+
+    // 1. `show_mechanical = true`: advances 0 -> 1 -> 2 -> 3 -> 4 -> next.rs -> Cargo.toml.
+    let mut shown = AppState::new(ReviewSessionInput::new(
+        diff.clone(),
+        report.clone(),
+        config.clone(),
+    ));
+    for expected in 0..4usize {
+        shown.handle_key_stroke(KeyStroke::char('a'));
+        assert_eq!(
+            shown.selected_file_analysis().unwrap().path,
+            Path::new("src/worker.rs")
+        );
+        assert_eq!(shown.diff_view().active_hunk_index(), Some(expected + 1));
+    }
+    shown.handle_key_stroke(KeyStroke::char('a'));
+    assert_eq!(
+        shown.file_progress(&shown.report().files[worker_idx]),
+        (5, 5)
+    );
+    assert_eq!(
+        shown.selected_file_analysis().unwrap().path,
+        Path::new("src/next.rs")
+    );
+    shown.handle_key_stroke(KeyStroke::char('a'));
+    assert_eq!(
+        shown.selected_file_analysis().unwrap().path,
+        Path::new("Cargo.toml")
+    );
+    shown.handle_key_stroke(KeyStroke::char('a'));
+    assert_eq!(shown.remaining_unreviewed_hunks(), 0);
+
+    // 2. `show_mechanical = false` (`m`): hides `Cargo.toml` in sidebar while keeping
+    // `src/worker.rs` and all 5 rendered hunks visible and sequentially approved with zero skips.
+    let mut hidden = AppState::new(ReviewSessionInput::new(diff, report, config));
+    hidden.handle_key_stroke(KeyStroke::char('m'));
+    assert!(!hidden.show_mechanical());
+    assert_eq!(hidden.diff_view().hunk_header_rows.len(), 5);
+    assert_eq!(hidden.diff_view().active_hunk_index(), Some(0));
+
+    for expected in 0..4usize {
+        let hunk_id = hidden.report().files[worker_idx].hunks[expected]
+            .hunk_id
+            .clone();
+        hidden.handle_key_stroke(KeyStroke::char('a'));
+        assert_eq!(hidden.hunk_state(&hunk_id), HunkReviewState::Approved);
+        assert!(hidden.is_hunk_collapsed(&hunk_id));
+        assert_eq!(
+            hidden.selected_file_analysis().unwrap().path,
+            Path::new("src/worker.rs")
+        );
+        assert_eq!(hidden.diff_view().active_hunk_index(), Some(expected + 1));
+    }
+
+    hidden.handle_key_stroke(KeyStroke::char('a'));
+    assert_eq!(
+        hidden.file_progress(&hidden.report().files[worker_idx]),
+        (5, 5)
+    );
+    assert_eq!(
+        hidden.selected_file_analysis().unwrap().path,
+        Path::new("src/next.rs")
+    );
+    let screen = buffer_to_text(&render_to_buffer(&mut hidden, 110, 28));
+    assert!(screen.contains("✓"), "screen:\n{screen}");
+    assert!(screen.contains("Unreviewed: 2/7"), "screen:\n{screen}");
+
+    hidden.handle_key_stroke(KeyStroke::char('a'));
+    assert_eq!(hidden.remaining_unreviewed_hunks(), 1);
+    assert_ne!(
+        hidden.selected_file_analysis().unwrap().lane,
+        diffvet_core::ReviewLane::Mechanical
+    );
+    assert!(
+        hidden
+            .status_message()
+            .is_some_and(|msg| msg.contains("1 mechanical hidden")),
+        "unexpected status: {:?}",
+        hidden.status_message()
+    );
+}
+
+#[test]
+fn regression_issue_48_out_of_order_approval_context_expansion_and_identical_hunks_never_abandon_file()
+ {
+    let mut files = parse_unified_diff(IDENTICAL_HUNKS_PATCH.as_bytes()).unwrap();
+    files[0].set_contents(None, Some(IDENTICAL_HUNKS_SOURCE.as_bytes().to_vec()));
+    // Identical-body hunks at distinct line numbers must have distinct HunkIds.
+    assert_ne!(files[0].hunks[0].id, files[0].hunks[1].id);
+    assert_ne!(files[0].hunks[1].id, files[0].hunks[2].id);
+
+    let diff = DiffSet::new("working tree", None, files);
+    let config = Config::default();
+    let report = RuleEngine::with_all_defaults().analyze_report(&diff, &config);
+    let mut state = AppState::new(ReviewSessionInput::new(diff, report, config));
+
+    let same_idx = state
+        .report()
+        .files
+        .iter()
+        .position(|f| f.path == Path::new("src/same.rs"))
+        .unwrap();
+    assert_eq!(state.selected_file_index(), Some(same_idx));
+
+    // Expand context (`e`) on hunk 0, add an inline comment on hunk 1, and fold unreviewed hunk 2.
+    state.handle_key_stroke(KeyStroke::char('e'));
+    state.handle_key_stroke(KeyStroke::char('n')); // hunk 1
+    assert_eq!(state.diff_view().active_hunk_index(), Some(1));
+    state.handle_key_stroke(KeyStroke::char('c'));
+    type_text(&mut state, "Check helper_mid");
+    state.handle_key_stroke(ctrl('s'));
+
+    state.handle_key_stroke(KeyStroke::char('n')); // hunk 2
+    assert_eq!(state.diff_view().active_hunk_index(), Some(2));
+    state.handle_key_stroke(key(KeyCode::Enter)); // fold unreviewed hunk 2
+
+    // Jump to last hunk (hunk 3) and approve it with `a`: must wrap back to hunk 0 in
+    // `src/same.rs` rather than jumping early to `src/second.rs`.
+    state.handle_key_stroke(KeyStroke::char('n')); // hunk 3
+    assert_eq!(state.diff_view().active_hunk_index(), Some(3));
+    state.handle_key_stroke(KeyStroke::char('a'));
+    assert_eq!(
+        state.selected_file_analysis().unwrap().path,
+        Path::new("src/same.rs")
+    );
+    assert_eq!(state.diff_view().active_hunk_index(), Some(0));
+
+    // Move onto an ExpandedContext row inside hunk 0 and approve: skips commented hunk 1 -> hunk 2.
+    let exp_row = state
+        .diff_view()
+        .rows
+        .iter()
+        .position(|r| matches!(r, DiffRow::ExpandedContext { hunk_index: 0, .. }))
+        .expect("hunk 0 should have expanded context rows");
+    state.diff_view_mut().jump_to_row(exp_row);
+    assert_eq!(state.diff_view().active_hunk_index(), Some(0));
+    state.handle_key_stroke(KeyStroke::char('a'));
+    assert_eq!(
+        state.selected_file_analysis().unwrap().path,
+        Path::new("src/same.rs")
+    );
+    assert_eq!(state.diff_view().active_hunk_index(), Some(2));
+
+    // Approving folded hunk 2 completes all 4 hunks of `src/same.rs` and advances to `src/second.rs`.
+    state.handle_key_stroke(KeyStroke::char('a'));
+    assert_eq!(state.file_progress(&state.report().files[same_idx]), (4, 4));
+    assert_eq!(
+        state.selected_file_analysis().unwrap().path,
+        Path::new("src/second.rs")
+    );
+    assert_eq!(state.diff_view().active_hunk_index(), Some(0));
+
+    let screen = buffer_to_text(&render_to_buffer(&mut state, 110, 28));
+    assert!(screen.contains("Unreviewed: 1/5"), "screen:\n{screen}");
+    assert!(screen.contains("src/second.rs"), "screen:\n{screen}");
+}
+
+#[test]
+fn regression_issue_48_key_repeat_does_not_skip_hunks_on_approve_while_scrolling_repeats() {
+    use crossterm::event::{
+        KeyCode as CrosstermKeyCode, KeyEvent, KeyEventKind, KeyModifiers as CrosstermModifiers,
+    };
+
+    let files = parse_unified_diff(mixed_lane_hunks_patch().as_bytes()).unwrap();
+    let diff = DiffSet::new("working tree", None, files);
+    let config = Config::default();
+    let report = RuleEngine::with_all_defaults().analyze_report(&diff, &config);
+    let mut state = AppState::new(ReviewSessionInput::new(diff, report, config));
+
+    let h0 = state.report().files[0].hunks[0].hunk_id.clone();
+    let h1 = state.report().files[0].hunks[1].hunk_id.clone();
+
+    // Simulated brief key hold on `a`: Press -> Repeat -> Repeat -> Release.
+    state.handle_key_event(KeyEvent::new_with_kind(
+        CrosstermKeyCode::Char('a'),
+        CrosstermModifiers::NONE,
+        KeyEventKind::Press,
+    ));
+    for _ in 0..3 {
+        state.handle_key_event(KeyEvent::new_with_kind(
+            CrosstermKeyCode::Char('a'),
+            CrosstermModifiers::NONE,
+            KeyEventKind::Repeat,
+        ));
+    }
+    state.handle_key_event(KeyEvent::new_with_kind(
+        CrosstermKeyCode::Char('a'),
+        CrosstermModifiers::NONE,
+        KeyEventKind::Release,
+    ));
+
+    // Only hunk 0 is approved; hunk 1 stays active and unreviewed in both state and rendered UI.
+    assert_eq!(state.hunk_state(&h0), HunkReviewState::Approved);
+    assert_eq!(state.hunk_state(&h1), HunkReviewState::Unreviewed);
+    assert_eq!(state.diff_view().active_hunk_index(), Some(1));
+    assert_eq!(state.remaining_unreviewed_hunks(), 4);
+
+    let screen = buffer_to_text(&render_to_buffer(&mut state, 110, 28));
+    assert!(screen.contains("Unreviewed: 4/5"), "screen:\n{screen}");
+    assert!(screen.contains("step_one"), "screen:\n{screen}");
+
+    // Key repeat on `j` still scrolls smoothly down the hunk.
+    let before_cursor = state.diff_view().cursor;
+    state.handle_key_event(KeyEvent::new_with_kind(
+        CrosstermKeyCode::Char('j'),
+        CrosstermModifiers::NONE,
+        KeyEventKind::Repeat,
+    ));
+    assert_eq!(state.diff_view().cursor, before_cursor + 1);
+}

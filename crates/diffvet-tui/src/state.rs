@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use crossterm::event::KeyEvent;
+use crossterm::event::{KeyEvent, KeyEventKind};
 use diffvet_core::{
     AnalysisReport, CheckpointResolution, CommentAnchor, Config, DiffLineKind, DiffScopeSummary,
     DiffSet, FileAnalysis, FileDiff, FileStatus, Finding, GateVerdict, Hunk, HunkId, KeyAction,
@@ -712,9 +712,9 @@ impl DiffViewState {
         }
         let max_idx = self.rows.len().saturating_sub(1);
         self.cursor = row_idx.min(max_idx);
-        let max_scroll = self.rows.len().saturating_sub(self.viewport_height);
-        if self.cursor < self.scroll_offset
-            || self.cursor >= self.scroll_offset.saturating_add(self.viewport_height)
+        let vh = self.viewport_height.max(1);
+        let max_scroll = self.rows.len().saturating_sub(vh);
+        if self.cursor < self.scroll_offset || self.cursor >= self.scroll_offset.saturating_add(vh)
         {
             self.scroll_offset = self.cursor.saturating_sub(1).min(max_scroll);
         } else {
@@ -777,6 +777,7 @@ pub struct AppState {
     theme: ResolvedTheme,
     keymap: Keymap,
     dispatcher: KeyDispatcher,
+    suppress_repeat_stroke: Option<KeyStroke>,
     checkpoint_resolution: Option<CheckpointResolution>,
     focus: FocusPane,
     show_sidebar: bool,
@@ -835,6 +836,7 @@ impl AppState {
             theme,
             keymap,
             dispatcher: KeyDispatcher::new(),
+            suppress_repeat_stroke: None,
             checkpoint_resolution: input.checkpoint_resolution,
             focus: FocusPane::Diff,
             show_sidebar,
@@ -1405,9 +1407,14 @@ impl AppState {
     }
 
     /// Handles a raw Crossterm [`KeyEvent`].
+    ///
+    /// Ignores key-release events and suppresses OS/terminal key-repeat events on discrete
+    /// triage/state-mutating actions (such as `a` approve hunk and `A` bulk approve) while
+    /// preserving smooth key repeat for scrolling, navigation, and text editing.
     pub fn handle_key_event(&mut self, event: KeyEvent) {
+        let is_repeat = event.kind == KeyEventKind::Repeat;
         if let Some(stroke) = key_event_to_stroke(event) {
-            self.handle_key_stroke(stroke);
+            self.handle_key_stroke_with_repeat_at(stroke, is_repeat, Instant::now());
         }
     }
 
@@ -1419,6 +1426,19 @@ impl AppState {
 
     /// Handles a normalized [`KeyStroke`] at explicit timestamp `now` (deterministic for tests).
     pub fn handle_key_stroke_at(&mut self, stroke: KeyStroke, now: Instant) {
+        self.handle_key_stroke_with_repeat_at(stroke, false, now);
+    }
+
+    fn handle_key_stroke_with_repeat_at(
+        &mut self,
+        stroke: KeyStroke,
+        is_repeat: bool,
+        now: Instant,
+    ) {
+        if !is_repeat {
+            self.suppress_repeat_stroke = None;
+        }
+
         // `Ctrl+C` (without Alt/Shift) cancels inside the comment composer without killing the
         // session, and terminates cleanly everywhere else regardless of overlay or bindings.
         if stroke.modifiers.ctrl
@@ -1427,20 +1447,24 @@ impl AppState {
             && stroke.code == KeyCode::Char('c')
             && self.overlay != ActiveOverlay::Comment
         {
-            self.should_quit = true;
+            if !is_repeat {
+                self.should_quit = true;
+            }
             return;
         }
 
         match self.overlay {
-            ActiveOverlay::Help { .. } => self.handle_help_overlay_stroke(stroke, now),
+            ActiveOverlay::Help { .. } => self.handle_help_overlay_stroke(stroke, is_repeat, now),
             ActiveOverlay::Comment => self.handle_comment_overlay_stroke(stroke),
-            ActiveOverlay::Round2Checklist { .. } => self.handle_round2_overlay_stroke(stroke),
-            ActiveOverlay::GateVerdict => self.handle_gate_verdict_stroke(stroke),
+            ActiveOverlay::Round2Checklist { .. } => {
+                self.handle_round2_overlay_stroke(stroke, is_repeat);
+            }
+            ActiveOverlay::GateVerdict => self.handle_gate_verdict_stroke(stroke, is_repeat),
             ActiveOverlay::None => {
                 if self.search.is_editing() {
                     self.handle_search_input_stroke(stroke);
                 } else {
-                    self.handle_main_stroke_at(stroke, now);
+                    self.handle_main_stroke_at(stroke, is_repeat, now);
                 }
             }
         }
@@ -1458,14 +1482,52 @@ impl AppState {
         self.dispatcher.expire_if_timed_out(now)
     }
 
-    fn handle_help_overlay_stroke(&mut self, stroke: KeyStroke, now: Instant) {
+    fn handle_help_overlay_stroke(&mut self, stroke: KeyStroke, is_repeat: bool, now: Instant) {
+        if is_repeat {
+            if self.suppress_repeat_stroke == Some(stroke) {
+                return;
+            }
+            let _ = self.dispatcher.expire_if_timed_out(now);
+            if self.dispatcher.has_pending() {
+                return;
+            }
+            if let Some(action) = self.keymap.exact_match(&[stroke]) {
+                match action {
+                    KeyAction::LineDown => self.scroll_help_by(1, true),
+                    KeyAction::LineUp => self.scroll_help_by(1, false),
+                    KeyAction::HalfPageDown => self.scroll_help_by(6, true),
+                    KeyAction::HalfPageUp => self.scroll_help_by(6, false),
+                    KeyAction::PageDown => self.scroll_help_by(12, true),
+                    KeyAction::PageUp => self.scroll_help_by(12, false),
+                    _ => {}
+                }
+                return;
+            }
+            if !self.keymap.has_prefix(&[stroke]) && stroke.modifiers.is_empty() {
+                match stroke.code {
+                    KeyCode::Down => self.scroll_help_by(1, true),
+                    KeyCode::Up => self.scroll_help_by(1, false),
+                    KeyCode::PageDown => self.scroll_help_by(12, true),
+                    KeyCode::PageUp => self.scroll_help_by(12, false),
+                    _ => {}
+                }
+            }
+            return;
+        }
+
         if stroke.code == KeyCode::Esc && stroke.modifiers.is_empty() {
             self.dispatcher.clear();
             self.overlay = ActiveOverlay::None;
             return;
         }
 
-        match self.dispatcher.feed_at(stroke, &self.keymap, now) {
+        let had_pending_chord = self.dispatcher.has_pending_chord();
+        let outcome = self.dispatcher.feed_at(stroke, &self.keymap, now);
+        if had_pending_chord && !self.dispatcher.has_pending_chord() {
+            self.suppress_repeat_stroke = Some(stroke);
+        }
+
+        match outcome {
             DispatchOutcome::Pending | DispatchOutcome::Cancelled => {}
             DispatchOutcome::Action { action, count } => {
                 let n = count.unwrap_or(1).max(1);
@@ -1667,13 +1729,13 @@ impl AppState {
         }
     }
 
-    fn handle_round2_overlay_stroke(&mut self, stroke: KeyStroke) {
+    fn handle_round2_overlay_stroke(&mut self, stroke: KeyStroke, is_repeat: bool) {
         let total = self.round2_item_count();
         if !stroke.modifiers.is_empty() {
             return;
         }
         match stroke.code {
-            KeyCode::Esc | KeyCode::Char('r' | 'q') => {
+            KeyCode::Esc | KeyCode::Char('r' | 'q') if !is_repeat => {
                 self.overlay = ActiveOverlay::None;
             }
             KeyCode::Char('j') | KeyCode::Down => {
@@ -1688,13 +1750,13 @@ impl AppState {
                     *selected = selected.saturating_sub(1);
                 }
             }
-            KeyCode::Char('g') | KeyCode::Home => {
+            KeyCode::Char('g') | KeyCode::Home if !is_repeat => {
                 if let ActiveOverlay::Round2Checklist { scroll, selected } = &mut self.overlay {
                     *scroll = 0;
                     *selected = 0;
                 }
             }
-            KeyCode::Char('G') | KeyCode::End => {
+            KeyCode::Char('G') | KeyCode::End if !is_repeat => {
                 if let ActiveOverlay::Round2Checklist { selected, .. } = &mut self.overlay {
                     *selected = total.saturating_sub(1);
                 }
@@ -1711,7 +1773,7 @@ impl AppState {
                     *selected = selected.saturating_sub(8);
                 }
             }
-            KeyCode::Enter => {
+            KeyCode::Enter if !is_repeat => {
                 if let ActiveOverlay::Round2Checklist { selected, .. } = self.overlay {
                     self.jump_to_round2_item(selected);
                 }
@@ -1721,9 +1783,12 @@ impl AppState {
         }
     }
 
-    fn handle_gate_verdict_stroke(&mut self, stroke: KeyStroke) {
+    fn handle_gate_verdict_stroke(&mut self, stroke: KeyStroke, is_repeat: bool) {
         // Close on `Esc` or `q` (unmodified) or the user's configured `GateVerdict` key.
-        if stroke.modifiers.is_empty() && matches!(stroke.code, KeyCode::Esc | KeyCode::Char('q')) {
+        if !is_repeat
+            && stroke.modifiers.is_empty()
+            && matches!(stroke.code, KeyCode::Esc | KeyCode::Char('q'))
+        {
             self.gate_verdict = None;
             self.overlay = ActiveOverlay::None;
             return;
@@ -1752,17 +1817,19 @@ impl AppState {
             | KeyCode::BackTab
             | KeyCode::Left
             | KeyCode::Right
-            | KeyCode::Char('h' | 'l') => {
+            | KeyCode::Char('h' | 'l')
+                if !is_repeat =>
+            {
                 if let Some(gv) = self.gate_verdict.as_mut() {
                     gv.toggle();
                 }
             }
-            KeyCode::Char('1') => {
+            KeyCode::Char('1') if !is_repeat => {
                 if let Some(gv) = self.gate_verdict.as_mut() {
                     gv.select(GateVerdict::RequestChanges);
                 }
             }
-            KeyCode::Char('2') => {
+            KeyCode::Char('2') if !is_repeat => {
                 if let Some(gv) = self.gate_verdict.as_mut() {
                     gv.select(GateVerdict::Approve);
                 }
@@ -1771,9 +1838,11 @@ impl AppState {
             KeyCode::Char('k') | KeyCode::Up => self.scroll_verdict_preview(1, false),
             KeyCode::PageDown => self.scroll_verdict_preview(10, true),
             KeyCode::PageUp => self.scroll_verdict_preview(10, false),
-            KeyCode::Home | KeyCode::Char('g') => self.set_verdict_preview_scroll(0),
-            KeyCode::End | KeyCode::Char('G') => self.set_verdict_preview_scroll(usize::MAX / 2),
-            KeyCode::Enter => {
+            KeyCode::Home | KeyCode::Char('g') if !is_repeat => self.set_verdict_preview_scroll(0),
+            KeyCode::End | KeyCode::Char('G') if !is_repeat => {
+                self.set_verdict_preview_scroll(usize::MAX / 2);
+            }
+            KeyCode::Enter if !is_repeat => {
                 if let Some(gv) = self.gate_verdict.take() {
                     let submission = gv.into_submission();
                     self.outcome = Some(ReviewOutcome::Submitted(Box::new(submission)));
@@ -1783,7 +1852,8 @@ impl AppState {
             }
             _ => {
                 // Also allow closing via the configured `GateVerdict` single-key binding (e.g. `v`).
-                if self.keymap.exact_match(&[stroke]) == Some(KeyAction::GateVerdict) {
+                if !is_repeat && self.keymap.exact_match(&[stroke]) == Some(KeyAction::GateVerdict)
+                {
                     self.gate_verdict = None;
                     self.overlay = ActiveOverlay::None;
                 }
@@ -1926,8 +1996,35 @@ impl AppState {
         }
     }
 
-    fn handle_main_stroke_at(&mut self, stroke: KeyStroke, now: Instant) {
-        match self.dispatcher.feed_at(stroke, &self.keymap, now) {
+    fn handle_main_stroke_at(&mut self, stroke: KeyStroke, is_repeat: bool, now: Instant) {
+        if is_repeat {
+            if self.suppress_repeat_stroke == Some(stroke) {
+                return;
+            }
+            let _ = self.dispatcher.expire_if_timed_out(now);
+            if self.dispatcher.has_pending() {
+                return;
+            }
+            if let Some(action) = self.keymap.exact_match(&[stroke]) {
+                if action_allows_repeat(action) {
+                    self.status_message = None;
+                    self.apply_action_with_count(action, None);
+                }
+                return;
+            }
+            if !self.keymap.has_prefix(&[stroke]) && is_repeatable_builtin_stroke(stroke) {
+                self.handle_builtin_unmatched(stroke, None);
+            }
+            return;
+        }
+
+        let had_pending_chord = self.dispatcher.has_pending_chord();
+        let outcome = self.dispatcher.feed_at(stroke, &self.keymap, now);
+        if had_pending_chord && !self.dispatcher.has_pending_chord() {
+            self.suppress_repeat_stroke = Some(stroke);
+        }
+
+        match outcome {
             DispatchOutcome::Pending => {}
             DispatchOutcome::Cancelled => {
                 self.status_message = None;
@@ -3280,10 +3377,11 @@ impl AppState {
             let Some(file) = self.report.files.get(analysis_idx) else {
                 continue;
             };
+            // Every hunk of a visible file is rendered in the diff pane and counted in
+            // `file_progress`, so include all unreviewed hunks regardless of per-hunk lane.
+            // (`show_mechanical == false` already hides `ReviewLane::Mechanical` files via
+            // `visible_files`.)
             for hunk in &file.hunks {
-                if !self.show_mechanical && hunk.lane == ReviewLane::Mechanical {
-                    continue;
-                }
                 if self.hunk_state(&hunk.hunk_id) == HunkReviewState::Unreviewed {
                     candidates.push((file_rank, analysis_idx, hunk.hunk_index));
                 }
@@ -3320,15 +3418,31 @@ impl AppState {
                 {
                     (pos + (step_count % len)) % len
                 } else {
-                    // Advance to the next unreviewed hunk after `(cur_file, cur_hunk)` in
-                    // sidebar file order + source hunk order, wrapping only at the end.
+                    // Finish every remaining visible unreviewed hunk in `cur_file` before
+                    // crossing to the next visible file in sidebar order:
+                    // 1. Next unreviewed hunk after `cur_hunk` in `cur_file`
+                    // 2. Earliest remaining unreviewed hunk earlier in `cur_file`
+                    // 3. First unreviewed hunk in a later visible file in sidebar order
+                    // 4. Wrap to the top of the visible unreviewed queue
                     let base = visible_files
                         .iter()
                         .position(|&idx| idx == cur_file)
                         .and_then(|cur_rank| {
-                            candidates.iter().position(|&(cand_rank, _, h_idx)| {
-                                cand_rank > cur_rank || (cand_rank == cur_rank && h_idx > cur_hunk)
-                            })
+                            candidates
+                                .iter()
+                                .position(|&(cand_rank, _, h_idx)| {
+                                    cand_rank == cur_rank && h_idx > cur_hunk
+                                })
+                                .or_else(|| {
+                                    candidates
+                                        .iter()
+                                        .position(|&(cand_rank, _, _)| cand_rank == cur_rank)
+                                })
+                                .or_else(|| {
+                                    candidates
+                                        .iter()
+                                        .position(|&(cand_rank, _, _)| cand_rank > cur_rank)
+                                })
                         })
                         .unwrap_or(0);
                     (base + ((step_count - 1) % len)) % len
@@ -3443,6 +3557,68 @@ impl AppState {
 
         self.sidebar_scroll = self.sidebar_scroll.min(max_scroll);
     }
+}
+
+/// Returns `true` when `action` is a repeatable navigation/scroll/resize motion rather than a
+/// discrete triage, toggle, or session-control action.
+const fn action_allows_repeat(action: KeyAction) -> bool {
+    match action {
+        KeyAction::LineDown
+        | KeyAction::LineUp
+        | KeyAction::ScrollLeft
+        | KeyAction::ScrollRight
+        | KeyAction::HalfPageDown
+        | KeyAction::HalfPageUp
+        | KeyAction::PageDown
+        | KeyAction::PageUp
+        | KeyAction::NextHunk
+        | KeyAction::PrevHunk
+        | KeyAction::NextFile
+        | KeyAction::PrevFile
+        | KeyAction::SearchNext
+        | KeyAction::SearchPrev
+        | KeyAction::NextUnreviewed
+        | KeyAction::SidebarGrow
+        | KeyAction::SidebarShrink => true,
+        KeyAction::ScrollLineStart
+        | KeyAction::ScrollLineEnd
+        | KeyAction::Top
+        | KeyAction::Bottom
+        | KeyAction::CenterView
+        | KeyAction::TopView
+        | KeyAction::BottomView
+        | KeyAction::FocusSidebar
+        | KeyAction::FocusDiff
+        | KeyAction::Search
+        | KeyAction::SearchBackward
+        | KeyAction::ApproveHunk
+        | KeyAction::ApproveGroup
+        | KeyAction::Comment
+        | KeyAction::KeepSmell
+        | KeyAction::DismissSmell
+        | KeyAction::ToggleMechanical
+        | KeyAction::ToggleSidebar
+        | KeyAction::ToggleLineNumbers
+        | KeyAction::ExpandContext
+        | KeyAction::GateVerdict
+        | KeyAction::Help
+        | KeyAction::Quit => false,
+    }
+}
+
+/// Returns `true` for built-in unmatched navigation aliases that should continue repeating when held.
+const fn is_repeatable_builtin_stroke(stroke: KeyStroke) -> bool {
+    stroke.modifiers.is_empty()
+        && matches!(
+            stroke.code,
+            KeyCode::Up
+                | KeyCode::Down
+                | KeyCode::Left
+                | KeyCode::Right
+                | KeyCode::PageUp
+                | KeyCode::PageDown
+                | KeyCode::Char('p')
+        )
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -4085,8 +4261,10 @@ mod tests {
             ]
         );
 
-        // Hiding Mechanical (`m`) omits Mechanical files AND Mechanical hunks while keeping
-        // the remaining mixed-lane hunks strictly in source hunk order (not jumping to hunk 3).
+        // Hiding Mechanical (`m`) omits Mechanical *files* (`Cargo.toml`) while keeping every
+        // rendered hunk inside visible non-mechanical files (`src/mixed.rs`, including hunk 2)
+        // in strict sequential source hunk order so diff rendering, `file_progress`, and the
+        // unreviewed queue stay 100% consistent.
         state.handle_key_stroke(KeyStroke::char('m'));
         assert!(!state.show_mechanical());
         let visible_no_mech = state.visible_file_indices();
@@ -4100,11 +4278,208 @@ mod tests {
             vec![
                 (mixed_idx, 0),
                 (mixed_idx, 1),
+                (mixed_idx, 2),
                 (mixed_idx, 3),
                 (mixed_idx, 4),
                 (other_idx, 0),
             ]
         );
+    }
+
+    #[test]
+    fn approving_last_hunk_wraps_to_earlier_unreviewed_hunks_in_same_file_before_next_file() {
+        let files = parse_unified_diff(mixed_lane_multi_file_patch().as_bytes()).unwrap();
+        let diff = DiffSet::new("working tree", None, files);
+        let config = Config::default();
+        let report = RuleEngine::with_all_defaults().analyze_report(&diff, &config);
+        let mut state = AppState::new(ReviewSessionInput::new(diff, report, config));
+
+        let mixed_idx = state
+            .report()
+            .files
+            .iter()
+            .position(|f| f.path == Path::new("src/mixed.rs"))
+            .unwrap();
+        let other_idx = state
+            .report()
+            .files
+            .iter()
+            .position(|f| f.path == Path::new("src/other.rs"))
+            .unwrap();
+        assert_eq!(state.selected_file_index(), Some(mixed_idx));
+
+        // Jump straight to hunk 3 (leaving hunks 0, 1, 2 unreviewed) and approve hunk 3 -> lands on hunk 4.
+        let hunk3_row = state.diff_view().hunk_header_rows[3];
+        state.diff_view_mut().jump_to_row(hunk3_row);
+        state.approve_current_hunk_and_advance();
+        assert_eq!(state.selected_file_index(), Some(mixed_idx));
+        assert_eq!(state.diff_view().active_hunk_index(), Some(4));
+
+        // Approving last hunk 4 must wrap back to hunk 0 in `src/mixed.rs`, NOT abandon hunks 0..=2
+        // by jumping early to `src/other.rs`.
+        state.approve_current_hunk_and_advance();
+        assert_eq!(state.selected_file_index(), Some(mixed_idx));
+        assert_eq!(state.diff_view().active_hunk_index(), Some(0));
+
+        // Remaining earlier hunks advance sequentially 0 -> 1 -> 2, and only then advance to `src/other.rs`.
+        state.approve_current_hunk_and_advance();
+        assert_eq!(state.selected_file_index(), Some(mixed_idx));
+        assert_eq!(state.diff_view().active_hunk_index(), Some(1));
+
+        state.approve_current_hunk_and_advance();
+        assert_eq!(state.selected_file_index(), Some(mixed_idx));
+        assert_eq!(state.diff_view().active_hunk_index(), Some(2));
+
+        state.approve_current_hunk_and_advance();
+        assert_eq!(
+            state.file_progress(&state.report().files[mixed_idx]),
+            (5, 5)
+        );
+        assert_eq!(state.selected_file_index(), Some(other_idx));
+        assert_eq!(state.diff_view().active_hunk_index(), Some(0));
+    }
+
+    #[test]
+    fn key_repeat_suppresses_discrete_actions_while_preserving_scroll_repeat() {
+        use crossterm::event::{
+            KeyCode as CrosstermKeyCode, KeyEvent, KeyEventKind, KeyModifiers as CrosstermModifiers,
+        };
+
+        let files = parse_unified_diff(mixed_lane_multi_file_patch().as_bytes()).unwrap();
+        let diff = DiffSet::new("working tree", None, files);
+        let config = Config::default();
+        let report = RuleEngine::with_all_defaults().analyze_report(&diff, &config);
+        let mut state = AppState::new(ReviewSessionInput::new(diff, report, config));
+
+        let mixed_idx = state.selected_file_index().unwrap();
+        let hunk0 = state.report().files[mixed_idx].hunks[0].hunk_id.clone();
+        let hunk1 = state.report().files[mixed_idx].hunks[1].hunk_id.clone();
+
+        // Physical Press of `a` approves hunk 0 and advances to hunk 1.
+        let press_a = KeyEvent::new_with_kind(
+            CrosstermKeyCode::Char('a'),
+            CrosstermModifiers::NONE,
+            KeyEventKind::Press,
+        );
+        state.handle_key_event(press_a);
+        assert_eq!(state.hunk_state(&hunk0), HunkReviewState::Approved);
+        assert_eq!(state.hunk_state(&hunk1), HunkReviewState::Unreviewed);
+        assert_eq!(state.diff_view().active_hunk_index(), Some(1));
+
+        // OS/terminal KeyEventKind::Repeat of `a` must NOT approve hunk 1 or advance further.
+        let repeat_a = KeyEvent::new_with_kind(
+            CrosstermKeyCode::Char('a'),
+            CrosstermModifiers::NONE,
+            KeyEventKind::Repeat,
+        );
+        state.handle_key_event(repeat_a);
+        state.handle_key_event(repeat_a);
+        assert_eq!(state.hunk_state(&hunk1), HunkReviewState::Unreviewed);
+        assert_eq!(state.diff_view().active_hunk_index(), Some(1));
+
+        // Repeat of `A` (ApproveGroup) is also suppressed.
+        let repeat_cap_a = KeyEvent::new_with_kind(
+            CrosstermKeyCode::Char('A'),
+            CrosstermModifiers::SHIFT,
+            KeyEventKind::Repeat,
+        );
+        state.handle_key_event(repeat_cap_a);
+        assert_eq!(state.hunk_state(&hunk1), HunkReviewState::Unreviewed);
+        assert_eq!(state.selected_file_index(), Some(mixed_idx));
+
+        // Repeat of `j` (LineDown) continues to scroll smoothly.
+        let cursor_before = state.diff_view().cursor;
+        let repeat_j = KeyEvent::new_with_kind(
+            CrosstermKeyCode::Char('j'),
+            CrosstermModifiers::NONE,
+            KeyEventKind::Repeat,
+        );
+        state.handle_key_event(repeat_j);
+        assert_eq!(state.diff_view().cursor, cursor_before + 1);
+
+        // Holding chord prefix `g` (Press then Repeat) does NOT accidentally trigger `gg` (`Top`).
+        let press_g = KeyEvent::new_with_kind(
+            CrosstermKeyCode::Char('g'),
+            CrosstermModifiers::NONE,
+            KeyEventKind::Press,
+        );
+        let repeat_g = KeyEvent::new_with_kind(
+            CrosstermKeyCode::Char('g'),
+            CrosstermModifiers::NONE,
+            KeyEventKind::Repeat,
+        );
+        state.handle_key_event(press_g);
+        state.handle_key_event(repeat_g);
+        assert!(state.dispatcher().has_pending_chord());
+        assert_eq!(state.diff_view().cursor, cursor_before + 1);
+
+        // Cancel pending chord, open Gate Verdict, and verify Repeat `Enter` never submits.
+        state.handle_key_stroke(KeyStroke {
+            modifiers: KeyModifiers::NONE,
+            code: KeyCode::Esc,
+        });
+        state.handle_key_stroke(KeyStroke::char('v'));
+        assert_eq!(state.overlay(), ActiveOverlay::GateVerdict);
+        let repeat_enter = KeyEvent::new_with_kind(
+            CrosstermKeyCode::Enter,
+            CrosstermModifiers::NONE,
+            KeyEventKind::Repeat,
+        );
+        state.handle_key_event(repeat_enter);
+        assert!(!state.should_quit());
+        assert_eq!(state.overlay(), ActiveOverlay::GateVerdict);
+    }
+
+    #[test]
+    fn key_repeat_ignores_trailing_key_of_completed_chord_until_fresh_press() {
+        use crossterm::event::{
+            KeyCode as CrosstermKeyCode, KeyEvent, KeyEventKind, KeyModifiers as CrosstermModifiers,
+        };
+
+        let files = parse_unified_diff(mixed_lane_multi_file_patch().as_bytes()).unwrap();
+        let diff = DiffSet::new("working tree", None, files);
+        let config = Config::default();
+        let report = RuleEngine::with_all_defaults().analyze_report(&diff, &config);
+        let mut state = AppState::new(ReviewSessionInput::new(diff, report, config));
+
+        state.diff_view_mut().set_viewport_content_width(10);
+        state.diff_view_mut().scroll_right(2);
+        let hscroll_before = state.diff_view().horizontal_scroll;
+        assert!(hscroll_before > 0);
+
+        // Complete `]h` (`NextHunk`), then hold `h`: repeat must NOT trigger single-key `ScrollLeft`.
+        state.handle_key_event(KeyEvent::new_with_kind(
+            CrosstermKeyCode::Char(']'),
+            CrosstermModifiers::NONE,
+            KeyEventKind::Press,
+        ));
+        state.handle_key_event(KeyEvent::new_with_kind(
+            CrosstermKeyCode::Char('h'),
+            CrosstermModifiers::NONE,
+            KeyEventKind::Press,
+        ));
+        assert_eq!(state.diff_view().active_hunk_index(), Some(1));
+        state.handle_key_event(KeyEvent::new_with_kind(
+            CrosstermKeyCode::Char('h'),
+            CrosstermModifiers::NONE,
+            KeyEventKind::Repeat,
+        ));
+        assert_eq!(state.diff_view().horizontal_scroll, hscroll_before);
+
+        // A fresh Press of `h` followed by Repeat DOES scroll left smoothly.
+        state.handle_key_event(KeyEvent::new_with_kind(
+            CrosstermKeyCode::Char('h'),
+            CrosstermModifiers::NONE,
+            KeyEventKind::Press,
+        ));
+        let hscroll_after_press = state.diff_view().horizontal_scroll;
+        assert!(hscroll_after_press < hscroll_before);
+        state.handle_key_event(KeyEvent::new_with_kind(
+            CrosstermKeyCode::Char('h'),
+            CrosstermModifiers::NONE,
+            KeyEventKind::Repeat,
+        ));
+        assert!(state.diff_view().horizontal_scroll < hscroll_after_press);
     }
 
     #[test]
