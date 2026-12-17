@@ -1195,15 +1195,16 @@ impl AppState {
         }
     }
 
-    /// Returns the ordered list of visible file indices into [`AnalysisReport::files`].
+    /// Returns the ordered list of visible file indices into [`AnalysisReport::files`] in
+    /// sidebar display order (`Flagged` -> `Core Logic` -> `Mechanical`).
     #[must_use]
     pub fn visible_file_indices(&self) -> Vec<usize> {
-        self.report
-            .files
+        self.sidebar_rows
             .iter()
-            .enumerate()
-            .filter(|(_, file)| self.show_mechanical || file.lane != ReviewLane::Mechanical)
-            .map(|(idx, _)| idx)
+            .filter_map(|row| match row {
+                SidebarRow::File { analysis_index } => Some(*analysis_index),
+                SidebarRow::LaneHeader { .. } => None,
+            })
             .collect()
     }
 
@@ -2202,8 +2203,8 @@ impl AppState {
         self.collapsed_hunks.insert(hunk_id);
         self.rebuild_current_diff_view_on_hunk(hunk_idx);
 
-        // Advance smoothly to the next unreviewed hunk across the repo.
-        if !self.advance_to_next_unreviewed_after(Some((file_idx, hunk_idx))) {
+        // Advance smoothly to the next unreviewed hunk in sequential file/hunk order.
+        if !self.advance_to_next_unreviewed_after(Some((file_idx, Some(hunk_idx)))) {
             self.set_all_reviewed_status_message();
         }
     }
@@ -2275,7 +2276,7 @@ impl AppState {
                 "Approved {path_display} — all reviewed! Press `{gate_key}` for Gate Verdict"
             ));
         } else {
-            let advanced = self.advance_to_next_unreviewed_after(Some((file_idx, count)));
+            let advanced = self.advance_to_next_unreviewed_after(Some((file_idx, Some(count))));
             if advanced {
                 if approved_count > 0 {
                     let word = if approved_count == 1 { "hunk" } else { "hunks" };
@@ -3074,42 +3075,41 @@ impl AppState {
         false
     }
 
-    fn collect_visible_unreviewed_queue(&self) -> Vec<(usize, usize)> {
-        let mut candidates: Vec<(usize, usize)> = Vec::new();
-        for lane in [
-            ReviewLane::Flagged,
-            ReviewLane::CoreLogic,
-            ReviewLane::Mechanical,
-        ] {
-            if lane == ReviewLane::Mechanical && !self.show_mechanical {
+    fn collect_visible_unreviewed_queue(
+        &self,
+        visible_files: &[usize],
+    ) -> Vec<(usize, usize, usize)> {
+        let mut candidates = Vec::new();
+        for (file_rank, &analysis_idx) in visible_files.iter().enumerate() {
+            let Some(file) = self.report.files.get(analysis_idx) else {
                 continue;
-            }
-            for (analysis_idx, file) in self.report.files.iter().enumerate() {
-                if !self.show_mechanical && file.lane == ReviewLane::Mechanical {
+            };
+            for hunk in &file.hunks {
+                if !self.show_mechanical && hunk.lane == ReviewLane::Mechanical {
                     continue;
                 }
-                for hunk in &file.hunks {
-                    if hunk.lane == lane
-                        && self.hunk_state(&hunk.hunk_id) == HunkReviewState::Unreviewed
-                    {
-                        candidates.push((analysis_idx, hunk.hunk_index));
-                    }
+                if self.hunk_state(&hunk.hunk_id) == HunkReviewState::Unreviewed {
+                    candidates.push((file_rank, analysis_idx, hunk.hunk_index));
                 }
             }
         }
         candidates
     }
 
-    fn advance_to_next_unreviewed_after(&mut self, current: Option<(usize, usize)>) -> bool {
+    fn advance_to_next_unreviewed_after(
+        &mut self,
+        current: Option<(usize, Option<usize>)>,
+    ) -> bool {
         self.advance_to_next_unreviewed_by(current, 1)
     }
 
     fn advance_to_next_unreviewed_by(
         &mut self,
-        current: Option<(usize, usize)>,
+        current: Option<(usize, Option<usize>)>,
         steps: usize,
     ) -> bool {
-        let candidates = self.collect_visible_unreviewed_queue();
+        let visible_files = self.visible_file_indices();
+        let candidates = self.collect_visible_unreviewed_queue(&visible_files);
         let len = candidates.len();
         if len == 0 {
             return false;
@@ -3117,26 +3117,49 @@ impl AppState {
 
         let step_count = steps.max(1);
         let target_idx = match current {
-            Some(cur) => {
-                if let Some(pos) = candidates.iter().position(|&item| item == cur) {
+            Some((cur_file, Some(cur_hunk))) => {
+                if let Some(pos) = candidates
+                    .iter()
+                    .position(|&(_, f_idx, h_idx)| f_idx == cur_file && h_idx == cur_hunk)
+                {
                     (pos + (step_count % len)) % len
                 } else {
-                    // Prefer the next unreviewed hunk in the same file after `cur.1`, if any.
-                    let base = candidates
+                    // Advance to the next unreviewed hunk after `(cur_file, cur_hunk)` in
+                    // sidebar file order + source hunk order, wrapping only at the end.
+                    let base = visible_files
                         .iter()
-                        .position(|&(f_idx, h_idx)| f_idx == cur.0 && h_idx > cur.1)
+                        .position(|&idx| idx == cur_file)
+                        .and_then(|cur_rank| {
+                            candidates.iter().position(|&(cand_rank, _, h_idx)| {
+                                cand_rank > cur_rank || (cand_rank == cur_rank && h_idx > cur_hunk)
+                            })
+                        })
                         .unwrap_or(0);
                     (base + ((step_count - 1) % len)) % len
                 }
             }
+            Some((cur_file, None)) => {
+                // Cursor is on a file-level row or 0-hunk file: pick the first unreviewed hunk
+                // in this file (if any) or the next unreviewed file in sidebar order.
+                let base = visible_files
+                    .iter()
+                    .position(|&idx| idx == cur_file)
+                    .and_then(|cur_rank| {
+                        candidates
+                            .iter()
+                            .position(|&(cand_rank, _, _)| cand_rank >= cur_rank)
+                    })
+                    .unwrap_or(0);
+                (base + ((step_count - 1) % len)) % len
+            }
             None => (step_count - 1) % len,
         };
-        let target = candidates[target_idx];
+        let (_, target_file, target_hunk) = candidates[target_idx];
 
-        if self.selected_file_idx != Some(target.0) {
-            self.select_file_by_analysis_index(target.0);
+        if self.selected_file_idx != Some(target_file) {
+            self.select_file_by_analysis_index(target_file);
         }
-        if let Some(&row_idx) = self.diff_view.hunk_header_rows.get(target.1) {
+        if let Some(&row_idx) = self.diff_view.hunk_header_rows.get(target_hunk) {
             self.diff_view.jump_to_row(row_idx);
         }
         self.focus = FocusPane::Diff;
@@ -3148,11 +3171,9 @@ impl AppState {
     }
 
     fn jump_next_unreviewed_hunk_by(&mut self, steps: usize) {
-        let current = self.selected_file_idx.and_then(|f_idx| {
-            self.diff_view
-                .active_hunk_index()
-                .map(|h_idx| (f_idx, h_idx))
-        });
+        let current = self
+            .selected_file_idx
+            .map(|f_idx| (f_idx, self.diff_view.active_hunk_index()));
 
         if !self.advance_to_next_unreviewed_by(current, steps) {
             self.set_all_reviewed_status_message();
@@ -3735,4 +3756,239 @@ fn build_sidebar_rows(report: &AnalysisReport, show_mechanical: bool) -> Vec<Sid
         }
     }
     rows
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use diffvet_core::{
+        Config, DiffSet, FileDiff, FileStatus, KeyCode, KeyModifiers, KeyStroke, ReviewLane,
+        RuleEngine, parse_unified_diff,
+    };
+
+    use super::*;
+
+    fn space_key() -> KeyStroke {
+        KeyStroke {
+            modifiers: KeyModifiers::NONE,
+            code: KeyCode::Space,
+        }
+    }
+
+    fn mixed_lane_multi_file_patch() -> &'static str {
+        concat!(
+            "diff --git a/src/mixed.rs b/src/mixed.rs\n",
+            "index 1111111..2222222 100644\n",
+            "--- a/src/mixed.rs\n",
+            "+++ b/src/mixed.rs\n",
+            "@@ -1,3 +1,4 @@ fn h0()\n",
+            " fn h0(a: i32) -> i32 {\n",
+            "-    a\n",
+            "+    let x = a + 1;\n",
+            "+    x\n",
+            " }\n",
+            "@@ -20,3 +21,4 @@ fn h1()\n",
+            " fn h1(b: i32) -> i32 {\n",
+            "-    b\n",
+            "+    let y = b + 2;\n",
+            "+    y\n",
+            " }\n",
+            "@@ -40,3 +42,4 @@ fn h2()\n",
+            " fn h2(c: i32) -> i32 {\n",
+            "-    c\n",
+            "+    let z = c + 3;\n",
+            "+    z\n",
+            " }\n",
+            "@@ -60,3 +63,4 @@ fn h3()\n",
+            " fn h3(d: i32) -> i32 {\n",
+            "-    d\n",
+            "+    todo!(\"flagged hunk 3\");\n",
+            "+    d\n",
+            " }\n",
+            "@@ -80,3 +84,4 @@ fn h4()\n",
+            " fn h4(e: i32) -> i32 {\n",
+            "-    e\n",
+            "+    let w = e + 4;\n",
+            "+    w\n",
+            " }\n",
+            "diff --git a/src/other.rs b/src/other.rs\n",
+            "index 3333333..4444444 100644\n",
+            "--- a/src/other.rs\n",
+            "+++ b/src/other.rs\n",
+            "@@ -1,3 +1,4 @@ fn other0()\n",
+            " fn other0(v: i32) -> i32 {\n",
+            "-    v\n",
+            "+    let out = v * 2;\n",
+            "+    out\n",
+            " }\n",
+            "diff --git a/Cargo.toml b/Cargo.toml\n",
+            "index 5555555..6666666 100644\n",
+            "--- a/Cargo.toml\n",
+            "+++ b/Cargo.toml\n",
+            "@@ -1,4 +1,4 @@\n",
+            " [package]\n",
+            " name = \"demo\"\n",
+            "-version = \"0.1.0\"\n",
+            "+version = \"0.2.0\"\n",
+            " edition = \"2024\"\n",
+        )
+    }
+
+    #[test]
+    fn collect_visible_unreviewed_queue_preserves_sidebar_and_sequential_hunk_order() {
+        let files = parse_unified_diff(mixed_lane_multi_file_patch().as_bytes()).unwrap();
+        let diff = DiffSet::new("working tree", None, files);
+        let config = Config::default();
+        let mut report = RuleEngine::with_all_defaults().analyze_report(&diff, &config);
+
+        // Verify `src/mixed.rs` is Flagged with interleaved CoreLogic and Flagged hunks,
+        // and explicitly mark hunk 2 as Mechanical to cover all three lanes in one file.
+        let mixed_idx = report
+            .files
+            .iter()
+            .position(|f| f.path == Path::new("src/mixed.rs"))
+            .unwrap();
+        assert_eq!(report.files[mixed_idx].hunks[0].lane, ReviewLane::CoreLogic);
+        assert_eq!(report.files[mixed_idx].hunks[1].lane, ReviewLane::CoreLogic);
+        assert_eq!(report.files[mixed_idx].hunks[3].lane, ReviewLane::Flagged);
+        assert_eq!(report.files[mixed_idx].hunks[4].lane, ReviewLane::CoreLogic);
+        report.files[mixed_idx].hunks[2].lane = ReviewLane::Mechanical;
+
+        let mut state = AppState::new(ReviewSessionInput::new(diff, report, config));
+        let visible = state.visible_file_indices();
+        let queue: Vec<(usize, usize)> = state
+            .collect_visible_unreviewed_queue(&visible)
+            .into_iter()
+            .map(|(_, f, h)| (f, h))
+            .collect();
+
+        let other_idx = state
+            .report()
+            .files
+            .iter()
+            .position(|f| f.path == Path::new("src/other.rs"))
+            .unwrap();
+        let cargo_idx = state
+            .report()
+            .files
+            .iter()
+            .position(|f| f.path == Path::new("Cargo.toml"))
+            .unwrap();
+
+        assert_eq!(
+            queue,
+            vec![
+                (mixed_idx, 0),
+                (mixed_idx, 1),
+                (mixed_idx, 2),
+                (mixed_idx, 3),
+                (mixed_idx, 4),
+                (other_idx, 0),
+                (cargo_idx, 0),
+            ]
+        );
+
+        // Hiding Mechanical (`m`) omits Mechanical files AND Mechanical hunks while keeping
+        // the remaining mixed-lane hunks strictly in source hunk order (not jumping to hunk 3).
+        state.handle_key_stroke(KeyStroke::char('m'));
+        assert!(!state.show_mechanical());
+        let visible_no_mech = state.visible_file_indices();
+        let queue_no_mech: Vec<(usize, usize)> = state
+            .collect_visible_unreviewed_queue(&visible_no_mech)
+            .into_iter()
+            .map(|(_, f, h)| (f, h))
+            .collect();
+        assert_eq!(
+            queue_no_mech,
+            vec![
+                (mixed_idx, 0),
+                (mixed_idx, 1),
+                (mixed_idx, 3),
+                (mixed_idx, 4),
+                (other_idx, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn visible_file_indices_and_cross_file_advancement_match_sidebar_order_when_report_unsorted() {
+        let files = parse_unified_diff(mixed_lane_multi_file_patch().as_bytes()).unwrap();
+        let diff = DiffSet::new("working tree", None, files);
+        let config = Config::default();
+        let mut report = RuleEngine::with_all_defaults().analyze_report(&diff, &config);
+
+        // Reverse `report.files` so raw indices are [Mechanical, CoreLogic, Flagged],
+        // opposite of sidebar display order [Flagged, CoreLogic, Mechanical].
+        report.files.reverse();
+        assert_eq!(report.files[0].lane, ReviewLane::Mechanical);
+        assert_eq!(report.files[1].lane, ReviewLane::CoreLogic);
+        assert_eq!(report.files[2].lane, ReviewLane::Flagged);
+
+        let mut state = AppState::new(ReviewSessionInput::new(diff, report, config));
+        assert_eq!(state.visible_file_indices(), vec![2, 1, 0]);
+        assert_eq!(state.selected_file_index(), Some(2));
+
+        // Select the middle sidebar file (`CoreLogic` at index 1) and approve its only hunk:
+        // must advance forward in sidebar order to `Mechanical` (index 0), not wrap to index 2.
+        state.select_file_by_analysis_index(1);
+        state.approve_current_hunk_and_advance();
+        assert_eq!(state.selected_file_index(), Some(0));
+
+        // Approving the last sidebar file (`Mechanical` at index 0) wraps cleanly to `Flagged` (index 2).
+        state.approve_current_hunk_and_advance();
+        assert_eq!(state.selected_file_index(), Some(2));
+        assert_eq!(state.diff_view().active_hunk_index(), Some(0));
+    }
+
+    #[test]
+    fn advancing_from_zero_hunk_file_and_file_level_comment_row_respects_sidebar_order() {
+        let mut files = parse_unified_diff(mixed_lane_multi_file_patch().as_bytes()).unwrap();
+        // Insert a 0-hunk binary file that lands in CoreLogic between `src/mixed.rs` and `src/other.rs`.
+        files.push(FileDiff::new(
+            PathBuf::from("assets/banner.png"),
+            None,
+            FileStatus::Binary,
+            Vec::new(),
+        ));
+        let diff = DiffSet::new("working tree", None, files);
+        let config = Config::default();
+        let report = RuleEngine::with_all_defaults().analyze_report(&diff, &config);
+        let mut state = AppState::new(ReviewSessionInput::new(diff, report, config));
+
+        let visible = state.visible_file_indices();
+        let binary_pos = visible
+            .iter()
+            .position(|&idx| state.report().files[idx].path == Path::new("assets/banner.png"))
+            .unwrap();
+        let binary_idx = visible[binary_pos];
+        let next_idx = visible[binary_pos + 1];
+
+        // Starting on the 0-hunk binary file (with an earlier Flagged file still unreviewed):
+        // pressing `a` advances forward to `next_idx` instead of wrapping to file 0.
+        state.select_file_by_analysis_index(binary_idx);
+        assert_eq!(state.diff_view().active_hunk_index(), None);
+        state.approve_current_hunk_and_advance();
+        assert_eq!(state.selected_file_index(), Some(next_idx));
+        assert_eq!(state.diff_view().active_hunk_index(), Some(0));
+
+        // Add a file-level comment on `next_idx` so row 0 has `active_hunk_index() == None`,
+        // then press `Space`: must land on `next_idx` hunk 0 instead of wrapping back to file 0.
+        let next_path = state.report().files[next_idx].path.clone();
+        state.comments.push(CommentEntry {
+            id: 1,
+            comment: ReviewComment {
+                anchor: CommentAnchor::File { path: next_path },
+                body: "File-level note".to_owned(),
+                snippet: None,
+            },
+        });
+        state.select_file_by_analysis_index(next_idx);
+        assert_eq!(state.diff_view().cursor, 0);
+        assert_eq!(state.diff_view().active_hunk_index(), None);
+
+        state.handle_key_stroke(space_key());
+        assert_eq!(state.selected_file_index(), Some(next_idx));
+        assert_eq!(state.diff_view().active_hunk_index(), Some(0));
+    }
 }
