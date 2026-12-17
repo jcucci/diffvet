@@ -31,7 +31,7 @@ pub use mechanical::MechanicalConfig;
 pub use output::{OutputConfig, OutputTarget};
 pub use rules::{RuleConfig, RuleId, RuleSeverity, RuleThresholds, RulesConfig};
 pub use theme::{AnsiColor, ColorSpec, ThemeConfig, ThemePreset, ThemeToken};
-pub use ui::{BorderStyle, EditorMode, LineNumberMode, UiConfig};
+pub use ui::{BorderStyle, EditorMode, LineNumberMode, MIN_SIDEBAR_WIDTH, UiConfig};
 
 use aidlc::RawAidlcConfig;
 use keybindings::KeybindingsBuilder;
@@ -563,6 +563,8 @@ approve_prompt = "Code review approved via diffvet. Proceed with committing thes
 # line_numbers = "hybrid"      # absolute | relative | hybrid | off
 # syntax_highlighting = true
 # border_style = "rounded"     # rounded | plain | double | thick
+# show_sidebar = true
+# sidebar_width = 30           # optional fixed initial sidebar width (>= 16 cols)
 #
 # [theme]
 # preset = "ansi"              # ansi | dark | light | catppuccin | tokyo-night
@@ -576,6 +578,9 @@ approve_prompt = "Code review approved via diffvet. Proceed with committing thes
 # next_hunk = "]h"
 # prev_hunk = "[h"
 # approve_hunk = "a"
+# toggle_sidebar = "s"
+# sidebar_grow = ">"
+# sidebar_shrink = "<"
 # toggle_line_numbers = "#"
 # gate_verdict = "v"
 "##;

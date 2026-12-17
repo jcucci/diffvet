@@ -651,3 +651,82 @@ fn write_starter_config_respects_repo_root_and_force_flag() {
     assert_eq!(overwritten, created);
     assert!(fs::read_to_string(&created).unwrap().contains("[rules]"));
 }
+
+#[test]
+fn parses_and_validates_ui_sidebar_options_and_sidebar_keybinding_conflicts() {
+    let user_path = Path::new("user.toml");
+
+    // Defaults remain backwards-compatible: sidebar visible with responsive auto-sizing.
+    let defaults = Config::default();
+    assert!(defaults.ui.show_sidebar);
+    assert_eq!(defaults.ui.sidebar_width, None);
+
+    // Valid `[ui]` sidebar options and custom sidebar keybindings load cleanly.
+    let cfg = Config::from_toml_str(
+        r#"
+[ui]
+show_sidebar = false
+sidebar_width = 32
+
+[keybindings]
+toggle_sidebar = "ctrl+t"
+sidebar_grow = "alt+l"
+sidebar_shrink = "alt+h"
+"#,
+        user_path,
+    )
+    .unwrap();
+    assert!(!cfg.ui.show_sidebar);
+    assert_eq!(cfg.ui.sidebar_width, Some(32));
+    assert_eq!(
+        cfg.keybindings.get(KeyAction::ToggleSidebar).to_string(),
+        "ctrl+t"
+    );
+    assert_eq!(
+        cfg.keybindings.get(KeyAction::SidebarGrow).to_string(),
+        "alt+l"
+    );
+    assert_eq!(
+        cfg.keybindings.get(KeyAction::SidebarShrink).to_string(),
+        "alt+h"
+    );
+
+    // Rejects `sidebar_width` below `MIN_SIDEBAR_WIDTH` (`0` and `15`).
+    for bad_width in [0, diffvet_core::MIN_SIDEBAR_WIDTH - 1] {
+        let err = Config::from_toml_str(&format!("[ui]\nsidebar_width = {bad_width}\n"), user_path)
+            .unwrap_err();
+        assert!(
+            matches!(
+                err,
+                Error::Config(ConfigError::InvalidValue { ref field, .. })
+                    if field == "ui.sidebar_width"
+            ),
+            "expected InvalidValue on ui.sidebar_width for {bad_width}, got {err:?}"
+        );
+    }
+
+    // Duplicate conflict on `toggle_sidebar`.
+    let dup_err =
+        Config::from_toml_str("[keybindings]\ntoggle_sidebar = \"m\"\n", user_path).unwrap_err();
+    assert!(matches!(
+        dup_err,
+        Error::Config(ConfigError::KeybindingConflict {
+            action: KeyAction::ToggleSidebar,
+            conflicts_with: KeyAction::ToggleMechanical,
+            kind: KeyConflictKind::Duplicate,
+            ..
+        })
+    ));
+
+    // Prefix conflict on `sidebar_grow` (`]` shadows `next_hunk = "]h"` / `next_file = "]f"`).
+    let prefix_err =
+        Config::from_toml_str("[keybindings]\nsidebar_grow = \"]\"\n", user_path).unwrap_err();
+    assert!(matches!(
+        prefix_err,
+        Error::Config(ConfigError::KeybindingConflict {
+            action: KeyAction::SidebarGrow,
+            kind: KeyConflictKind::PrefixOfOther,
+            ..
+        })
+    ));
+}

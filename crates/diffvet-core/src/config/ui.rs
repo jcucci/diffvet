@@ -7,6 +7,9 @@ use serde::{Deserialize, Serialize};
 
 use super::error::{ConfigError, ConfigSource};
 
+/// Minimum allowed width (in terminal columns) for the file sidebar pane.
+pub const MIN_SIDEBAR_WIDTH: u16 = 16;
+
 /// Comment composer editing mode in `diffvet review`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -192,6 +195,10 @@ pub struct UiConfig {
     pub syntax_highlighting: bool,
     /// Pane border style (`rounded`, `plain`, `double`, or `thick`).
     pub border_style: BorderStyle,
+    /// Whether the file sidebar pane is visible when starting `diffvet review`.
+    pub show_sidebar: bool,
+    /// Optional fixed initial file sidebar width in columns (`None` uses responsive auto-sizing).
+    pub sidebar_width: Option<u16>,
 }
 
 impl Default for UiConfig {
@@ -201,6 +208,8 @@ impl Default for UiConfig {
             line_numbers: LineNumberMode::Hybrid,
             syntax_highlighting: true,
             border_style: BorderStyle::Rounded,
+            show_sidebar: true,
+            sidebar_width: None,
         }
     }
 }
@@ -226,6 +235,21 @@ impl UiConfig {
             self.border_style =
                 BorderStyle::parse_with_context(&border_style, source, "ui.border_style")?;
         }
+        if let Some(show_sidebar) = raw.show_sidebar {
+            self.show_sidebar = show_sidebar;
+        }
+        if let Some(sidebar_width) = raw.sidebar_width {
+            if sidebar_width < MIN_SIDEBAR_WIDTH {
+                return Err(ConfigError::InvalidValue {
+                    origin: source.clone(),
+                    field: "ui.sidebar_width".to_owned(),
+                    message: format!(
+                        "invalid sidebar_width `{sidebar_width}`; must be at least {MIN_SIDEBAR_WIDTH} columns"
+                    ),
+                });
+            }
+            self.sidebar_width = Some(sidebar_width);
+        }
         Ok(())
     }
 }
@@ -238,6 +262,8 @@ pub(crate) struct RawUiConfig {
     pub(crate) line_numbers: Option<String>,
     pub(crate) syntax_highlighting: Option<bool>,
     pub(crate) border_style: Option<String>,
+    pub(crate) show_sidebar: Option<bool>,
+    pub(crate) sidebar_width: Option<u16>,
 }
 
 #[cfg(test)]

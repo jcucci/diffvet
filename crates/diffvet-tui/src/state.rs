@@ -29,6 +29,71 @@ use crate::verdict::{GateVerdictState, SessionSummary, VerdictSubmission};
 /// Number of terminal columns shifted per `h` / `l` horizontal scroll step.
 pub const HORIZONTAL_SCROLL_STEP: usize = 4;
 
+/// Number of terminal columns adjusted per `>` / `<` sidebar resize step.
+pub const SIDEBAR_RESIZE_STEP: u16 = 2;
+
+/// Minimum allowed width (in terminal columns) for the file sidebar pane.
+pub const SIDEBAR_MIN_WIDTH: u16 = diffvet_core::MIN_SIDEBAR_WIDTH;
+
+/// Minimum width (in terminal columns) always reserved for the diff pane in split view.
+pub const SIDEBAR_MIN_DIFF_WIDTH: u16 = 24;
+
+/// Minimum total body width (in terminal columns) required to display the sidebar and diff
+/// pane side-by-side. Below this threshold, the layout falls back to showing only the focused pane.
+pub const SIDEBAR_MIN_SPLIT_WIDTH: u16 = 46;
+
+/// Returns the horizontal gap (in terminal columns) placed between the sidebar and diff pane.
+#[must_use]
+pub const fn sidebar_pane_gap(total_width: u16) -> u16 {
+    if total_width >= 85 { 2 } else { 1 }
+}
+
+/// Returns the safe `(min, max)` sidebar width bounds for a terminal body of `total_width` columns,
+/// or `None` when the terminal is too narrow (`< SIDEBAR_MIN_SPLIT_WIDTH`) for side-by-side panes.
+#[must_use]
+pub fn sidebar_width_bounds(total_width: u16) -> Option<(u16, u16)> {
+    if total_width < SIDEBAR_MIN_SPLIT_WIDTH {
+        return None;
+    }
+    let gap = sidebar_pane_gap(total_width);
+    let max_width = total_width
+        .saturating_sub(gap)
+        .saturating_sub(SIDEBAR_MIN_DIFF_WIDTH);
+    let min_width = SIDEBAR_MIN_WIDTH.min(max_width);
+    Some((min_width, max_width))
+}
+
+/// Computes the default responsive sidebar width for `total_width` columns (`24` cols at `80w`,
+/// capped at `36` cols on wide terminals, and `0` in ultra-narrow mode).
+#[must_use]
+pub fn default_sidebar_width(total_width: u16) -> u16 {
+    let Some((min_width, max_width)) = sidebar_width_bounds(total_width) else {
+        return 0;
+    };
+    let proportional = total_width.saturating_mul(30) / 100;
+    proportional.clamp(22, 36).clamp(min_width, max_width)
+}
+
+/// Computes the rendered sidebar width for `total_width`, honoring visibility and optional
+/// user-adjusted width while clamping cleanly to safe terminal bounds.
+#[must_use]
+pub fn compute_sidebar_width(
+    total_width: u16,
+    show_sidebar: bool,
+    preferred_width: Option<u16>,
+) -> u16 {
+    if !show_sidebar {
+        return 0;
+    }
+    let Some((min_width, max_width)) = sidebar_width_bounds(total_width) else {
+        return 0;
+    };
+    match preferred_width {
+        Some(width) => width.clamp(min_width, max_width),
+        None => default_sidebar_width(total_width),
+    }
+}
+
 /// Inputs required to launch an interactive `diffvet review` TUI session.
 #[derive(Debug, Clone)]
 pub struct ReviewSessionInput {
@@ -714,6 +779,9 @@ pub struct AppState {
     dispatcher: KeyDispatcher,
     checkpoint_resolution: Option<CheckpointResolution>,
     focus: FocusPane,
+    show_sidebar: bool,
+    sidebar_width: Option<u16>,
+    layout_body_width: u16,
     show_mechanical: bool,
     line_number_mode: LineNumberMode,
     highlight_cache: HashMap<usize, FileHighlights>,
@@ -758,6 +826,8 @@ impl AppState {
         let smell_states = vec![SmellTriageState::Pending; input.report.findings.len()];
         let sidebar_rows = build_sidebar_rows(&input.report, true);
         let line_number_mode = input.config.ui.line_numbers;
+        let show_sidebar = input.config.ui.show_sidebar;
+        let sidebar_width = input.config.ui.sidebar_width;
         let mut state = Self {
             diff: input.diff,
             report: input.report,
@@ -767,6 +837,9 @@ impl AppState {
             dispatcher: KeyDispatcher::new(),
             checkpoint_resolution: input.checkpoint_resolution,
             focus: FocusPane::Diff,
+            show_sidebar,
+            sidebar_width,
+            layout_body_width: 80,
             show_mechanical: true,
             line_number_mode,
             highlight_cache: HashMap::new(),
@@ -853,6 +926,123 @@ impl AppState {
     #[must_use]
     pub const fn focus(&self) -> FocusPane {
         self.focus
+    }
+
+    /// Returns whether the file sidebar pane is currently visible.
+    #[must_use]
+    pub const fn show_sidebar(&self) -> bool {
+        self.show_sidebar
+    }
+
+    /// Returns the user-adjusted or configured sidebar width in columns, if explicitly set.
+    #[must_use]
+    pub const fn sidebar_width(&self) -> Option<u16> {
+        self.sidebar_width
+    }
+
+    /// Returns the last recorded horizontal layout body width (in terminal columns).
+    #[must_use]
+    pub const fn layout_body_width(&self) -> u16 {
+        self.layout_body_width
+    }
+
+    /// Updates the cached horizontal layout body width from the latest render pass.
+    pub fn set_layout_body_width(&mut self, width: u16) {
+        self.layout_body_width = width;
+    }
+
+    /// Computes the clamped sidebar width (in columns) for a body area of `total_width` columns.
+    #[must_use]
+    pub fn effective_sidebar_width(&self, total_width: u16) -> u16 {
+        compute_sidebar_width(total_width, self.show_sidebar, self.sidebar_width)
+    }
+
+    /// Toggles visibility of the file sidebar pane, moving focus to [`FocusPane::Diff`] when
+    /// hiding a focused sidebar and preserving any user-adjusted width across toggles.
+    ///
+    /// On ultra-narrow terminals (`< SIDEBAR_MIN_SPLIT_WIDTH` columns) where only the focused
+    /// pane renders at once, toggling the sidebar on also moves focus to [`FocusPane::Sidebar`]
+    /// so the sidebar appears immediately.
+    pub fn toggle_sidebar(&mut self) {
+        if self.layout_body_width < SIDEBAR_MIN_SPLIT_WIDTH {
+            if self.show_sidebar && self.focus == FocusPane::Sidebar {
+                self.show_sidebar = false;
+                self.focus = FocusPane::Diff;
+                let toggle_key = self.keymap.binding_label(KeyAction::ToggleSidebar);
+                self.status_message =
+                    Some(format!("Sidebar hidden (press `{toggle_key}` to show)"));
+            } else {
+                self.show_sidebar = true;
+                self.focus = FocusPane::Sidebar;
+                self.status_message = Some("Sidebar shown".to_owned());
+            }
+            return;
+        }
+
+        self.show_sidebar = !self.show_sidebar;
+        if self.show_sidebar {
+            self.status_message = Some("Sidebar shown".to_owned());
+        } else {
+            if self.focus == FocusPane::Sidebar {
+                self.focus = FocusPane::Diff;
+            }
+            let toggle_key = self.keymap.binding_label(KeyAction::ToggleSidebar);
+            self.status_message = Some(format!("Sidebar hidden (press `{toggle_key}` to show)"));
+        }
+    }
+
+    /// Moves input focus to the file sidebar pane, automatically showing it if currently hidden.
+    pub fn focus_sidebar(&mut self) {
+        if !self.show_sidebar {
+            self.show_sidebar = true;
+            self.status_message = Some("Sidebar shown".to_owned());
+        }
+        self.focus = FocusPane::Sidebar;
+    }
+
+    /// Widens the file sidebar pane by `steps * SIDEBAR_RESIZE_STEP` columns, clamped to safe bounds.
+    pub fn grow_sidebar(&mut self, steps: usize) {
+        self.resize_sidebar(steps, true);
+    }
+
+    /// Narrows the file sidebar pane by `steps * SIDEBAR_RESIZE_STEP` columns, clamped to safe bounds.
+    pub fn shrink_sidebar(&mut self, steps: usize) {
+        self.resize_sidebar(steps, false);
+    }
+
+    fn resize_sidebar(&mut self, steps: usize, grow: bool) {
+        if !self.show_sidebar {
+            let toggle_key = self.keymap.binding_label(KeyAction::ToggleSidebar);
+            self.status_message = Some(format!("Sidebar hidden (press `{toggle_key}` to show)"));
+            return;
+        }
+
+        let Some((min_width, max_width)) = sidebar_width_bounds(self.layout_body_width) else {
+            self.status_message = Some("Terminal too narrow to resize sidebar".to_owned());
+            return;
+        };
+
+        let current = self.effective_sidebar_width(self.layout_body_width);
+        let delta = u16::try_from(steps.max(1))
+            .unwrap_or(u16::MAX)
+            .saturating_mul(SIDEBAR_RESIZE_STEP);
+        let next = if grow {
+            current.saturating_add(delta)
+        } else {
+            current.saturating_sub(delta)
+        }
+        .clamp(min_width, max_width);
+
+        if next != current {
+            self.sidebar_width = Some(next);
+        }
+        self.status_message = Some(if grow && next == max_width {
+            format!("Sidebar width: {next} cols (max)")
+        } else if !grow && next == min_width {
+            format!("Sidebar width: {next} cols (min)")
+        } else {
+            format!("Sidebar width: {next} cols")
+        });
     }
 
     /// Returns whether files in the `Mechanical` lane are currently expanded/visible.
@@ -1866,13 +2056,16 @@ impl AppState {
         }
 
         match stroke.code {
-            KeyCode::Tab | KeyCode::BackTab => {
-                self.focus = match self.focus {
-                    FocusPane::Sidebar => FocusPane::Diff,
-                    FocusPane::Diff => FocusPane::Sidebar,
-                };
-                self.status_message = None;
-            }
+            KeyCode::Tab | KeyCode::BackTab => match self.focus {
+                FocusPane::Sidebar => {
+                    self.focus = FocusPane::Diff;
+                    self.status_message = None;
+                }
+                FocusPane::Diff => {
+                    self.status_message = None;
+                    self.focus_sidebar();
+                }
+            },
             KeyCode::Left => self.apply_action_with_count(KeyAction::ScrollLeft, count),
             KeyCode::Right => self.apply_action_with_count(KeyAction::ScrollRight, count),
             KeyCode::Enter if self.focus == FocusPane::Sidebar => {
@@ -2015,6 +2208,9 @@ impl AppState {
             KeyAction::DismissSmell => self.toggle_dismiss_smell_or_delete_comment(),
             KeyAction::Comment => self.open_comment_composer(),
             KeyAction::ToggleMechanical => self.toggle_mechanical_lane(),
+            KeyAction::ToggleSidebar => self.toggle_sidebar(),
+            KeyAction::SidebarGrow => self.grow_sidebar(repeat),
+            KeyAction::SidebarShrink => self.shrink_sidebar(repeat),
             KeyAction::ToggleLineNumbers => self.cycle_line_number_mode(),
             KeyAction::ExpandContext => self.expand_active_hunk_context(),
             KeyAction::GateVerdict => self.open_gate_verdict(),
@@ -2049,7 +2245,7 @@ impl AppState {
             KeyAction::BottomView if self.focus == FocusPane::Diff => {
                 self.diff_view.align_cursor_bottom();
             }
-            KeyAction::FocusSidebar => self.focus = FocusPane::Sidebar,
+            KeyAction::FocusSidebar => self.focus_sidebar(),
             KeyAction::FocusDiff => self.focus = FocusPane::Diff,
             _ => {}
         }
