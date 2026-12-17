@@ -70,7 +70,7 @@ mod helpers {
         remediation_hint: &str,
     ) -> Finding {
         Finding {
-            rule_id,
+            rule_id: rule_id.into(),
             severity,
             path: PathBuf::from(path),
             line_start,
@@ -79,6 +79,8 @@ mod helpers {
             explanation: format!("Explanation for {title}"),
             remediation_hint: remediation_hint.to_owned(),
             hunk_id: None,
+            analyzer: None,
+            category: None,
         }
     }
 }

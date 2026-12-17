@@ -21,10 +21,11 @@ use std::path::{Path, PathBuf};
 use diffvet_langs::{AstAnalysisOptions, LanguageRegistry};
 use serde::{Deserialize, Serialize};
 
-use crate::analysis::{AnalysisReport, build_analysis_report};
+use crate::analysis::{AnalysisReport, build_analysis_report_with_analyzers};
+use crate::analyzer::run_analyzers;
 use crate::config::glob::{GlobSet, matches_any_glob};
 use crate::config::rules::{DEFAULT_DUPLICATE_MIN_LINES, DEFAULT_DUPLICATE_MIN_TOKENS};
-use crate::config::{Config, RuleConfig, RuleId, RuleSeverity, RuleThresholds};
+use crate::config::{Config, FindingRuleId, RuleConfig, RuleId, RuleSeverity, RuleThresholds};
 use crate::diff::{DiffSet, FileDiff, HunkId};
 
 pub use ast_diff::{AstDiffRunner, AstDiffSet, AstFileDiff, AstSkipReason, HunkLineMap};
@@ -53,7 +54,7 @@ pub fn all_rules() -> Vec<Box<dyn Rule>> {
 }
 
 /// High-level category for a smell rule per `PRD.md` section 4.3.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuleCategory {
     /// Secret leaks, credential patterns, and sensitive environment file edits.
@@ -106,11 +107,12 @@ impl fmt::Display for RuleCategory {
     }
 }
 
-/// Normalized smell finding produced by a [`Rule`] and anchored to exact diff coordinates.
+/// Normalized smell finding produced by a [`Rule`] or Deep Analyzer sidecar and anchored to
+/// exact diff coordinates.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Finding {
     /// Canonical identifier of the rule that produced this finding.
-    pub rule_id: RuleId,
+    pub rule_id: FindingRuleId,
     /// Effective severity after applying `.diffvet.toml` and CLI overrides.
     pub severity: RuleSeverity,
     /// Repository-relative path of the affected file.
@@ -127,6 +129,22 @@ pub struct Finding {
     pub remediation_hint: String,
     /// Stable enclosing [`HunkId`], when anchored to a specific diff hunk.
     pub hunk_id: Option<HunkId>,
+    /// Optional configured analyzer name (e.g. `"roslyn"`) when emitted by a deep analyzer sidecar.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analyzer: Option<String>,
+    /// Optional high-level category hint (used for external sidecar findings in lane promotion and SARIF).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub category: Option<RuleCategory>,
+}
+
+impl Finding {
+    /// Returns the effective [`RuleCategory`] for this finding: explicit [`Self::category`] when
+    /// set, or the built-in [`RuleMetadata::category`] when [`Self::rule_id`] is a built-in rule.
+    #[must_use]
+    pub fn effective_category(&self) -> Option<RuleCategory> {
+        self.category
+            .or_else(|| self.rule_id.as_builtin().map(|id| id.metadata().category))
+    }
 }
 
 /// Shared read-only context passed to every [`Rule::analyze`] invocation.
@@ -423,7 +441,8 @@ impl RuleEngine {
         &self.rules
     }
 
-    /// Runs all enabled registered rules against `diff` using `config`.
+    /// Runs all enabled registered rules (and any configured `[[analyzers]]` sidecars) against
+    /// `diff` using `config`.
     ///
     /// Findings are filtered by per-rule `ignore` globs, stamped with the effective
     /// configured [`RuleSeverity`], and sorted deterministically by
@@ -434,12 +453,21 @@ impl RuleEngine {
     }
 
     /// Runs a complete single-pass analysis of `diff` using `config`, combining all enabled
-    /// Tier 1 & Tier 2 smell rules with mechanical churn classification, risk-based review
-    /// lanes (`Flagged`, `CoreLogic`, `Mechanical`), and [`crate::ReviewBudget`] summary metrics.
+    /// Tier 1 & Tier 2 smell rules, optional configured `[[analyzers]]` sidecars, mechanical
+    /// churn classification, risk-based review lanes (`Flagged`, `CoreLogic`, `Mechanical`),
+    /// and [`crate::ReviewBudget`] summary metrics.
     #[must_use]
     pub fn analyze_report(&self, diff: &DiffSet, config: &Config) -> AnalysisReport {
-        let (findings, ast_diff) = self.run_rules(diff, config, true);
-        build_analysis_report(diff, config, findings, ast_diff.as_ref(), &self.heuristics)
+        let (findings, ast_diff, analyzer_output) = self.run_rules(diff, config, true);
+        build_analysis_report_with_analyzers(
+            diff,
+            config,
+            findings,
+            ast_diff.as_ref(),
+            &self.heuristics,
+            analyzer_output.metadata,
+            analyzer_output.diagnostics,
+        )
     }
 
     fn run_rules(
@@ -447,7 +475,11 @@ impl RuleEngine {
         diff: &DiffSet,
         config: &Config,
         force_ast: bool,
-    ) -> (Vec<Finding>, Option<AstDiffSet>) {
+    ) -> (
+        Vec<Finding>,
+        Option<AstDiffSet>,
+        crate::analyzer::AnalyzerRunOutput,
+    ) {
         let mut compiled_ignores = BTreeMap::new();
         let mut needs_ast = force_ast;
         let mut needs_fingerprints = false;
@@ -524,6 +556,9 @@ impl RuleEngine {
             }
         }
 
+        let mut analyzer_output = run_analyzers(diff, config);
+        findings.append(&mut analyzer_output.findings);
+
         findings.sort_by(|a, b| {
             a.path
                 .cmp(&b.path)
@@ -534,6 +569,6 @@ impl RuleEngine {
                 .then_with(|| a.title.cmp(&b.title))
         });
 
-        (findings, ast_diff)
+        (findings, ast_diff, analyzer_output)
     }
 }

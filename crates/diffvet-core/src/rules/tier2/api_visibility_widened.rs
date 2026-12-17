@@ -97,7 +97,7 @@ fn analyze_file(
             .hunk_for_change(Some(before_sym.span), after_sym.span);
 
         findings.push(Finding {
-            rule_id: rule.id(),
+            rule_id: rule.id().into(),
             severity,
             path: ast_file.path.clone(),
             line_start: after_sym.span.start_line,
@@ -112,6 +112,8 @@ fn analyze_file(
             ),
             remediation_hint: rule.default_remediation_hint().to_owned(),
             hunk_id,
+            analyzer: None,
+            category: None,
         });
     }
 }

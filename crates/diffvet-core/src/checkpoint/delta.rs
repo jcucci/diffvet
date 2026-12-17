@@ -9,7 +9,7 @@ use crate::checkpoint::{
     Checkpoint, CheckpointResolution, CheckpointStore, CommentResolution, FindingResolution,
     ResolutionStatus, ResolutionSummary,
 };
-use crate::config::{Config, RuleId};
+use crate::config::{Config, FindingRuleId, RuleId};
 use crate::diff::git::{
     UntrackedFileContent, diff_tree_against_working_tree, empty_tree_hash, read_untracked_file,
     resolve_head_sha, resolve_repo_root, verify_tree_object,
@@ -368,14 +368,14 @@ where
     if touched {
         let still_fires = if in_baseline {
             finding_matches_any(
-                finding.rule_id,
+                &finding.rule_id,
                 &current_path_key,
                 mapped_span,
                 baseline_findings,
             )
         } else {
             finding_matches_any(
-                finding.rule_id,
+                &finding.rule_id,
                 &current_path_key,
                 mapped_span,
                 get_delta_findings(),
@@ -409,9 +409,9 @@ where
     // Even when a finding's own lines were not edited directly, cross-file rules
     // (such as `deps.unexpected-lockfile`, `api.visibility-widened`, or `code.duplicate-block`)
     // can be resolved by editing or reverting a companion file.
-    if is_cross_file_rule(finding.rule_id) && in_baseline {
+    if is_cross_file_rule(&finding.rule_id) && in_baseline {
         let still_fires = finding_matches_any(
-            finding.rule_id,
+            &finding.rule_id,
             &current_path_key,
             mapped_span,
             baseline_findings,
@@ -597,25 +597,29 @@ fn find_delta_file_for_checkpoint_path<'a>(
     })
 }
 
-const fn is_file_level_rule(rule_id: RuleId) -> bool {
-    matches!(rule_id, RuleId::DepsUnexpectedLockfile)
+fn is_file_level_rule(rule_id: &FindingRuleId) -> bool {
+    matches!(rule_id.as_builtin(), Some(RuleId::DepsUnexpectedLockfile))
 }
 
-const fn is_cross_file_rule(rule_id: RuleId) -> bool {
+fn is_cross_file_rule(rule_id: &FindingRuleId) -> bool {
     matches!(
-        rule_id,
-        RuleId::DepsUnexpectedLockfile | RuleId::ApiVisibilityWidened | RuleId::CodeDuplicateBlock
+        rule_id.as_builtin(),
+        Some(
+            RuleId::DepsUnexpectedLockfile
+                | RuleId::ApiVisibilityWidened
+                | RuleId::CodeDuplicateBlock
+        )
     )
 }
 
 fn finding_matches_any(
-    rule_id: RuleId,
+    rule_id: &FindingRuleId,
     current_path_key: &str,
     mapped_span: (u32, u32),
     candidates: &[Finding],
 ) -> bool {
     candidates.iter().any(|candidate| {
-        if candidate.rule_id != rule_id {
+        if &candidate.rule_id != rule_id {
             return false;
         }
         if normalize_display_path(&candidate.path) != current_path_key {

@@ -95,7 +95,7 @@ impl Rule for LogVerboseDebugRule {
                     let line_end = *hunk_hit_lines.last().unwrap_or(&line_start);
                     let count = hunk_hit_lines.len();
                     findings.push(Finding {
-                        rule_id: self.id(),
+                        rule_id: self.id().into(),
                         severity,
                         path: file.path.clone(),
                         line_start,
@@ -107,6 +107,8 @@ impl Rule for LogVerboseDebugRule {
                         ),
                         remediation_hint: REMEDIATION_HINT.to_owned(),
                         hunk_id: Some(hunk.id.clone()),
+                        analyzer: None,
+                        category: None,
                     });
                 }
             }
@@ -118,7 +120,7 @@ impl Rule for LogVerboseDebugRule {
                 let line_end = file_hits.last().map_or(line_start, |(line, _)| *line);
                 let count = file_hits.len();
                 findings.push(Finding {
-                    rule_id: self.id(),
+                    rule_id: self.id().into(),
                     severity,
                     path: file.path.clone(),
                     line_start,
@@ -130,6 +132,8 @@ impl Rule for LogVerboseDebugRule {
                     ),
                     remediation_hint: REMEDIATION_HINT.to_owned(),
                     hunk_id: Some(first_hunk_id),
+                    analyzer: None,
+                    category: None,
                 });
             }
         }

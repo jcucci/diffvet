@@ -51,7 +51,7 @@ impl Rule for DepsUnexpectedLockfileRule {
 
             let (line_start, line_end, hunk_id) = first_hunk_anchor(file);
             findings.push(Finding {
-                rule_id: self.id(),
+                rule_id: self.id().into(),
                 severity,
                 path: file.path.clone(),
                 line_start,
@@ -67,6 +67,8 @@ impl Rule for DepsUnexpectedLockfileRule {
                 ),
                 remediation_hint: REMEDIATION_HINT.to_owned(),
                 hunk_id,
+                analyzer: None,
+                category: None,
             });
         }
 

@@ -1,0 +1,402 @@
+//! `[[analyzers]]` configuration for out-of-process Deep Analyzer sidecars.
+
+use std::collections::{BTreeMap, HashSet};
+use std::path::Path;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+
+use super::error::{ConfigError, ConfigSource};
+use super::glob::validate_glob_pattern;
+use super::rules::{ExternalRuleConfig, RawExternalRuleEntry, apply_external_rule_entry};
+
+/// Default per-analyzer execution timeout in milliseconds (15 seconds).
+pub const DEFAULT_ANALYZER_TIMEOUT_MS: u64 = 15_000;
+
+/// Resolved configuration for a single out-of-process Deep Analyzer sidecar (`[[analyzers]]`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AnalyzerConfig {
+    /// Unique analyzer name (e.g. `"roslyn"`, `"mypy"`, `"tsserver"`).
+    ///
+    /// Also acts as the rule-ID prefix for global `[rules]` overrides (e.g. `"roslyn.CS0168"`).
+    pub name: String,
+    /// Command and arguments executed directly without a shell (`[program, arg1, ...]`).
+    pub command: Vec<String>,
+    /// Lowercase file extensions (without leading `.`) that trigger this analyzer (e.g. `["cs"]`).
+    pub extensions: Vec<String>,
+    /// Whether this analyzer is active. Set `enabled = false` in a higher config layer to disable.
+    pub enabled: bool,
+    /// Maximum wall-clock execution timeout in milliseconds before the sidecar is killed.
+    pub timeout_ms: u64,
+    /// Optional analyzer-level path ignore globs (matched paths are omitted from findings).
+    pub ignore: Vec<String>,
+    /// Optional free-form analyzer options serialized verbatim into the protocol request `options`.
+    pub options: serde_json::Map<String, serde_json::Value>,
+    /// Optional analyzer-scoped rule severity overrides and per-rule path ignore globs.
+    pub rules: BTreeMap<String, ExternalRuleConfig>,
+    /// Whether this analyzer's `command` originated from a trusted source (user config or explicit
+    /// CLI `--trust-analyzers` opt-in). Untrusted repository-defined commands are never spawned.
+    pub trusted: bool,
+}
+
+impl AnalyzerConfig {
+    /// Returns the configured execution timeout as a [`Duration`].
+    #[must_use]
+    pub const fn timeout(&self) -> Duration {
+        Duration::from_millis(self.timeout_ms)
+    }
+
+    /// Returns `true` when `path` has a file extension matching [`Self::extensions`]
+    /// (case-insensitive ASCII comparison).
+    #[must_use]
+    pub fn matches_path(&self, path: &Path) -> bool {
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            return false;
+        };
+        self.extensions
+            .iter()
+            .any(|configured| configured.eq_ignore_ascii_case(ext))
+    }
+}
+
+/// Partial TOML table representation of one `[[analyzers]]` entry.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RawAnalyzerConfig {
+    pub(crate) name: Option<String>,
+    pub(crate) command: Option<Vec<String>>,
+    pub(crate) extensions: Option<Vec<String>>,
+    pub(crate) enabled: Option<bool>,
+    pub(crate) timeout_ms: Option<u64>,
+    pub(crate) ignore: Option<Vec<String>>,
+    pub(crate) options: Option<toml::Table>,
+    pub(crate) rules: Option<BTreeMap<String, RawExternalRuleEntry>>,
+}
+
+/// Merges a layer's `[[analyzers]]` entries into `analyzers`, matching existing entries by `name`.
+///
+/// When `trust_commands` is `false` (repository `.diffvet.toml`), defining a new analyzer or
+/// overriding an existing analyzer's `command` marks the entry untrusted until explicitly opted
+/// in (e.g. via `--trust-analyzers`), while tuning non-command fields (`enabled`, `timeout_ms`,
+/// `ignore`, `options`, `rules`, `extensions`) on a user-trusted analyzer preserves trust.
+pub(crate) fn merge_raw_analyzers(
+    analyzers: &mut Vec<AnalyzerConfig>,
+    raw_list: Vec<RawAnalyzerConfig>,
+    source: &ConfigSource,
+    trust_commands: bool,
+) -> Result<(), ConfigError> {
+    let mut seen_in_layer: HashSet<String> = HashSet::with_capacity(raw_list.len());
+
+    for (idx, raw) in raw_list.into_iter().enumerate() {
+        let base_field = format!("analyzers[{idx}]");
+        let name =
+            validate_analyzer_name(raw.name.as_deref(), source, &format!("{base_field}.name"))?;
+
+        if !seen_in_layer.insert(name.clone()) {
+            return Err(ConfigError::InvalidValue {
+                origin: source.clone(),
+                field: format!("{base_field}.name"),
+                message: format!("duplicate analyzer name `{name}` within the same config file"),
+            });
+        }
+
+        if let Some(existing) = analyzers.iter_mut().find(|a| a.name == name) {
+            apply_analyzer_updates(existing, raw, source, &base_field, trust_commands)?;
+        } else {
+            let created = build_new_analyzer(name, raw, source, &base_field, trust_commands)?;
+            analyzers.push(created);
+        }
+    }
+
+    Ok(())
+}
+
+fn validate_analyzer_name(
+    raw_name: Option<&str>,
+    source: &ConfigSource,
+    field: &str,
+) -> Result<String, ConfigError> {
+    let Some(name) = raw_name else {
+        return Err(ConfigError::InvalidValue {
+            origin: source.clone(),
+            field: field.to_owned(),
+            message: "analyzer entry must specify a non-empty `name`".to_owned(),
+        });
+    };
+
+    let trimmed = name.trim();
+    if trimmed.is_empty() {
+        return Err(ConfigError::InvalidValue {
+            origin: source.clone(),
+            field: field.to_owned(),
+            message: "analyzer `name` cannot be empty".to_owned(),
+        });
+    }
+
+    if !trimmed
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+    {
+        return Err(ConfigError::InvalidValue {
+            origin: source.clone(),
+            field: field.to_owned(),
+            message: format!(
+                "analyzer name `{trimmed}` may only contain ASCII letters, digits, `-`, and `_`"
+            ),
+        });
+    }
+
+    Ok(trimmed.to_owned())
+}
+
+fn build_new_analyzer(
+    name: String,
+    raw: RawAnalyzerConfig,
+    source: &ConfigSource,
+    base_field: &str,
+    trust_commands: bool,
+) -> Result<AnalyzerConfig, ConfigError> {
+    let Some(command) = raw.command else {
+        return Err(ConfigError::InvalidValue {
+            origin: source.clone(),
+            field: format!("{base_field}.command"),
+            message: format!(
+                "analyzer `{name}` must specify a non-empty `command` (e.g. `[\"diffvet-roslyn\", \"--stdio\"]`)"
+            ),
+        });
+    };
+    validate_command(&command, source, &format!("{base_field}.command"))?;
+
+    let Some(raw_extensions) = raw.extensions else {
+        return Err(ConfigError::InvalidValue {
+            origin: source.clone(),
+            field: format!("{base_field}.extensions"),
+            message: format!(
+                "analyzer `{name}` must specify at least one file extension (e.g. `[\"cs\"]`)"
+            ),
+        });
+    };
+    let extensions =
+        validate_extensions(raw_extensions, source, &format!("{base_field}.extensions"))?;
+
+    let timeout_ms = match raw.timeout_ms {
+        Some(ms) => {
+            validate_timeout_ms(ms, source, &format!("{base_field}.timeout_ms"))?;
+            ms
+        }
+        None => DEFAULT_ANALYZER_TIMEOUT_MS,
+    };
+
+    let ignore = match raw.ignore {
+        Some(patterns) => {
+            validate_ignore_globs(&patterns, source, &format!("{base_field}.ignore"))?;
+            patterns
+        }
+        None => Vec::new(),
+    };
+
+    let options = match raw.options {
+        Some(table) => toml_table_to_json_map(table),
+        None => serde_json::Map::new(),
+    };
+
+    let mut rules = BTreeMap::new();
+    if let Some(raw_rules) = raw.rules {
+        merge_analyzer_rules(
+            &mut rules,
+            raw_rules,
+            source,
+            &format!("{base_field}.rules"),
+        )?;
+    }
+
+    Ok(AnalyzerConfig {
+        name,
+        command,
+        extensions,
+        enabled: raw.enabled.unwrap_or(true),
+        timeout_ms,
+        ignore,
+        options,
+        rules,
+        trusted: trust_commands,
+    })
+}
+
+fn apply_analyzer_updates(
+    existing: &mut AnalyzerConfig,
+    raw: RawAnalyzerConfig,
+    source: &ConfigSource,
+    base_field: &str,
+    trust_commands: bool,
+) -> Result<(), ConfigError> {
+    if let Some(command) = raw.command {
+        validate_command(&command, source, &format!("{base_field}.command"))?;
+        existing.command = command;
+        existing.trusted = trust_commands;
+    }
+
+    if let Some(raw_extensions) = raw.extensions {
+        existing.extensions =
+            validate_extensions(raw_extensions, source, &format!("{base_field}.extensions"))?;
+    }
+
+    if let Some(enabled) = raw.enabled {
+        existing.enabled = enabled;
+    }
+
+    if let Some(timeout_ms) = raw.timeout_ms {
+        validate_timeout_ms(timeout_ms, source, &format!("{base_field}.timeout_ms"))?;
+        existing.timeout_ms = timeout_ms;
+    }
+
+    if let Some(ignore) = raw.ignore {
+        validate_ignore_globs(&ignore, source, &format!("{base_field}.ignore"))?;
+        existing.ignore = ignore;
+    }
+
+    if let Some(table) = raw.options {
+        let converted = toml_table_to_json_map(table);
+        for (key, value) in converted {
+            existing.options.insert(key, value);
+        }
+    }
+
+    if let Some(raw_rules) = raw.rules {
+        merge_analyzer_rules(
+            &mut existing.rules,
+            raw_rules,
+            source,
+            &format!("{base_field}.rules"),
+        )?;
+    }
+
+    Ok(())
+}
+
+fn validate_command(
+    command: &[String],
+    source: &ConfigSource,
+    field: &str,
+) -> Result<(), ConfigError> {
+    let Some(program) = command.first() else {
+        return Err(ConfigError::InvalidValue {
+            origin: source.clone(),
+            field: field.to_owned(),
+            message: "analyzer `command` must specify at least a program name".to_owned(),
+        });
+    };
+
+    if program.trim().is_empty() {
+        return Err(ConfigError::InvalidValue {
+            origin: source.clone(),
+            field: format!("{field}[0]"),
+            message: "analyzer command program name cannot be empty".to_owned(),
+        });
+    }
+
+    Ok(())
+}
+
+fn validate_extensions(
+    raw_extensions: Vec<String>,
+    source: &ConfigSource,
+    field: &str,
+) -> Result<Vec<String>, ConfigError> {
+    if raw_extensions.is_empty() {
+        return Err(ConfigError::InvalidValue {
+            origin: source.clone(),
+            field: field.to_owned(),
+            message: "analyzer `extensions` cannot be empty".to_owned(),
+        });
+    }
+
+    let mut normalized = Vec::with_capacity(raw_extensions.len());
+    for (idx, raw) in raw_extensions.into_iter().enumerate() {
+        let cleaned = raw.trim().trim_start_matches('.').to_ascii_lowercase();
+        if cleaned.is_empty() || cleaned.contains(['/', '\\', '*']) {
+            return Err(ConfigError::InvalidValue {
+                origin: source.clone(),
+                field: format!("{field}[{idx}]"),
+                message: format!(
+                    "invalid extension `{raw}`; expected a plain file extension such as `cs`, `ts`, or `py`"
+                ),
+            });
+        }
+        if !normalized.contains(&cleaned) {
+            normalized.push(cleaned);
+        }
+    }
+
+    Ok(normalized)
+}
+
+fn validate_timeout_ms(
+    timeout_ms: u64,
+    source: &ConfigSource,
+    field: &str,
+) -> Result<(), ConfigError> {
+    if timeout_ms == 0 {
+        return Err(ConfigError::InvalidValue {
+            origin: source.clone(),
+            field: field.to_owned(),
+            message: "`timeout_ms` must be greater than 0".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+fn validate_ignore_globs(
+    patterns: &[String],
+    source: &ConfigSource,
+    field: &str,
+) -> Result<(), ConfigError> {
+    for (idx, pattern) in patterns.iter().enumerate() {
+        validate_glob_pattern(pattern, source, &format!("{field}[{idx}]"))?;
+    }
+    Ok(())
+}
+
+fn merge_analyzer_rules(
+    rules: &mut BTreeMap<String, ExternalRuleConfig>,
+    raw_rules: BTreeMap<String, RawExternalRuleEntry>,
+    source: &ConfigSource,
+    base_field: &str,
+) -> Result<(), ConfigError> {
+    for (raw_id, entry) in raw_rules {
+        let trimmed = raw_id.trim();
+        if trimmed.is_empty() {
+            return Err(ConfigError::InvalidValue {
+                origin: source.clone(),
+                field: base_field.to_owned(),
+                message: "analyzer rule ID cannot be empty".to_owned(),
+            });
+        }
+        let field = format!("{base_field}.{trimmed}");
+        let config = rules.entry(trimmed.to_owned()).or_default();
+        apply_external_rule_entry(config, entry, source, &field)?;
+    }
+    Ok(())
+}
+
+fn toml_table_to_json_map(table: toml::Table) -> serde_json::Map<String, serde_json::Value> {
+    table
+        .into_iter()
+        .map(|(k, v)| (k, toml_value_to_json(v)))
+        .collect()
+}
+
+fn toml_value_to_json(value: toml::Value) -> serde_json::Value {
+    match value {
+        toml::Value::String(s) => serde_json::Value::String(s),
+        toml::Value::Integer(i) => serde_json::Value::Number(i.into()),
+        toml::Value::Float(f) => serde_json::Number::from_f64(f)
+            .map_or(serde_json::Value::Null, serde_json::Value::Number),
+        toml::Value::Boolean(b) => serde_json::Value::Bool(b),
+        toml::Value::Datetime(dt) => serde_json::Value::String(dt.to_string()),
+        toml::Value::Array(items) => {
+            serde_json::Value::Array(items.into_iter().map(toml_value_to_json).collect())
+        }
+        toml::Value::Table(table) => serde_json::Value::Object(toml_table_to_json_map(table)),
+    }
+}

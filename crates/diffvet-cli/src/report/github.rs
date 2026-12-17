@@ -4,7 +4,8 @@ use std::fmt::Write as _;
 use std::path::Path;
 
 use diffvet_core::{
-    AnalysisReport, Finding, RuleSeverity, normalize_display_path, normalize_line_span,
+    AnalysisReport, AnalyzerDiagnosticLevel, Finding, RuleSeverity, normalize_display_path,
+    normalize_line_span,
 };
 
 use super::ordered_finding_groups;
@@ -16,7 +17,7 @@ use super::ordered_finding_groups;
 /// active findings.
 #[must_use]
 pub fn format_github(report: &AnalysisReport) -> String {
-    if report.findings.is_empty() {
+    if report.findings.is_empty() && report.analyzer_diagnostics.is_empty() {
         return String::new();
     }
 
@@ -47,6 +48,16 @@ pub fn format_github(report: &AnalysisReport) -> String {
                 );
             }
         }
+    }
+
+    for diag in &report.analyzer_diagnostics {
+        let command = match diag.level {
+            AnalyzerDiagnosticLevel::Warn => "warning",
+            AnalyzerDiagnosticLevel::Info => "notice",
+        };
+        let title = escape_github_property(&format!("[analyzer:{}]", diag.analyzer));
+        let message = escape_github_data(&diag.message);
+        let _ = writeln!(out, "::{command} title={title}::{message}");
     }
 
     out
@@ -132,7 +143,10 @@ fn format_annotation_message(finding: &Finding) -> String {
         }
         (true, true) => {
             if title.is_empty() {
-                finding.rule_id.metadata().short_description.to_owned()
+                finding.rule_id.as_builtin().map_or_else(
+                    || finding.rule_id.as_str().to_owned(),
+                    |id| id.metadata().short_description.to_owned(),
+                )
             } else {
                 title.to_owned()
             }
@@ -191,6 +205,8 @@ mod tests {
             findings: Vec::new(),
             files: Vec::new(),
             budget: empty_budget(0, 0, 0, 0),
+            analyzer_metadata: Vec::new(),
+            analyzer_diagnostics: Vec::new(),
         };
         assert_eq!(format_github(&report), "");
     }
@@ -201,7 +217,7 @@ mod tests {
             source_label: "origin/main...HEAD".to_owned(),
             findings: vec![
                 Finding {
-                    rule_id: RuleId::SecEnvOrSecret,
+                    rule_id: RuleId::SecEnvOrSecret.into(),
                     severity: RuleSeverity::Error,
                     path: PathBuf::from(r".\src\a,b:c%1.rs"),
                     line_start: 10,
@@ -210,9 +226,11 @@ mod tests {
                     explanation: "Line 10 has 100% real key:\r\nredact it.".to_owned(),
                     remediation_hint: "Rotate key, then remove.".to_owned(),
                     hunk_id: None,
+                    analyzer: None,
+                    category: None,
                 },
                 Finding {
-                    rule_id: RuleId::ErrSwallowedCatch,
+                    rule_id: RuleId::ErrSwallowedCatch.into(),
                     severity: RuleSeverity::Warn,
                     path: PathBuf::from("src/worker.ts"),
                     line_start: 4,
@@ -221,9 +239,11 @@ mod tests {
                     explanation: "Empty catch block.".to_owned(),
                     remediation_hint: String::new(),
                     hunk_id: None,
+                    analyzer: None,
+                    category: None,
                 },
                 Finding {
-                    rule_id: RuleId::CodeComplexitySpike,
+                    rule_id: RuleId::CodeComplexitySpike.into(),
                     severity: RuleSeverity::Info,
                     path: PathBuf::from("src/complex.rs"),
                     line_start: 20,
@@ -232,9 +252,11 @@ mod tests {
                     explanation: String::new(),
                     remediation_hint: "Split helper.".to_owned(),
                     hunk_id: None,
+                    analyzer: None,
+                    category: None,
                 },
                 Finding {
-                    rule_id: RuleId::CodeDuplicateBlock,
+                    rule_id: RuleId::CodeDuplicateBlock.into(),
                     severity: RuleSeverity::Off,
                     path: PathBuf::from("src/dup.rs"),
                     line_start: 1,
@@ -243,10 +265,14 @@ mod tests {
                     explanation: "Should be skipped".to_owned(),
                     remediation_hint: String::new(),
                     hunk_id: None,
+                    analyzer: None,
+                    category: None,
                 },
             ],
             files: Vec::new(),
             budget: empty_budget(3, 1, 1, 1),
+            analyzer_metadata: Vec::new(),
+            analyzer_diagnostics: Vec::new(),
         };
 
         let out = format_github(&report);

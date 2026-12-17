@@ -810,6 +810,24 @@ pub struct AppState {
     elapsed_override: Option<Duration>,
 }
 
+fn summarize_analyzer_warnings(report: &AnalysisReport) -> Option<String> {
+    let warnings: Vec<&diffvet_core::AnalyzerDiagnostic> = report
+        .analyzer_diagnostics
+        .iter()
+        .filter(|d| d.level == diffvet_core::AnalyzerDiagnosticLevel::Warn)
+        .collect();
+    let first = warnings.first()?;
+    if warnings.len() == 1 {
+        Some(format!("Warning: {}", first.message))
+    } else {
+        Some(format!(
+            "{} analyzer warnings (first: {})",
+            warnings.len(),
+            first.message
+        ))
+    }
+}
+
 impl AppState {
     /// Initializes a new [`AppState`] from [`ReviewSessionInput`].
     #[must_use]
@@ -829,6 +847,7 @@ impl AppState {
         let line_number_mode = input.config.ui.line_numbers;
         let show_sidebar = input.config.ui.show_sidebar;
         let sidebar_width = input.config.ui.sidebar_width;
+        let initial_status_message = summarize_analyzer_warnings(&input.report);
         let mut state = Self {
             diff: input.diff,
             report: input.report,
@@ -862,7 +881,7 @@ impl AppState {
             composer: None,
             pending_editor_handoff: None,
             gate_verdict: None,
-            status_message: None,
+            status_message: initial_status_message,
             should_quit: false,
             outcome: None,
             started_at: Instant::now(),
@@ -2701,7 +2720,7 @@ impl AppState {
         }
 
         let (rule_id, hunk_id) = match self.report.findings.get(finding_index) {
-            Some(f) => (f.rule_id, f.hunk_id.clone()),
+            Some(f) => (f.rule_id.clone(), f.hunk_id.clone()),
             None => return,
         };
 
@@ -2760,7 +2779,7 @@ impl AppState {
         }
 
         let (rule_id, hunk_id) = match self.report.findings.get(finding_index) {
-            Some(f) => (f.rule_id, f.hunk_id.clone()),
+            Some(f) => (f.rule_id.clone(), f.hunk_id.clone()),
             None => return,
         };
 

@@ -78,7 +78,7 @@ impl Rule for ErrSwallowedCatchRule {
                     .hunk_for_change(matched_before.map(|b| b.span), after_catch.span);
 
                 findings.push(Finding {
-                    rule_id: self.id(),
+                    rule_id: self.id().into(),
                     severity,
                     path: ast_file.path.clone(),
                     line_start: after_catch.span.start_line,
@@ -87,6 +87,8 @@ impl Rule for ErrSwallowedCatchRule {
                     explanation,
                     remediation_hint: self.default_remediation_hint().to_owned(),
                     hunk_id,
+                    analyzer: None,
+                    category: None,
                 });
             }
         }

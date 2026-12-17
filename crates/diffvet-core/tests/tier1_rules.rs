@@ -1135,7 +1135,7 @@ fn engine_registers_custom_rules_and_enforces_ignore_globs_centrally() {
         fn analyze(&self, _ctx: &AnalysisContext<'_>) -> Vec<Finding> {
             vec![
                 Finding {
-                    rule_id: self.id(),
+                    rule_id: self.id().into(),
                     severity: RuleSeverity::Warn,
                     path: PathBuf::from("ignored/file.rs"),
                     line_start: 1,
@@ -1144,9 +1144,11 @@ fn engine_registers_custom_rules_and_enforces_ignore_globs_centrally() {
                     explanation: "Should be filtered by engine".to_owned(),
                     remediation_hint: self.default_remediation_hint().to_owned(),
                     hunk_id: None,
+                    analyzer: None,
+                    category: None,
                 },
                 Finding {
-                    rule_id: self.id(),
+                    rule_id: self.id().into(),
                     severity: RuleSeverity::Warn,
                     path: PathBuf::from("src/kept.rs"),
                     line_start: 5,
@@ -1155,6 +1157,8 @@ fn engine_registers_custom_rules_and_enforces_ignore_globs_centrally() {
                     explanation: "Should be preserved".to_owned(),
                     remediation_hint: self.default_remediation_hint().to_owned(),
                     hunk_id: None,
+                    analyzer: None,
+                    category: None,
                 },
             ]
         }
@@ -1626,7 +1630,7 @@ fn engine_replace_upgrades_existing_rule_without_duplicating() {
 
         fn analyze(&self, _ctx: &AnalysisContext<'_>) -> Vec<Finding> {
             vec![Finding {
-                rule_id: self.id(),
+                rule_id: self.id().into(),
                 severity: RuleSeverity::Warn,
                 path: PathBuf::from("src/lib.rs"),
                 line_start: 1,
@@ -1635,6 +1639,8 @@ fn engine_replace_upgrades_existing_rule_without_duplicating() {
                 explanation: "Emitted by replacement rule".to_owned(),
                 remediation_hint: self.default_remediation_hint().to_owned(),
                 hunk_id: None,
+                analyzer: None,
+                category: None,
             }]
         }
     }

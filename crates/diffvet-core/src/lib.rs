@@ -6,6 +6,7 @@
 //! configuration, and the AIDLC prompt compiler.
 
 pub mod analysis;
+pub mod analyzer;
 pub mod checkpoint;
 pub mod config;
 pub mod diff;
@@ -15,7 +16,14 @@ pub mod rules;
 
 pub use analysis::{
     AnalysisReport, FileAnalysis, FlagReason, HunkAnalysis, MechanicalReason, ReviewBudget,
-    ReviewLane, build_analysis_report,
+    ReviewLane, build_analysis_report, build_analysis_report_with_analyzers,
+};
+pub use analyzer::{
+    AnalyzeFileRequest, AnalyzeHunkRequest, AnalyzeRequest, AnalyzerDiagnostic,
+    AnalyzerDiagnosticKind, AnalyzerDiagnosticLevel, AnalyzerMetadata, AnalyzerRunOutput,
+    DEEP_ANALYZER_PROTOCOL_VERSION, SidecarDiagnostic, SidecarDiagnosticLevel, SidecarDone,
+    SidecarFinding, SidecarHello, SidecarMessage, SidecarMetadata, run_analyzers,
+    run_single_analyzer,
 };
 pub use checkpoint::{
     CHECKPOINT_SCHEMA_VERSION, CHECKPOINTS_SUBDIR, Checkpoint, CheckpointDelta, CheckpointInput,
@@ -25,9 +33,10 @@ pub use checkpoint::{
 };
 
 pub use config::{
-    AidlcConfig, AnsiColor, BorderStyle, CliOverrides, ColorSpec, Config, ConfigError,
-    ConfigLoadOptions, ConfigSource, EditorMode, KeyAction, KeyChord, KeyCode, KeyConflictKind,
-    KeyModifiers, KeyStroke, KeybindingsConfig, LineNumberMode, LoadedConfig, MIN_SIDEBAR_WIDTH,
+    AidlcConfig, AnalyzerConfig, AnsiColor, BorderStyle, CliOverrides, ColorSpec, Config,
+    ConfigError, ConfigLoadOptions, ConfigSource, DEFAULT_ANALYZER_TIMEOUT_MS, EditorMode,
+    ExternalRuleConfig, FindingRuleId, KeyAction, KeyChord, KeyCode, KeyConflictKind, KeyModifiers,
+    KeyStroke, KeybindingsConfig, LineNumberMode, LoadedConfig, MIN_SIDEBAR_WIDTH,
     MechanicalConfig, OutputConfig, OutputTarget, REPO_CONFIG_FILE_NAME, RuleConfig, RuleId,
     RuleSeverity, RuleThresholds, RulesConfig, ThemeConfig, ThemePreset, ThemeToken,
     USER_CONFIG_SUBPATH, UiConfig, discover_repo_config, discover_user_config, find_repo_root,

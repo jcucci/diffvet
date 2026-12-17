@@ -113,6 +113,7 @@ fn prepare_review_session(
     options.skip_user_config = skip_user_config;
     options.cli_overrides = CliOverrides {
         output_target: args.output.clone(),
+        trust_repo_analyzers: args.trust_analyzers,
         ..CliOverrides::default()
     };
     let loaded = Config::load_with_options(&options)?;
@@ -152,6 +153,7 @@ fn run_check(
 ) -> diffvet_core::Result<ExitCode> {
     let mut options = ConfigLoadOptions::for_dir(start_dir);
     options.skip_user_config = skip_user_config;
+    options.cli_overrides.trust_repo_analyzers = args.trust_analyzers;
     let loaded = Config::load_with_options(&options)?;
 
     let engine = RuleEngine::with_all_defaults();
@@ -372,6 +374,7 @@ mod tests {
                 sarif_out: None,
                 markdown_out: None,
                 fail_on: None,
+                trust_analyzers: false,
             }),
             &temp_non_git,
             true,
@@ -391,6 +394,7 @@ mod tests {
                 sarif_out: None,
                 markdown_out: None,
                 fail_on: None,
+                trust_analyzers: false,
             }),
             &temp_non_git,
             true,
@@ -407,6 +411,7 @@ mod tests {
                 staged: false,
                 since_last: false,
                 output: None,
+                trust_analyzers: false,
             }),
             &temp_non_git,
             true,
@@ -427,6 +432,7 @@ mod tests {
                 staged: false,
                 since_last: false,
                 output: Some("bogus".to_owned()),
+                trust_analyzers: false,
             }),
             Path::new("."),
             true,

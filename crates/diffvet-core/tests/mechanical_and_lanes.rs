@@ -1097,7 +1097,7 @@ fn review_regressions_unanchored_findings_promote_file_and_hunks() {
         )],
     );
     let unanchored = vec![diffvet_core::Finding {
-        rule_id: RuleId::CodeStubOrSleep,
+        rule_id: RuleId::CodeStubOrSleep.into(),
         severity: RuleSeverity::Warn,
         path: PathBuf::from("src/Model.g.cs"),
         line_start: 1,
@@ -1106,6 +1106,8 @@ fn review_regressions_unanchored_findings_promote_file_and_hunks() {
         explanation: "Unanchored file-level finding".to_owned(),
         remediation_hint: "Fix it".to_owned(),
         hunk_id: None,
+        analyzer: None,
+        category: None,
     }];
     let unanchored_report = diffvet_core::build_analysis_report(
         &gen_diff,

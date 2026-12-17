@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 
 use crate::config::aidlc::DEFAULT_APPROVE_PROMPT;
-use crate::config::{AidlcConfig, RuleId, RuleSeverity};
+use crate::config::{AidlcConfig, FindingRuleId, RuleId, RuleSeverity};
 use crate::prompt::{
     CommentAnchor, CompiledPrompt, DiffScopeSummary, GateVerdict, PromptInput, ReviewComment,
     normalize_display_path, normalize_line_span,
@@ -51,7 +51,7 @@ struct FindingDedupKey {
     path: String,
     line_start: u32,
     line_end: u32,
-    rule_id: RuleId,
+    rule_id: FindingRuleId,
     title: String,
     remediation: String,
 }
@@ -62,7 +62,7 @@ struct NormalizedFinding {
     line_start: u32,
     line_end: u32,
     severity: RuleSeverity,
-    rule_id: RuleId,
+    rule_id: FindingRuleId,
     title: String,
     remediation: String,
 }
@@ -165,8 +165,10 @@ fn collect_grouped_findings(
         let path = normalize_display_path(&finding.path);
         let (line_start, line_end) = normalize_line_span(finding.line_start, finding.line_end);
         let title = normalize_inline_text(&finding.title);
-        let remediation = overrides
-            .get(&finding.rule_id)
+        let remediation = finding
+            .rule_id
+            .as_builtin()
+            .and_then(|builtin| overrides.get(&builtin))
             .map(|text| normalize_inline_text(text))
             .filter(|text| !text.is_empty())
             .unwrap_or_else(|| normalize_inline_text(&finding.remediation_hint));
@@ -175,7 +177,7 @@ fn collect_grouped_findings(
             path: path.clone(),
             line_start,
             line_end,
-            rule_id: finding.rule_id,
+            rule_id: finding.rule_id.clone(),
             title: title.clone(),
             remediation: remediation.clone(),
         };
@@ -185,7 +187,7 @@ fn collect_grouped_findings(
             line_start,
             line_end,
             severity: finding.severity,
-            rule_id: finding.rule_id,
+            rule_id: finding.rule_id.clone(),
             title,
             remediation,
         };

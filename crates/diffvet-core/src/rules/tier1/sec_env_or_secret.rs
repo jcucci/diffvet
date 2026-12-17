@@ -43,7 +43,7 @@ impl Rule for SecEnvOrSecretRule {
                     |n| n.to_string_lossy().into_owned(),
                 );
                 findings.push(Finding {
-                    rule_id: self.id(),
+                    rule_id: self.id().into(),
                     severity,
                     path: file.path.clone(),
                     line_start,
@@ -55,6 +55,8 @@ impl Rule for SecEnvOrSecretRule {
                     ),
                     remediation_hint: REMEDIATION_HINT.to_owned(),
                     hunk_id,
+                    analyzer: None,
+                    category: None,
                 });
                 continue;
             }
@@ -72,7 +74,7 @@ impl Rule for SecEnvOrSecretRule {
                     };
                     let line_no = line.new_line_no.unwrap_or_else(|| hunk.new_start.max(1));
                     findings.push(Finding {
-                        rule_id: self.id(),
+                        rule_id: self.id().into(),
                         severity,
                         path: file.path.clone(),
                         line_start: line_no,
@@ -84,6 +86,8 @@ impl Rule for SecEnvOrSecretRule {
                         ),
                         remediation_hint: REMEDIATION_HINT.to_owned(),
                         hunk_id: Some(hunk.id.clone()),
+                        analyzer: None,
+                        category: None,
                     });
                 }
             }

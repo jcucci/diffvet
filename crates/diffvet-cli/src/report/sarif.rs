@@ -1,12 +1,13 @@
 //! SARIF 2.1.0 report formatter compatible with GitHub Code Scanning and CI security tools.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::Path;
 
 use diffvet_core::{
-    AnalysisReport, CheckpointResolution, Finding, HunkId, RULE_CATALOG_HELP_URI, RuleId,
-    RuleMetadata, RuleSeverity, all_rule_metadata, normalize_display_path, normalize_line_span,
+    AnalysisReport, AnalyzerDiagnostic, AnalyzerDiagnosticLevel, CheckpointResolution, Finding,
+    HunkId, RULE_CATALOG_HELP_URI, RuleMetadata, RuleSeverity, all_rule_metadata,
+    normalize_display_path, normalize_line_span,
 };
 use serde::Serialize;
 
@@ -32,18 +33,34 @@ pub fn format_sarif(
     resolution: Option<&CheckpointResolution>,
 ) -> diffvet_core::Result<String> {
     let all_meta = all_rule_metadata();
-    let rule_indices: BTreeMap<RuleId, usize> = all_meta
-        .iter()
-        .enumerate()
-        .map(|(idx, meta)| (meta.id, idx))
-        .collect();
+    let mut rule_indices: BTreeMap<String, usize> = BTreeMap::new();
+    let mut used_names: BTreeSet<String> = BTreeSet::new();
+    let mut rules: Vec<SarifReportingDescriptor> = Vec::with_capacity(all_meta.len());
 
-    let rules: Vec<SarifReportingDescriptor> = all_meta.iter().map(build_rule_descriptor).collect();
+    for meta in &all_meta {
+        rule_indices.insert(meta.id.as_str().to_owned(), rules.len());
+        used_names.insert(meta.name.to_owned());
+        rules.push(build_rule_descriptor(meta));
+    }
+
+    for finding in &report.findings {
+        let id = finding.rule_id.as_str();
+        if !rule_indices.contains_key(id) {
+            rule_indices.insert(id.to_owned(), rules.len());
+            rules.push(build_external_rule_descriptor(finding, &mut used_names));
+        }
+    }
 
     let results: Vec<SarifResult<'_>> = report
         .findings
         .iter()
         .map(|finding| build_result(finding, &rule_indices))
+        .collect();
+
+    let tool_execution_notifications: Vec<SarifNotification> = report
+        .analyzer_diagnostics
+        .iter()
+        .map(build_execution_notification)
         .collect();
 
     let mut original_uri_base_ids = BTreeMap::new();
@@ -72,6 +89,7 @@ pub fn format_sarif(
             original_uri_base_ids,
             invocations: vec![SarifInvocation {
                 execution_successful: true,
+                tool_execution_notifications,
             }],
             results,
             properties: SarifRunProperties {
@@ -137,8 +155,8 @@ fn build_rule_descriptor(meta: &RuleMetadata) -> SarifReportingDescriptor {
     );
 
     SarifReportingDescriptor {
-        id: meta.id.as_str(),
-        name: meta.name,
+        id: meta.id.as_str().to_owned(),
+        name: meta.name.to_owned(),
         short_description: SarifMultiformatMessage {
             text: meta.short_description.to_owned(),
             markdown: None,
@@ -157,23 +175,155 @@ fn build_rule_descriptor(meta: &RuleMetadata) -> SarifReportingDescriptor {
         },
         properties: SarifRuleProperties {
             category: meta.category.as_str(),
-            tags: meta.tags,
+            tags: meta.tags.iter().map(|t| (*t).to_owned()).collect(),
             precision: meta.precision,
             security_severity: meta.security_severity,
         },
     }
 }
 
+/// Maximum length for SARIF `shortDescription.text` per GitHub Code Scanning limits.
+const MAX_SARIF_SHORT_DESCRIPTION_CHARS: usize = 1024;
+
+fn build_external_rule_descriptor(
+    finding: &Finding,
+    used_names: &mut BTreeSet<String>,
+) -> SarifReportingDescriptor {
+    let id = finding.rule_id.as_str().to_owned();
+    let name = unique_external_rule_sarif_name(&id, used_names);
+    let analyzer_label = finding.analyzer.as_deref().unwrap_or("deep-analyzer");
+    let category = finding
+        .effective_category()
+        .map_or("Deep Analysis", |cat| cat.as_str());
+    let raw_short_desc = if finding.title.trim().is_empty() {
+        format!("Deep analyzer rule `{id}` from `{analyzer_label}`")
+    } else {
+        finding.title.trim().to_owned()
+    };
+    let short_desc = truncate_sarif_text(&raw_short_desc, MAX_SARIF_SHORT_DESCRIPTION_CHARS);
+    let full_desc = if finding.explanation.trim().is_empty() {
+        raw_short_desc
+    } else {
+        finding.explanation.trim().to_owned()
+    };
+    let hint = finding.remediation_hint.trim();
+    let help_text = if hint.is_empty() {
+        full_desc.clone()
+    } else {
+        format!("{full_desc} Remediation: {hint}")
+    };
+    let help_markdown = if hint.is_empty() {
+        format!("**Analyzer:** `{analyzer_label}`\n\n{full_desc}")
+    } else {
+        format!("**Analyzer:** `{analyzer_label}`\n\n{full_desc}\n\n**Remediation:** {hint}")
+    };
+
+    let mut tags = vec![
+        "diffvet".to_owned(),
+        "deep-analyzer".to_owned(),
+        analyzer_label.to_owned(),
+    ];
+    if let Some(cat) = finding.effective_category() {
+        tags.push(cat.as_str().to_ascii_lowercase().replace(' ', "-"));
+    }
+
+    SarifReportingDescriptor {
+        id,
+        name,
+        short_description: SarifMultiformatMessage {
+            text: short_desc,
+            markdown: None,
+        },
+        full_description: SarifMultiformatMessage {
+            text: full_desc,
+            markdown: None,
+        },
+        help_uri: TOOL_INFORMATION_URI,
+        help: SarifMultiformatMessage {
+            text: help_text,
+            markdown: Some(help_markdown),
+        },
+        default_configuration: SarifReportingConfiguration {
+            level: severity_to_sarif_level(finding.severity),
+        },
+        properties: SarifRuleProperties {
+            category,
+            tags,
+            precision: "high",
+            security_severity: None,
+        },
+    }
+}
+
+fn unique_external_rule_sarif_name(rule_id: &str, used_names: &mut BTreeSet<String>) -> String {
+    let base = external_rule_sarif_name(rule_id);
+    if used_names.insert(base.clone()) {
+        return base;
+    }
+
+    let mut suffix: usize = 2;
+    loop {
+        let candidate = format!("{base}{suffix}");
+        if used_names.insert(candidate.clone()) {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
+fn truncate_sarif_text(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_owned();
+    }
+    let keep = max_chars.saturating_sub(3);
+    let mut out: String = text.chars().take(keep).collect();
+    out.push_str("...");
+    out
+}
+
+fn external_rule_sarif_name(rule_id: &str) -> String {
+    let mut name = String::new();
+    for part in rule_id.split(|c: char| !c.is_ascii_alphanumeric()) {
+        let mut chars = part.chars();
+        if let Some(first) = chars.next() {
+            name.push(first.to_ascii_uppercase());
+            for ch in chars {
+                name.push(ch);
+            }
+        }
+    }
+    if name.is_empty() {
+        "DeepAnalyzerRule".to_owned()
+    } else {
+        name
+    }
+}
+
+fn build_execution_notification(diag: &AnalyzerDiagnostic) -> SarifNotification {
+    let level = match diag.level {
+        AnalyzerDiagnosticLevel::Warn => "warning",
+        AnalyzerDiagnosticLevel::Info => "note",
+    };
+    SarifNotification {
+        level,
+        message: SarifMessage {
+            text: format!("[{}] {}", diag.analyzer, diag.message),
+        },
+    }
+}
+
 fn build_result<'a>(
     finding: &'a Finding,
-    rule_indices: &BTreeMap<RuleId, usize>,
+    rule_indices: &BTreeMap<String, usize>,
 ) -> SarifResult<'a> {
     let (start_line, end_line) = normalize_line_span(finding.line_start, finding.line_end);
-    let meta = finding.rule_id.metadata();
+    let category = finding
+        .effective_category()
+        .map_or("Deep Analysis", |cat| cat.as_str());
 
     SarifResult {
         rule_id: finding.rule_id.as_str(),
-        rule_index: rule_indices.get(&finding.rule_id).copied(),
+        rule_index: rule_indices.get(finding.rule_id.as_str()).copied(),
         level: severity_to_sarif_level(finding.severity),
         message: SarifMessage {
             text: format_result_message(finding),
@@ -191,8 +341,9 @@ fn build_result<'a>(
             },
         }],
         properties: SarifResultProperties {
-            category: meta.category.as_str(),
+            category,
             hunk_id: finding.hunk_id.as_ref(),
+            analyzer: finding.analyzer.as_deref(),
         },
     }
 }
@@ -212,8 +363,10 @@ fn format_result_message(finding: &Finding) -> String {
         title.to_owned()
     } else if !explanation.is_empty() {
         explanation.to_owned()
+    } else if let Some(builtin) = finding.rule_id.as_builtin() {
+        builtin.metadata().short_description.to_owned()
     } else {
-        finding.rule_id.metadata().short_description.to_owned()
+        finding.rule_id.as_str().to_owned()
     };
 
     if !hint.is_empty() {
@@ -276,8 +429,8 @@ struct SarifToolDriver {
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SarifReportingDescriptor {
-    id: &'static str,
-    name: &'static str,
+    id: String,
+    name: String,
     short_description: SarifMultiformatMessage,
     full_description: SarifMultiformatMessage,
     help_uri: &'static str,
@@ -301,7 +454,7 @@ struct SarifReportingConfiguration {
 #[derive(Debug, Serialize)]
 struct SarifRuleProperties {
     category: &'static str,
-    tags: &'static [&'static str],
+    tags: Vec<String>,
     precision: &'static str,
     #[serde(rename = "security-severity", skip_serializing_if = "Option::is_none")]
     security_severity: Option<&'static str>,
@@ -311,12 +464,21 @@ struct SarifRuleProperties {
 #[serde(rename_all = "camelCase")]
 struct SarifInvocation {
     execution_successful: bool,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    tool_execution_notifications: Vec<SarifNotification>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SarifNotification {
+    level: &'static str,
+    message: SarifMessage,
 }
 
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct SarifResult<'a> {
-    rule_id: &'static str,
+    rule_id: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
     rule_index: Option<usize>,
     level: &'static str,
@@ -363,6 +525,8 @@ struct SarifResultProperties<'a> {
     category: &'static str,
     #[serde(skip_serializing_if = "Option::is_none")]
     hunk_id: Option<&'a HunkId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    analyzer: Option<&'a str>,
 }
 
 #[cfg(test)]
@@ -746,6 +910,8 @@ mod tests {
             findings: Vec::new(),
             files: Vec::new(),
             budget: empty_budget(0, 0, 0, 0),
+            analyzer_metadata: Vec::new(),
+            analyzer_diagnostics: Vec::new(),
         };
 
         let raw = format_sarif(&report, None).unwrap();
@@ -772,7 +938,7 @@ mod tests {
             findings: vec![
                 Finding {
                     // Effective severity overridden from default `error` to `info` -> `note`
-                    rule_id: RuleId::SecEnvOrSecret,
+                    rule_id: RuleId::SecEnvOrSecret.into(),
                     severity: RuleSeverity::Info,
                     path: PathBuf::from(r"config\my secrets #1.env"),
                     line_start: 0,
@@ -781,10 +947,12 @@ mod tests {
                     explanation: "Matched key pattern with 100% confidence.".to_owned(),
                     remediation_hint: "Rotate credentials.".to_owned(),
                     hunk_id: Some(sample_hunk_id),
+                    analyzer: None,
+                    category: None,
                 },
                 Finding {
                     // Inverted line range normalizes to 8..=12; empty explanation/hint falls back cleanly
-                    rule_id: RuleId::ErrSwallowedCatch,
+                    rule_id: RuleId::ErrSwallowedCatch.into(),
                     severity: RuleSeverity::Warn,
                     path: PathBuf::from("src/worker.ts"),
                     line_start: 12,
@@ -793,10 +961,14 @@ mod tests {
                     explanation: String::new(),
                     remediation_hint: String::new(),
                     hunk_id: None,
+                    analyzer: None,
+                    category: None,
                 },
             ],
             files: Vec::new(),
             budget: empty_budget(2, 0, 1, 1),
+            analyzer_metadata: Vec::new(),
+            analyzer_diagnostics: Vec::new(),
         };
 
         let resolution = CheckpointResolution {
@@ -865,5 +1037,65 @@ mod tests {
         assert_eq!(second["message"]["text"], "Swallowed catch");
         assert!(second["properties"].get("hunkId").is_none());
         assert_eq!(parsed["runs"][0]["properties"]["checkpointId"], "cp-12345");
+    }
+
+    #[test]
+    fn deduplicates_colliding_external_rule_names_and_truncates_long_short_descriptions() {
+        let long_title = "x".repeat(1200);
+        let report = AnalysisReport {
+            source_label: "working tree".to_owned(),
+            findings: vec![
+                Finding {
+                    rule_id: diffvet_core::FindingRuleId::External("foo.bar-baz".to_owned()),
+                    severity: RuleSeverity::Warn,
+                    path: PathBuf::from("src/A.cs"),
+                    line_start: 1,
+                    line_end: 1,
+                    title: long_title,
+                    explanation: "Full explanation.".to_owned(),
+                    remediation_hint: String::new(),
+                    hunk_id: None,
+                    analyzer: Some("foo".to_owned()),
+                    category: None,
+                },
+                Finding {
+                    rule_id: diffvet_core::FindingRuleId::External("foo_bar.baz".to_owned()),
+                    severity: RuleSeverity::Warn,
+                    path: PathBuf::from("src/A.cs"),
+                    line_start: 2,
+                    line_end: 2,
+                    title: "Second colliding rule".to_owned(),
+                    explanation: String::new(),
+                    remediation_hint: String::new(),
+                    hunk_id: None,
+                    analyzer: Some("foo".to_owned()),
+                    category: None,
+                },
+            ],
+            files: Vec::new(),
+            budget: empty_budget(2, 0, 2, 0),
+            analyzer_metadata: Vec::new(),
+            analyzer_diagnostics: Vec::new(),
+        };
+
+        let raw = format_sarif(&report, None).unwrap();
+        let parsed: Value = serde_json::from_str(&raw).expect("valid JSON");
+        let rules = parsed["runs"][0]["tool"]["driver"]["rules"]
+            .as_array()
+            .expect("rules array");
+        assert_eq!(rules.len(), RuleId::ALL.len() + 2);
+
+        let first_ext = &rules[RuleId::ALL.len()];
+        let second_ext = &rules[RuleId::ALL.len() + 1];
+        assert_eq!(first_ext["name"], "FooBarBaz");
+        assert_eq!(second_ext["name"], "FooBarBaz2");
+        assert!(
+            first_ext["shortDescription"]["text"]
+                .as_str()
+                .unwrap()
+                .chars()
+                .count()
+                <= 1024
+        );
     }
 }

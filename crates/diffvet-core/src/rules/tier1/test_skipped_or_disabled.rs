@@ -60,7 +60,7 @@ impl Rule for TestSkippedOrDisabledRule {
 
                     let line_no = line.new_line_no.unwrap_or_else(|| hunk.new_start.max(1));
                     findings.push(Finding {
-                        rule_id: self.id(),
+                        rule_id: self.id().into(),
                         severity,
                         path: file.path.clone(),
                         line_start: line_no,
@@ -72,6 +72,8 @@ impl Rule for TestSkippedOrDisabledRule {
                         ),
                         remediation_hint: REMEDIATION_HINT.to_owned(),
                         hunk_id: Some(hunk.id.clone()),
+                        analyzer: None,
+                        category: None,
                     });
                 }
             }

@@ -3,6 +3,10 @@
 **/*.rs.bk
 *.pdb
 
+# .NET build artifacts
+**/bin/
+**/obj/
+
 # Local diffvet checkpoints & scratch state
 .diffvet/
 
