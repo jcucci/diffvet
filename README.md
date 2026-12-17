@@ -20,7 +20,18 @@ AI coding agents make writing code cheap, shifting the real bottleneck to **revi
 
 ### Pre-built Binaries (GitHub Releases)
 
-Download the archive for your platform from [GitHub Releases](https://github.com/jcucci/diffvet/releases) (`x86_64`/`aarch64` Linux, `aarch64`/`x86_64` macOS, `x86_64` Windows), verify against `SHA256SUMS`, and place `diffvet` on your `PATH`:
+Download the archive for your platform from [GitHub Releases](https://github.com/jcucci/diffvet/releases), verify against `SHA256SUMS`, and place `diffvet` on your `PATH`:
+
+| OS | Architecture | Target Triple | Archive |
+| :--- | :--- | :--- | :--- |
+| Linux | `x86_64` | `x86_64-unknown-linux-gnu` | `.tar.gz` |
+| Linux (static musl) | `x86_64` | `x86_64-unknown-linux-musl` | `.tar.gz` |
+| Linux | `aarch64` (ARM64) | `aarch64-unknown-linux-gnu` | `.tar.gz` |
+| Linux (static musl) | `aarch64` (ARM64) | `aarch64-unknown-linux-musl` | `.tar.gz` |
+| macOS | `x86_64` (Intel) | `x86_64-apple-darwin` | `.tar.gz` |
+| macOS | `aarch64` (Apple Silicon) | `aarch64-apple-darwin` | `.tar.gz` |
+| Windows | `x86_64` | `x86_64-pc-windows-msvc` | `.zip` |
+| Windows | `aarch64` (ARM64) | `aarch64-pc-windows-msvc` | `.zip` |
 
 ```bash
 # Example (Linux x86_64 — replace VERSION with the desired release tag)
