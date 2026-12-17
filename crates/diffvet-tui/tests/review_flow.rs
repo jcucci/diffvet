@@ -1070,3 +1070,358 @@ fn regression_narrow_terminal_round2_banner_verdict_g_scroll_and_commented_mecha
     state.handle_key_stroke(KeyStroke::char('g'));
     assert_eq!(state.gate_verdict_state().unwrap().preview_scroll, 0);
 }
+
+fn mixed_lane_hunks_patch() -> &'static str {
+    concat!(
+        "diff --git a/src/pipeline.rs b/src/pipeline.rs\n",
+        "index 1111111..2222222 100644\n",
+        "--- a/src/pipeline.rs\n",
+        "+++ b/src/pipeline.rs\n",
+        "@@ -1,3 +1,4 @@ fn step_zero()\n",
+        " fn step_zero(v: i32) -> i32 {\n",
+        "-    v\n",
+        "+    let s0 = v + 10;\n",
+        "+    s0\n",
+        " }\n",
+        "@@ -20,3 +21,4 @@ fn step_one()\n",
+        " fn step_one(v: i32) -> i32 {\n",
+        "-    v\n",
+        "+    let s1 = v + 20;\n",
+        "+    s1\n",
+        " }\n",
+        "@@ -40,3 +42,4 @@ fn step_two()\n",
+        " fn step_two(v: i32) -> i32 {\n",
+        "-    v\n",
+        "+    let s2 = v + 30;\n",
+        "+    s2\n",
+        " }\n",
+        "@@ -60,3 +63,4 @@ fn step_three_flagged()\n",
+        " fn step_three_flagged(v: i32) -> i32 {\n",
+        "-    v\n",
+        "+    todo!(\"implement retry backoff\");\n",
+        "+    v\n",
+        " }\n",
+        "@@ -80,3 +84,4 @@ fn step_four()\n",
+        " fn step_four(v: i32) -> i32 {\n",
+        "-    v\n",
+        "+    let s4 = v + 40;\n",
+        "+    s4\n",
+        " }\n",
+    )
+}
+
+#[test]
+fn regression_approve_hunk_advances_sequentially_in_mixed_lane_file_without_skipping() {
+    let files = parse_unified_diff(mixed_lane_hunks_patch().as_bytes()).unwrap();
+    let diff = DiffSet::new("working tree", None, files);
+    let config = Config::default();
+    let report = RuleEngine::with_all_defaults().analyze_report(&diff, &config);
+
+    // Confirm mixed hunk lanes (`CoreLogic` before and after a `Flagged` hunk) in a single file.
+    let file_lanes: Vec<_> = report.files[0].hunks.iter().map(|h| h.lane).collect();
+    assert_eq!(
+        file_lanes,
+        vec![
+            diffvet_core::ReviewLane::CoreLogic,
+            diffvet_core::ReviewLane::CoreLogic,
+            diffvet_core::ReviewLane::CoreLogic,
+            diffvet_core::ReviewLane::Flagged,
+            diffvet_core::ReviewLane::CoreLogic,
+        ]
+    );
+
+    let mut state = AppState::new(ReviewSessionInput::new(
+        diff.clone(),
+        report.clone(),
+        config.clone(),
+    ));
+    assert_eq!(state.remaining_unreviewed_hunks(), 5);
+    assert_eq!(state.diff_view().active_hunk_index(), Some(0));
+
+    // Pressing `a` repeatedly must advance strictly 0 -> 1 -> 2 -> 3 -> 4 (never jumping straight to 3).
+    for expected_approved in 0..4usize {
+        let hunk_id = state.report().files[0].hunks[expected_approved]
+            .hunk_id
+            .clone();
+        state.handle_key_stroke(KeyStroke::char('a'));
+
+        assert_eq!(state.hunk_state(&hunk_id), HunkReviewState::Approved);
+        assert!(state.is_hunk_collapsed(&hunk_id));
+        assert_eq!(
+            state.diff_view().active_hunk_index(),
+            Some(expected_approved + 1),
+            "after approving hunk {expected_approved}, expected sequential advance to hunk {}",
+            expected_approved + 1
+        );
+        assert_eq!(
+            state.remaining_unreviewed_hunks(),
+            5 - (expected_approved + 1)
+        );
+
+        let screen = buffer_to_text(&render_to_buffer(&mut state, 110, 28));
+        assert!(
+            screen.contains(&format!("Unreviewed: {}/5", 5 - (expected_approved + 1))),
+            "screen after approving hunk {expected_approved}:\n{screen}"
+        );
+        assert!(screen.contains("[✓]"), "screen:\n{screen}");
+    }
+
+    // Approve final hunk 4 -> all 5 reviewed.
+    state.handle_key_stroke(KeyStroke::char('a'));
+    assert_eq!(state.remaining_unreviewed_hunks(), 0);
+    let final_screen = buffer_to_text(&render_to_buffer(&mut state, 110, 28));
+    assert!(
+        final_screen.contains("Unreviewed: 0/5"),
+        "screen:\n{final_screen}"
+    );
+    assert!(
+        final_screen.contains("Gate Verdict"),
+        "screen:\n{final_screen}"
+    );
+
+    // `Space` (`NextUnreviewed`) and counted `2 Space` must follow the exact same sequential order.
+    let mut nav_state = AppState::new(ReviewSessionInput::new(diff, report, config));
+    assert_eq!(nav_state.diff_view().active_hunk_index(), Some(0));
+    for expected in [1, 2, 3, 4, 0] {
+        nav_state.handle_key_stroke(key(KeyCode::Space));
+        assert_eq!(
+            nav_state.diff_view().active_hunk_index(),
+            Some(expected),
+            "Space should advance sequentially in mixed-lane file"
+        );
+    }
+    nav_state.handle_key_stroke(KeyStroke::char('2'));
+    nav_state.handle_key_stroke(key(KeyCode::Space));
+    assert_eq!(nav_state.diff_view().active_hunk_index(), Some(2));
+}
+
+#[test]
+fn regression_approve_hunk_handles_skipped_approved_commented_inline_rows_and_collapsed_hunks() {
+    let files = parse_unified_diff(mixed_lane_hunks_patch().as_bytes()).unwrap();
+    let diff = DiffSet::new("working tree", None, files);
+    let config = Config::default();
+    let report = RuleEngine::with_all_defaults().analyze_report(&diff, &config);
+    let mut state = AppState::new(ReviewSessionInput::new(diff, report, config));
+
+    let hunks: Vec<HunkId> = state.report().files[0]
+        .hunks
+        .iter()
+        .map(|h| h.hunk_id.clone())
+        .collect();
+
+    // Pre-approve hunk 1, keep smell on flagged hunk 3 (Commented), and fold unreviewed hunk 2.
+    state.set_hunk_state(hunks[1].clone(), HunkReviewState::Approved);
+    state.handle_key_stroke(KeyStroke::char('n')); // hunk 1
+    state.handle_key_stroke(KeyStroke::char('n')); // hunk 2
+    state.handle_key_stroke(key(KeyCode::Enter)); // collapse unreviewed hunk 2
+    assert!(state.is_hunk_collapsed(&hunks[2]));
+    state.handle_key_stroke(KeyStroke::char('n')); // hunk 3 (Flagged)
+    state.handle_key_stroke(KeyStroke::char('f')); // keep smell -> hunk 3 becomes Commented
+    assert_eq!(state.hunk_state(&hunks[3]), HunkReviewState::Commented);
+
+    // Jump back to hunk 0 and press `a`: skips already-approved hunk 1 and lands on collapsed hunk 2.
+    state.handle_key_stroke(KeyStroke::char('g'));
+    state.handle_key_stroke(KeyStroke::char('g'));
+    assert_eq!(state.diff_view().active_hunk_index(), Some(0));
+    state.handle_key_stroke(KeyStroke::char('a'));
+    assert_eq!(state.diff_view().active_hunk_index(), Some(2));
+
+    // Pressing `a` on collapsed unreviewed hunk 2 skips Commented hunk 3 and lands on hunk 4.
+    state.handle_key_stroke(KeyStroke::char('a'));
+    assert_eq!(state.diff_view().active_hunk_index(), Some(4));
+
+    // Negative check: approving from an `InlineFinding` row inside an earlier Flagged hunk
+    // still advances sequentially to the immediately following CoreLogic hunk, not another Flagged hunk.
+    let two_flagged_patch = concat!(
+        "diff --git a/src/two_flags.rs b/src/two_flags.rs\n",
+        "--- a/src/two_flags.rs\n",
+        "+++ b/src/two_flags.rs\n",
+        "@@ -1,2 +1,3 @@ fn f0()\n",
+        " fn f0() {\n",
+        "+    todo!(\"first flag\");\n",
+        " }\n",
+        "@@ -20,3 +21,3 @@ fn f1_core()\n",
+        " fn f1_core(x: i32) -> i32 {\n",
+        "-    x\n",
+        "+    x + 1\n",
+        " }\n",
+        "@@ -40,2 +41,3 @@ fn f2_flagged()\n",
+        " fn f2_flagged() {\n",
+        "+    todo!(\"second flag\");\n",
+        " }\n",
+    );
+    let tf_files = parse_unified_diff(two_flagged_patch.as_bytes()).unwrap();
+    let tf_diff = DiffSet::new("working tree", None, tf_files);
+    let tf_report = RuleEngine::with_all_defaults().analyze_report(&tf_diff, &Config::default());
+    let mut tf_state = AppState::new(ReviewSessionInput::new(
+        tf_diff,
+        tf_report,
+        Config::default(),
+    ));
+
+    let finding_row = tf_state
+        .diff_view()
+        .rows
+        .iter()
+        .position(|r| {
+            matches!(
+                r,
+                DiffRow::InlineFinding {
+                    hunk_index: Some(0),
+                    ..
+                }
+            )
+        })
+        .expect("inline finding in hunk 0");
+    tf_state.diff_view_mut().jump_to_row(finding_row);
+    tf_state.handle_key_stroke(KeyStroke::char('a'));
+    assert_eq!(
+        tf_state.diff_view().active_hunk_index(),
+        Some(1),
+        "approving from InlineFinding row in Flagged hunk 0 must land on CoreLogic hunk 1, not jump to Flagged hunk 2"
+    );
+}
+
+fn cross_file_sidebar_order_patch() -> &'static str {
+    concat!(
+        "diff --git a/Cargo.toml b/Cargo.toml\n",
+        "--- a/Cargo.toml\n",
+        "+++ b/Cargo.toml\n",
+        "@@ -1,4 +1,4 @@\n",
+        " [package]\n",
+        " name = \"demo\"\n",
+        "-version = \"0.1.0\"\n",
+        "+version = \"0.2.0\"\n",
+        " edition = \"2024\"\n",
+        "diff --git a/src/alpha.rs b/src/alpha.rs\n",
+        "--- a/src/alpha.rs\n",
+        "+++ b/src/alpha.rs\n",
+        "@@ -1,3 +1,3 @@ fn a0()\n",
+        " fn a0(x: i32) -> i32 {\n",
+        "-    x\n",
+        "+    x + 1\n",
+        " }\n",
+        "@@ -20,3 +20,3 @@ fn a1()\n",
+        " fn a1(x: i32) -> i32 {\n",
+        "-    x\n",
+        "+    x + 2\n",
+        " }\n",
+        "diff --git a/src/beta.rs b/src/beta.rs\n",
+        "--- a/src/beta.rs\n",
+        "+++ b/src/beta.rs\n",
+        "@@ -1,3 +1,3 @@ fn b0()\n",
+        " fn b0(y: i32) -> i32 {\n",
+        "-    y\n",
+        "+    y + 1\n",
+        " }\n",
+        "diff --git a/src/auth.rs b/src/auth.rs\n",
+        "--- a/src/auth.rs\n",
+        "+++ b/src/auth.rs\n",
+        "@@ -1,2 +1,4 @@ fn auth0()\n",
+        " fn auth0() {\n",
+        "+    let ok = true;\n",
+        "+    let _ = ok;\n",
+        " }\n",
+        "@@ -20,2 +22,3 @@ fn auth1()\n",
+        " fn auth1() {\n",
+        "+    todo!(\"flag auth hunk 1\");\n",
+        " }\n",
+    )
+}
+
+#[test]
+fn regression_cross_file_advancement_follows_sidebar_order_and_wraps_only_at_end() {
+    let files = parse_unified_diff(cross_file_sidebar_order_patch().as_bytes()).unwrap();
+    let diff = DiffSet::new("working tree", None, files);
+    let config = Config::default();
+    let report = RuleEngine::with_all_defaults().analyze_report(&diff, &config);
+    let mut state = AppState::new(ReviewSessionInput::new(diff, report, config));
+
+    let sidebar_paths: Vec<PathBuf> = state
+        .visible_file_indices()
+        .into_iter()
+        .map(|idx| state.report().files[idx].path.clone())
+        .collect();
+    assert_eq!(
+        sidebar_paths,
+        vec![
+            PathBuf::from("src/auth.rs"),
+            PathBuf::from("src/alpha.rs"),
+            PathBuf::from("src/beta.rs"),
+            PathBuf::from("Cargo.toml"),
+        ]
+    );
+
+    // Manually jump to `src/alpha.rs` (pos 1), leaving `src/auth.rs` (pos 0) unreviewed.
+    let alpha_idx = state.visible_file_indices()[1];
+    state.select_file_by_analysis_index(alpha_idx);
+
+    // Approve both hunks of `src/alpha.rs`: finishing hunk 1 must advance forward to `src/beta.rs`
+    // (next file in sidebar order), NOT wrap backward to `src/auth.rs`.
+    state.handle_key_stroke(KeyStroke::char('a'));
+    assert_eq!(
+        state.selected_file_analysis().unwrap().path,
+        Path::new("src/alpha.rs")
+    );
+    assert_eq!(state.diff_view().active_hunk_index(), Some(1));
+
+    state.handle_key_stroke(KeyStroke::char('a'));
+    assert_eq!(
+        state.selected_file_analysis().unwrap().path,
+        Path::new("src/beta.rs"),
+        "finishing last unreviewed hunk in src/alpha.rs must advance to next sidebar file src/beta.rs"
+    );
+    assert_eq!(state.diff_view().active_hunk_index(), Some(0));
+
+    let beta_screen = buffer_to_text(&render_to_buffer(&mut state, 110, 28));
+    assert!(
+        beta_screen.contains("src/beta.rs"),
+        "screen:\n{beta_screen}"
+    );
+
+    // Bulk-approving `src/beta.rs` with `A` also advances forward to `Cargo.toml` (not `src/auth.rs`).
+    state.handle_key_stroke(KeyStroke::char('A'));
+    assert_eq!(
+        state.selected_file_analysis().unwrap().path,
+        Path::new("Cargo.toml")
+    );
+
+    // Finishing the final visible file (`Cargo.toml`) wraps cleanly around to `src/auth.rs` hunk 0.
+    state.handle_key_stroke(KeyStroke::char('a'));
+    assert_eq!(
+        state.selected_file_analysis().unwrap().path,
+        Path::new("src/auth.rs")
+    );
+    assert_eq!(state.diff_view().active_hunk_index(), Some(0));
+
+    // And inside `src/auth.rs` (CoreLogic hunk 0 + Flagged hunk 1), `a` advances 0 -> 1 cleanly.
+    state.handle_key_stroke(KeyStroke::char('a'));
+    assert_eq!(
+        state.selected_file_analysis().unwrap().path,
+        Path::new("src/auth.rs")
+    );
+    assert_eq!(state.diff_view().active_hunk_index(), Some(1));
+}
+
+#[test]
+fn regression_hidden_mechanical_lane_is_never_entered_by_approve_advance() {
+    let mut mech_hidden = build_state(Config::default());
+    mech_hidden.handle_key_stroke(KeyStroke::char('m'));
+    assert!(!mech_hidden.show_mechanical());
+    // Clear auth.rs (2 hunks) and service.rs (2 hunks).
+    for _ in 0..4 {
+        mech_hidden.handle_key_stroke(KeyStroke::char('a'));
+    }
+    assert_eq!(mech_hidden.remaining_unreviewed_hunks(), 2);
+    assert_ne!(
+        mech_hidden.selected_file_analysis().unwrap().lane,
+        diffvet_core::ReviewLane::Mechanical
+    );
+    assert!(
+        mech_hidden
+            .status_message()
+            .is_some_and(|msg| msg.contains("mechanical hidden")),
+        "expected hidden mechanical status message, got {:?}",
+        mech_hidden.status_message()
+    );
+}
