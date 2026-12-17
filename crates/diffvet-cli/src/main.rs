@@ -25,9 +25,9 @@ const EXIT_THRESHOLD_EXCEEDED: u8 = 1;
 const EXIT_RUNTIME_ERROR: u8 = 2;
 
 fn main() -> ExitCode {
-    let parsed = Cli::parse();
+    let command = Cli::parse().into_command();
 
-    match dispatch(&parsed.command) {
+    match dispatch(&command) {
         Ok(code) => code,
         Err(err) => {
             eprintln!("diffvet: {err}");
