@@ -6,6 +6,7 @@ use std::path::Path;
 
 use diffvet_langs::VisibilityLevel;
 
+use crate::analyzer::{AnalyzerDiagnostic, AnalyzerMetadata};
 use crate::config::{Config, RuleId, RuleSeverity};
 use crate::diff::{DiffLineKind, DiffSet, FileDiff, Hunk, HunkId};
 use crate::rules::helpers::{
@@ -15,7 +16,7 @@ use crate::rules::helpers::{
 };
 use crate::rules::tier1::is_sensitive_env_file;
 use crate::rules::tier2::match_symbols;
-use crate::rules::{AstDiffSet, AstFileDiff, Finding, HeuristicRegistry};
+use crate::rules::{AstDiffSet, AstFileDiff, Finding, HeuristicRegistry, RuleCategory};
 
 use super::mechanical::{FileMechanicalState, MechanicalClassifier};
 use super::{AnalysisReport, FileAnalysis, FlagReason, HunkAnalysis, ReviewBudget, ReviewLane};
@@ -29,6 +30,29 @@ pub fn build_analysis_report(
     findings: Vec<Finding>,
     ast: Option<&AstDiffSet>,
     heuristics: &HeuristicRegistry,
+) -> AnalysisReport {
+    build_analysis_report_with_analyzers(
+        diff,
+        config,
+        findings,
+        ast,
+        heuristics,
+        Vec::new(),
+        Vec::new(),
+    )
+}
+
+/// Classifies every [`FileDiff`] and [`Hunk`] in `diff` into [`ReviewLane`] buckets and attaches
+/// Deep Analyzer metadata and diagnostics to the resulting [`AnalysisReport`].
+#[must_use]
+pub fn build_analysis_report_with_analyzers(
+    diff: &DiffSet,
+    config: &Config,
+    findings: Vec<Finding>,
+    ast: Option<&AstDiffSet>,
+    heuristics: &HeuristicRegistry,
+    analyzer_metadata: Vec<AnalyzerMetadata>,
+    analyzer_diagnostics: Vec<AnalyzerDiagnostic>,
 ) -> AnalysisReport {
     let mechanical = MechanicalClassifier::new(&config.mechanical);
 
@@ -45,6 +69,19 @@ pub fn build_analysis_report(
         }
     }
 
+    // Index breaking public-API impact metadata emitted by sidecars.
+    let mut breaking_api_files: HashSet<&Path> = HashSet::new();
+    let mut breaking_api_hunks: HashSet<&HunkId> = HashSet::new();
+    for meta in &analyzer_metadata {
+        if meta.breaking || meta.kind == "public_api_impact" {
+            if let Some(hunk_id) = &meta.hunk_id {
+                breaking_api_hunks.insert(hunk_id);
+            } else {
+                breaking_api_files.insert(meta.path.as_path());
+            }
+        }
+    }
+
     // Index AST files by `file_index` in a single O(F) pass.
     let ast_by_index: HashMap<usize, &AstFileDiff> = ast
         .map(|set| set.files.iter().map(|af| (af.file_index, af)).collect())
@@ -57,6 +94,7 @@ pub fn build_analysis_report(
             .get(file.path.as_path())
             .cloned()
             .unwrap_or_default();
+        let file_has_breaking_api = breaking_api_files.contains(file.path.as_path());
 
         let analysis = classify_file(
             file_index,
@@ -68,6 +106,8 @@ pub fn build_analysis_report(
             ast_file,
             heuristics,
             &mechanical,
+            file_has_breaking_api,
+            &breaking_api_hunks,
         );
         files.push(analysis);
     }
@@ -80,6 +120,8 @@ pub fn build_analysis_report(
         findings,
         files,
         budget,
+        analyzer_metadata,
+        analyzer_diagnostics,
     }
 }
 
@@ -97,6 +139,8 @@ fn classify_file(
     ast_file: Option<&AstFileDiff>,
     heuristics: &HeuristicRegistry,
     mechanical: &MechanicalClassifier,
+    file_has_breaking_api: bool,
+    breaking_api_hunks: &HashSet<&HunkId>,
 ) -> FileAnalysis {
     let profile = heuristics.language_for_path(&file.path);
     let file_is_test = is_test_file(&file.path, profile);
@@ -109,18 +153,29 @@ fn classify_file(
         rust_cfg_test_start_line(file, profile)
     };
 
-    let public_api_hunks = if file_is_test {
+    let mut public_api_hunks = if file_is_test {
         HashSet::new()
     } else {
         ast_file.map_or_else(HashSet::new, |af| {
             collect_public_api_hunks(file, af, profile)
         })
     };
+    for hunk in &file.hunks {
+        if breaking_api_hunks.contains(&hunk.id) {
+            public_api_hunks.insert(hunk.id.clone());
+        }
+    }
 
     // File-level findings without a specific HunkId promote the entire file and its hunks so
     // `FileAnalysis.lane`, `HunkAnalysis.lane`, `ReviewBudget`, and `review_queue()` stay aligned.
-    let unanchored_file_flag_reasons =
+    let mut unanchored_file_flag_reasons =
         collect_unanchored_file_flag_reasons(file_is_security, findings, &file_finding_indices);
+    if file_has_breaking_api {
+        push_unique(
+            &mut unanchored_file_flag_reasons,
+            FlagReason::PublicApiChange,
+        );
+    }
 
     let hunk_ctx = HunkClassificationContext {
         findings,
@@ -213,10 +268,14 @@ fn collect_unanchored_file_flag_reasons(
             continue;
         }
         push_unique(&mut reasons, FlagReason::SmellFinding);
-        if finding.rule_id == RuleId::SecEnvOrSecret {
+        if finding.rule_id == RuleId::SecEnvOrSecret
+            || finding.category == Some(RuleCategory::Security)
+        {
             push_unique(&mut reasons, FlagReason::SecurityTouch);
         }
-        if finding.rule_id == RuleId::ApiVisibilityWidened {
+        if finding.rule_id == RuleId::ApiVisibilityWidened
+            || finding.category == Some(RuleCategory::Contract)
+        {
             push_unique(&mut reasons, FlagReason::PublicApiChange);
         }
     }
@@ -249,10 +308,14 @@ fn classify_hunk(
     }
     for &idx in &finding_indices {
         if let Some(finding) = ctx.findings.get(idx) {
-            if finding.rule_id == RuleId::SecEnvOrSecret {
+            if finding.rule_id == RuleId::SecEnvOrSecret
+                || finding.category == Some(RuleCategory::Security)
+            {
                 push_unique(&mut flag_reasons, FlagReason::SecurityTouch);
             }
-            if finding.rule_id == RuleId::ApiVisibilityWidened {
+            if finding.rule_id == RuleId::ApiVisibilityWidened
+                || finding.category == Some(RuleCategory::Contract)
+            {
                 push_unique(&mut flag_reasons, FlagReason::PublicApiChange);
             }
         }

@@ -134,18 +134,6 @@ impl RuleId {
             | Self::ApiVisibilityWidened => RuleThresholds::None,
         }
     }
-
-    /// Parses a rule ID string, returning [`ConfigError::UnknownRule`] with an optional typo hint.
-    pub(crate) fn parse_with_context(
-        raw: &str,
-        source: &ConfigSource,
-    ) -> Result<Self, ConfigError> {
-        raw.parse().map_err(|()| ConfigError::UnknownRule {
-            origin: source.clone(),
-            rule_id: raw.to_owned(),
-            suggestion: suggest_rule_id(raw).map(str::to_owned),
-        })
-    }
 }
 
 impl FromStr for RuleId {
@@ -187,6 +175,90 @@ impl<'de> Deserialize<'de> for RuleId {
         let raw = String::deserialize(deserializer)?;
         raw.parse()
             .map_err(|()| de::Error::custom(format!("unknown rule id `{raw}`")))
+    }
+}
+
+/// Canonical rule identifier attached to a [`crate::Finding`]: either a built-in Tier 1/2
+/// [`RuleId`] or an external rule identifier emitted by a Deep Analyzer sidecar (e.g.,
+/// `roslyn.CS0168` or `roslyn.api-breaking-change`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum FindingRuleId {
+    /// Built-in deterministic Tier 1 or Tier 2 rule.
+    Builtin(RuleId),
+    /// External rule identifier emitted by a configured Deep Analyzer sidecar.
+    External(String),
+}
+
+impl FindingRuleId {
+    /// Parses a rule identifier string into [`Self::Builtin`] when it matches a built-in
+    /// [`RuleId`], or [`Self::External`] otherwise.
+    #[must_use]
+    pub fn parse(raw: &str) -> Self {
+        match raw.parse::<RuleId>() {
+            Ok(builtin) => Self::Builtin(builtin),
+            Err(()) => Self::External(raw.to_owned()),
+        }
+    }
+
+    /// Returns the canonical string form of this rule identifier.
+    #[must_use]
+    pub fn as_str(&self) -> &str {
+        match self {
+            Self::Builtin(id) => id.as_str(),
+            Self::External(id) => id.as_str(),
+        }
+    }
+
+    /// Returns the built-in [`RuleId`] when this identifier refers to a built-in rule.
+    #[must_use]
+    pub const fn as_builtin(&self) -> Option<RuleId> {
+        match self {
+            Self::Builtin(id) => Some(*id),
+            Self::External(_) => None,
+        }
+    }
+
+    /// Returns `true` when this identifier refers to an external sidecar rule.
+    #[must_use]
+    pub const fn is_external(&self) -> bool {
+        matches!(self, Self::External(_))
+    }
+}
+
+impl From<RuleId> for FindingRuleId {
+    fn from(id: RuleId) -> Self {
+        Self::Builtin(id)
+    }
+}
+
+impl PartialEq<RuleId> for FindingRuleId {
+    fn eq(&self, other: &RuleId) -> bool {
+        matches!(self, Self::Builtin(id) if id == other)
+    }
+}
+
+impl PartialEq<FindingRuleId> for RuleId {
+    fn eq(&self, other: &FindingRuleId) -> bool {
+        matches!(other, FindingRuleId::Builtin(id) if id == self)
+    }
+}
+
+impl fmt::Display for FindingRuleId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl Serialize for FindingRuleId {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for FindingRuleId {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Ok(Self::parse(&raw))
     }
 }
 
@@ -304,10 +376,24 @@ impl RuleConfig {
     }
 }
 
-/// Resolved `[rules]` configuration containing all built-in rules.
+/// Resolved severity override and path ignore globs for an external Deep Analyzer rule.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+pub struct ExternalRuleConfig {
+    /// Optional severity override (`off` disables the external rule; `None` preserves sidecar default).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub severity: Option<RuleSeverity>,
+    /// Optional per-rule path ignore globs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ignore: Vec<String>,
+}
+
+/// Resolved `[rules]` configuration containing all built-in rules plus optional overrides
+/// targeting rules emitted by configured `[[analyzers]]` sidecars.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct RulesConfig {
     entries: BTreeMap<RuleId, RuleConfig>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    external: BTreeMap<String, ExternalRuleConfig>,
 }
 
 impl Default for RulesConfig {
@@ -316,7 +402,10 @@ impl Default for RulesConfig {
         for &rule_id in RuleId::ALL {
             entries.insert(rule_id, RuleConfig::default_for(rule_id));
         }
-        Self { entries }
+        Self {
+            entries,
+            external: BTreeMap::new(),
+        }
     }
 }
 
@@ -329,45 +418,221 @@ impl RulesConfig {
             .unwrap_or_else(|| unreachable!("all RuleId variants are pre-populated"))
     }
 
-    /// Returns the complete map of rule IDs to their resolved configurations.
+    /// Returns the complete map of built-in rule IDs to their resolved configurations.
     #[must_use]
     pub const fn entries(&self) -> &BTreeMap<RuleId, RuleConfig> {
         &self.entries
     }
 
-    /// Applies a partial `[rules]` TOML table onto this configuration.
+    /// Returns the optional global `[rules]` override configured for an external sidecar rule ID.
+    #[must_use]
+    pub fn external(&self, rule_id: &str) -> Option<&ExternalRuleConfig> {
+        self.external.get(rule_id)
+    }
+
+    /// Returns the map of external sidecar rule overrides configured under `[rules]`.
+    #[must_use]
+    pub const fn external_entries(&self) -> &BTreeMap<String, ExternalRuleConfig> {
+        &self.external
+    }
+
+    /// Applies a partial `[rules]` TOML table onto this configuration, allowing `<analyzer>.*`
+    /// rule overrides for any analyzer listed in `analyzer_names`.
     pub(crate) fn merge_raw(
         &mut self,
         raw: BTreeMap<String, RawRuleEntry>,
+        analyzer_names: &[&str],
         source: &ConfigSource,
     ) -> Result<(), ConfigError> {
         for (raw_id, entry) in raw {
-            let rule_id = RuleId::parse_with_context(&raw_id, source)?;
-            let config = self
-                .entries
-                .entry(rule_id)
-                .or_insert_with(|| RuleConfig::default_for(rule_id));
-            apply_rule_entry(rule_id, config, entry, source)?;
+            if let Ok(rule_id) = raw_id.parse::<RuleId>() {
+                let config = self
+                    .entries
+                    .entry(rule_id)
+                    .or_insert_with(|| RuleConfig::default_for(rule_id));
+                apply_rule_entry(rule_id, config, entry, source)?;
+            } else if matches_configured_analyzer_prefix(&raw_id, analyzer_names) {
+                let field = format!("rules.{raw_id}");
+                let config = self.external.entry(raw_id).or_default();
+                apply_rule_entry_as_external(config, entry, source, &field)?;
+            } else {
+                return Err(ConfigError::UnknownRule {
+                    origin: source.clone(),
+                    rule_id: raw_id.clone(),
+                    suggestion: suggest_rule_id(&raw_id).map(str::to_owned),
+                });
+            }
         }
         Ok(())
     }
 
-    /// Applies a single CLI severity override for a rule ID string.
+    /// Applies a single CLI severity override for a built-in or configured analyzer rule ID string.
     pub(crate) fn apply_severity_override(
         &mut self,
         raw_id: &str,
         raw_severity: &str,
+        analyzer_names: &[&str],
         source: &ConfigSource,
     ) -> Result<(), ConfigError> {
-        let rule_id = RuleId::parse_with_context(raw_id, source)?;
         let field = format!("rules.{raw_id}");
-        let severity = RuleSeverity::parse_with_context(raw_severity, source, &field)?;
-        let config = self
-            .entries
-            .entry(rule_id)
-            .or_insert_with(|| RuleConfig::default_for(rule_id));
-        config.severity = severity;
-        Ok(())
+        if let Ok(rule_id) = raw_id.parse::<RuleId>() {
+            let severity = RuleSeverity::parse_with_context(raw_severity, source, &field)?;
+            let config = self
+                .entries
+                .entry(rule_id)
+                .or_insert_with(|| RuleConfig::default_for(rule_id));
+            config.severity = severity;
+            Ok(())
+        } else if matches_configured_analyzer_prefix(raw_id, analyzer_names) {
+            let severity = RuleSeverity::parse_with_context(raw_severity, source, &field)?;
+            let config = self.external.entry(raw_id.to_owned()).or_default();
+            config.severity = Some(severity);
+            Ok(())
+        } else {
+            Err(ConfigError::UnknownRule {
+                origin: source.clone(),
+                rule_id: raw_id.to_owned(),
+                suggestion: suggest_rule_id(raw_id).map(str::to_owned),
+            })
+        }
+    }
+}
+
+fn matches_configured_analyzer_prefix(raw_id: &str, analyzer_names: &[&str]) -> bool {
+    analyzer_names.iter().any(|name| {
+        raw_id
+            .strip_prefix(name)
+            .and_then(|rest| rest.strip_prefix('.'))
+            .is_some_and(|suffix| !suffix.trim().is_empty())
+    })
+}
+
+fn apply_rule_entry_as_external(
+    config: &mut ExternalRuleConfig,
+    entry: RawRuleEntry,
+    source: &ConfigSource,
+    base_field: &str,
+) -> Result<(), ConfigError> {
+    match entry {
+        RawRuleEntry::Severity(raw_sev) => {
+            config.severity = Some(RuleSeverity::parse_with_context(
+                &raw_sev, source, base_field,
+            )?);
+            Ok(())
+        }
+        RawRuleEntry::Table(table) => {
+            for (opt_name, present) in [
+                ("max_lines", table.max_lines.is_some()),
+                ("max_nesting", table.max_nesting.is_some()),
+                ("max_cyclomatic", table.max_cyclomatic.is_some()),
+                ("min_added_calls", table.min_added_calls.is_some()),
+                ("min_lines", table.min_lines.is_some()),
+                ("min_tokens", table.min_tokens.is_some()),
+            ] {
+                if present {
+                    return Err(ConfigError::InvalidValue {
+                        origin: source.clone(),
+                        field: format!("{base_field}.{opt_name}"),
+                        message: format!(
+                            "threshold option `{opt_name}` is not supported for external analyzer rule `{base_field}`"
+                        ),
+                    });
+                }
+            }
+            if let Some(raw_sev) = table.severity {
+                config.severity = Some(RuleSeverity::parse_with_context(
+                    &raw_sev,
+                    source,
+                    &format!("{base_field}.severity"),
+                )?);
+            }
+            if let Some(ignore) = table.ignore {
+                for (idx, pattern) in ignore.iter().enumerate() {
+                    validate_glob_pattern(pattern, source, &format!("{base_field}.ignore[{idx}]"))?;
+                }
+                config.ignore = ignore;
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Raw TOML value under `[[analyzers]].rules`: either a severity string or `{ severity, ignore }`.
+#[derive(Debug)]
+pub(crate) enum RawExternalRuleEntry {
+    Severity(String),
+    Table(RawExternalRuleTable),
+}
+
+impl<'de> Deserialize<'de> for RawExternalRuleEntry {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct RawExternalRuleEntryVisitor;
+
+        impl<'de> Visitor<'de> for RawExternalRuleEntryVisitor {
+            type Value = RawExternalRuleEntry;
+
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str(
+                    "a severity string (`off`, `info`, `warn`, `error`) or a `{ severity, ignore }` table",
+                )
+            }
+
+            fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(RawExternalRuleEntry::Severity(value.to_owned()))
+            }
+
+            fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
+                Ok(RawExternalRuleEntry::Severity(value))
+            }
+
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+                let table =
+                    RawExternalRuleTable::deserialize(de::value::MapAccessDeserializer::new(map))?;
+                Ok(RawExternalRuleEntry::Table(table))
+            }
+        }
+
+        deserializer.deserialize_any(RawExternalRuleEntryVisitor)
+    }
+}
+
+/// Partial TOML table for an analyzer-scoped rule override.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RawExternalRuleTable {
+    pub(crate) severity: Option<String>,
+    pub(crate) ignore: Option<Vec<String>>,
+}
+
+pub(crate) fn apply_external_rule_entry(
+    config: &mut ExternalRuleConfig,
+    entry: RawExternalRuleEntry,
+    source: &ConfigSource,
+    base_field: &str,
+) -> Result<(), ConfigError> {
+    match entry {
+        RawExternalRuleEntry::Severity(raw_sev) => {
+            config.severity = Some(RuleSeverity::parse_with_context(
+                &raw_sev, source, base_field,
+            )?);
+            Ok(())
+        }
+        RawExternalRuleEntry::Table(table) => {
+            if let Some(raw_sev) = table.severity {
+                config.severity = Some(RuleSeverity::parse_with_context(
+                    &raw_sev,
+                    source,
+                    &format!("{base_field}.severity"),
+                )?);
+            }
+            if let Some(ignore) = table.ignore {
+                for (idx, pattern) in ignore.iter().enumerate() {
+                    validate_glob_pattern(pattern, source, &format!("{base_field}.ignore[{idx}]"))?;
+                }
+                config.ignore = ignore;
+            }
+            Ok(())
+        }
     }
 }
 

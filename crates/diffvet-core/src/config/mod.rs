@@ -7,6 +7,7 @@
 //! 4. CLI flag overrides
 
 pub mod aidlc;
+pub mod analyzers;
 pub mod error;
 pub(crate) mod glob;
 pub mod keybindings;
@@ -25,15 +26,20 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 pub use aidlc::AidlcConfig;
+pub use analyzers::{AnalyzerConfig, DEFAULT_ANALYZER_TIMEOUT_MS};
 pub use error::{ConfigError, ConfigSource, KeyConflictKind};
 pub use keybindings::{KeyAction, KeyChord, KeyCode, KeyModifiers, KeyStroke, KeybindingsConfig};
 pub use mechanical::MechanicalConfig;
 pub use output::{OutputConfig, OutputTarget};
-pub use rules::{RuleConfig, RuleId, RuleSeverity, RuleThresholds, RulesConfig};
+pub use rules::{
+    ExternalRuleConfig, FindingRuleId, RuleConfig, RuleId, RuleSeverity, RuleThresholds,
+    RulesConfig,
+};
 pub use theme::{AnsiColor, ColorSpec, ThemeConfig, ThemePreset, ThemeToken};
 pub use ui::{BorderStyle, EditorMode, LineNumberMode, MIN_SIDEBAR_WIDTH, UiConfig};
 
 use aidlc::RawAidlcConfig;
+use analyzers::{RawAnalyzerConfig, merge_raw_analyzers};
 use keybindings::KeybindingsBuilder;
 use mechanical::RawMechanicalConfig;
 use output::RawOutputConfig;
@@ -64,6 +70,9 @@ pub struct Config {
     pub theme: ThemeConfig,
     /// Remappable TUI navigation and triage keybindings.
     pub keybindings: KeybindingsConfig,
+    /// Optional out-of-process Deep Analyzer sidecars (`[[analyzers]]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub analyzers: Vec<AnalyzerConfig>,
 }
 
 /// Resolved [`Config`] paired with the config file paths that contributed to it.
@@ -96,6 +105,8 @@ pub struct CliOverrides {
     pub collapse_paired_lockfiles: Option<bool>,
     /// Per-rule severity overrides (`rule_id -> severity`).
     pub rules: BTreeMap<String, String>,
+    /// Explicitly trust `[[analyzers]]` commands declared in repository `.diffvet.toml` files.
+    pub trust_repo_analyzers: bool,
 }
 
 /// Explicit configuration discovery and loading options (useful for tests and custom callers).
@@ -154,6 +165,8 @@ struct RawConfig {
     theme: Option<RawThemeConfig>,
     #[serde(default)]
     keybindings: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    analyzers: Option<Vec<RawAnalyzerConfig>>,
 }
 
 impl Config {
@@ -273,8 +286,15 @@ fn apply_toml_str(
     })?;
 
     let source = ConfigSource::File(path.to_path_buf());
+    // Merge `[[analyzers]]` before `[rules]` so `<analyzer>.*` overrides in `[rules]`
+    // recognize analyzers declared in this file or lower layers.
+    if let Some(analyzers) = raw.analyzers {
+        let trust_commands = matches!(layer, ConfigLayer::User);
+        merge_raw_analyzers(&mut config.analyzers, analyzers, &source, trust_commands)?;
+    }
     if let Some(rules) = raw.rules {
-        config.rules.merge_raw(rules, &source)?;
+        let analyzer_names: Vec<&str> = config.analyzers.iter().map(|a| a.name.as_str()).collect();
+        config.rules.merge_raw(rules, &analyzer_names, &source)?;
     }
     if let Some(mechanical) = raw.mechanical {
         config.mechanical.merge_raw(mechanical, &source)?;
@@ -325,10 +345,16 @@ fn apply_cli_overrides(config: &mut Config, cli: &CliOverrides) -> Result<(), Co
     if let Some(collapse) = cli.collapse_paired_lockfiles {
         config.mechanical.collapse_paired_lockfiles = collapse;
     }
+    if cli.trust_repo_analyzers {
+        for analyzer in &mut config.analyzers {
+            analyzer.trusted = true;
+        }
+    }
+    let analyzer_names: Vec<&str> = config.analyzers.iter().map(|a| a.name.as_str()).collect();
     for (rule_id, severity) in &cli.rules {
         config
             .rules
-            .apply_severity_override(rule_id, severity, &source)?;
+            .apply_severity_override(rule_id, severity, &analyzer_names, &source)?;
     }
     Ok(())
 }
@@ -548,6 +574,16 @@ collapse_paired_lockfiles = true
 request_changes_header = "Please address the following code review findings from diffvet:"
 request_changes_footer = "Fix each item cleanly, ensure builds and tests pass, and leave unrelated files untouched."
 approve_prompt = "Code review approved via diffvet. Proceed with committing these changes and opening a PR."
+
+# Optional out-of-process Deep Analyzer sidecars (see docs/DEEP_ANALYZERS.md):
+# [[analyzers]]
+# name = "roslyn"
+# command = ["diffvet-roslyn", "--stdio"]
+# extensions = ["cs"]
+# timeout_ms = 15000
+# ignore = ["**/Generated/**"]
+# [analyzers.rules]
+# "roslyn.CS0168" = "off"
 
 # Personal defaults (configured in ~/.config/diffvet/config.toml):
 #

@@ -12,11 +12,12 @@ use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 
+use crate::analyzer::{AnalyzerDiagnostic, AnalyzerMetadata};
 use crate::config::RuleSeverity;
 use crate::diff::{FileStatus, HunkId};
 use crate::rules::Finding;
 
-pub use lanes::build_analysis_report;
+pub use lanes::{build_analysis_report, build_analysis_report_with_analyzers};
 
 /// Risk-ordered review lane assigned to every file and hunk in a diff.
 ///
@@ -238,7 +239,8 @@ impl ReviewBudget {
 }
 
 /// Complete deterministic analysis report combining smell findings, risk-ordered review lanes,
-/// mechanical classifications, and [`ReviewBudget`] summary metrics.
+/// mechanical classifications, [`ReviewBudget`] summary metrics, and optional Deep Analyzer
+/// metadata/diagnostics.
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AnalysisReport {
     /// Human-readable description of the diff origin (copied from [`crate::DiffSet::source_label`]).
@@ -250,6 +252,12 @@ pub struct AnalysisReport {
     pub files: Vec<FileAnalysis>,
     /// Review Budget summary metrics for CLI reports and TUI headers/recaps.
     pub budget: ReviewBudget,
+    /// Optional symbol/impact metadata records emitted by configured Deep Analyzer sidecars.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub analyzer_metadata: Vec<AnalyzerMetadata>,
+    /// Non-fatal warnings and notices emitted by Deep Analyzer sidecars or graceful degradation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub analyzer_diagnostics: Vec<AnalyzerDiagnostic>,
 }
 
 impl AnalysisReport {

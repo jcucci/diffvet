@@ -3,8 +3,9 @@ set -euo pipefail
 
 # Generates a disposable local git repository in /tmp for manual interactive QA
 # of `diffvet review` (Ratatui TUI) and `diffvet check`, covering all three risk
-# lanes (Flagged, Core Logic, Mechanical), multi-hunk scrolling, themes, and
-# custom keybindings without touching ~/.config/diffvet/config.toml.
+# lanes (Flagged, Core Logic, Mechanical), multi-hunk scrolling, themes, custom
+# keybindings, and optional `diffvet-roslyn` deep C# semantic analysis without
+# touching ~/.config/diffvet/config.toml.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -15,6 +16,7 @@ LINE_NUMBERS="hybrid"
 BORDER_STYLE="rounded"
 MODE="working-tree"
 CUSTOM_KEYS=0
+ENABLE_ROSLYN="auto"
 RUN_TUI=1
 
 usage() {
@@ -22,8 +24,10 @@ usage() {
 Usage: scripts/demo-repo.sh [OPTIONS]
 
 Creates a fresh disposable local git repository populated with Flagged,
-Core Logic, and Mechanical changes across multiple languages, then launches
-`diffvet review` with an isolated XDG_CONFIG_HOME.
+Core Logic, and Mechanical changes across multiple languages (including C#
+changes triggering Roslyn semantic diagnostics, breaking API signature changes,
+unused symbols, and swallowed exceptions), then launches `diffvet review` with
+an isolated XDG_CONFIG_HOME.
 
 Options:
   --dir <path>            Target directory for the demo repo (default: /tmp/diffvet-demo)
@@ -32,6 +36,8 @@ Options:
   --line-numbers <mode>   Line-number gutter: hybrid | absolute | relative | off (default: hybrid)
   --border-style <style>  Pane border style: rounded | plain | double | thick (default: rounded)
   --custom-keys           Enable sample custom [keybindings] (ctrl+n/ctrl+p, f1 help, ctrl+q quit, space m)
+  --roslyn                Require building and enabling the `diffvet-roslyn` C# deep analyzer sidecar
+  --no-roslyn             Disable the `diffvet-roslyn` deep analyzer sidecar (Tier 1 & Tier 2 only)
   --no-run                Generate the demo repo and print launch commands without starting the TUI
   -h, --help              Show this help message
 
@@ -39,6 +45,7 @@ Examples:
   scripts/demo-repo.sh
   scripts/demo-repo.sh --theme catppuccin --custom-keys
   scripts/demo-repo.sh --mode staged --line-numbers absolute
+  scripts/demo-repo.sh --no-roslyn --no-run
   scripts/demo-repo.sh --no-run
 EOF
 }
@@ -67,6 +74,14 @@ while [[ $# -gt 0 ]]; do
       ;;
     --custom-keys)
       CUSTOM_KEYS=1
+      shift
+      ;;
+    --roslyn)
+      ENABLE_ROSLYN="on"
+      shift
+      ;;
+    --no-roslyn)
+      ENABLE_ROSLYN="off"
       shift
       ;;
     --no-run)
@@ -156,11 +171,51 @@ next_unreviewed = "enter"
 EOF
 fi
 
+ROSLYN_ACTIVE=0
+ROSLYN_PROJ="${REPO_ROOT}/analyzers/diffvet-roslyn/src/Diffvet.Roslyn/Diffvet.Roslyn.csproj"
+ROSLYN_BIN="${REPO_ROOT}/analyzers/diffvet-roslyn/src/Diffvet.Roslyn/bin/Debug/net10.0/diffvet-roslyn"
+
+if [[ "${ENABLE_ROSLYN}" != "off" ]] && [[ -f "${ROSLYN_PROJ}" ]]; then
+  if command -v dotnet >/dev/null 2>&1; then
+    if [[ ! -x "${ROSLYN_BIN}" ]]; then
+      echo "Building diffvet-roslyn sidecar..."
+      if ! dotnet build --nologo -v q "${ROSLYN_PROJ}"; then
+        if [[ "${ENABLE_ROSLYN}" == "on" ]]; then
+          echo "Failed to build diffvet-roslyn sidecar (--roslyn was requested)" >&2
+          exit 1
+        fi
+        echo "Warning: diffvet-roslyn build failed; continuing without Roslyn sidecar" >&2
+      fi
+    fi
+
+    if [[ -x "${ROSLYN_BIN}" ]]; then
+      ROSLYN_ACTIVE=1
+      cat >> "${XDG_DIR}/diffvet/config.toml" <<EOF
+
+[[analyzers]]
+name = "roslyn"
+command = ["${ROSLYN_BIN}", "--stdio"]
+extensions = ["cs"]
+timeout_ms = 20000
+ignore = ["**/*.g.cs", "**/*.Designer.cs"]
+EOF
+    fi
+  elif [[ "${ENABLE_ROSLYN}" == "on" ]]; then
+    echo "Error: --roslyn requested, but 'dotnet' SDK was not found on PATH" >&2
+    exit 1
+  fi
+fi
+
 git -C "${WORK_DIR}" init -q -b main
 git -C "${WORK_DIR}" config user.name "Demo Reviewer"
 git -C "${WORK_DIR}" config user.email "reviewer@example.com"
 git -C "${WORK_DIR}" config commit.gpgsign false
 git -C "${WORK_DIR}" config core.autocrlf false
+
+cat > "${WORK_DIR}/.gitignore" <<'EOF'
+bin/
+obj/
+EOF
 
 mkdir -p \
   "${WORK_DIR}/src/Orders" \
@@ -282,6 +337,16 @@ pub fn compute_fee(total_cents: i64) -> i64 {
 }
 EOF
 
+cat > "${WORK_DIR}/src/Orders/Demo.Orders.csproj" <<'EOF'
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+  </PropertyGroup>
+</Project>
+EOF
+
 cat > "${WORK_DIR}/src/Orders/OrderService.cs" <<'EOF'
 namespace Demo.Orders;
 
@@ -290,6 +355,48 @@ public sealed class OrderService
     public decimal CalculateTotal(decimal subtotal, decimal taxRate)
     {
         return subtotal + (subtotal * taxRate);
+    }
+}
+EOF
+
+cat > "${WORK_DIR}/src/Orders/CheckoutService.cs" <<'EOF'
+namespace Demo.Orders;
+
+public sealed record OrderReceipt(string OrderId, decimal Total);
+
+public sealed class CheckoutService
+{
+    private readonly OrderService _orders;
+
+    public CheckoutService(OrderService orders)
+    {
+        _orders = orders;
+    }
+
+    public OrderReceipt SubmitOrder(string customerId, decimal subtotal, string? couponCode = null)
+    {
+        var total = _orders.CalculateTotal(subtotal, 0.08m);
+        var suffix = string.IsNullOrWhiteSpace(couponCode) ? "std" : couponCode.Trim();
+        return new OrderReceipt($"{customerId}-{suffix}", total);
+    }
+}
+EOF
+
+cat > "${WORK_DIR}/src/Orders/CheckoutController.cs" <<'EOF'
+namespace Demo.Orders;
+
+public sealed class CheckoutController
+{
+    private readonly CheckoutService _checkout;
+
+    public CheckoutController(CheckoutService checkout)
+    {
+        _checkout = checkout;
+    }
+
+    public OrderReceipt PostOrder(string customerId, decimal subtotal)
+    {
+        return _checkout.SubmitOrder(customerId, subtotal, "WELCOME");
     }
 }
 EOF
@@ -437,7 +544,7 @@ pub fn compute_fee(total_cents: i64) -> i64 {
 }
 EOF
 
-# 5. Core Logic: C# & Python edits
+# 5. Core Logic: clean C# & Python edits
 cat > "${WORK_DIR}/src/Orders/OrderService.cs" <<'EOF'
 namespace Demo.Orders;
 
@@ -448,6 +555,44 @@ public sealed class OrderService
         var clampedRate = Math.Clamp(taxRate, 0m, 0.5m);
         return Math.Round(subtotal + (subtotal * clampedRate), 2);
     }
+}
+EOF
+
+# 5b. Flagged (Roslyn deep analyzer): breaking public API signature change with workspace caller,
+#     nullable dereference (CS8602), aliased broad swallowed exception, and unused private symbol
+cat > "${WORK_DIR}/src/Orders/CheckoutService.cs" <<'EOF'
+using AppFailure = System.Exception;
+
+namespace Demo.Orders;
+
+public sealed record OrderReceipt(string OrderId, decimal Total);
+
+public sealed class CheckoutService
+{
+    private readonly OrderService _orders;
+
+    public CheckoutService(OrderService orders)
+    {
+        _orders = orders;
+    }
+
+    public OrderReceipt SubmitOrder(Guid customerId, decimal subtotal, string? couponCode = null)
+    {
+        var total = _orders.CalculateTotal(subtotal, 0.08m);
+        var normalizedCoupon = couponCode.Trim();
+        var unusedAuditCode = normalizedCoupon.Length;
+        try
+        {
+            return new OrderReceipt($"{customerId}-{normalizedCoupon}", total);
+        }
+        catch (AppFailure ex)
+        {
+            var fallback = Math.Log(2.0);
+            return new OrderReceipt($"{customerId}-fallback-{fallback:F0}", 0m);
+        }
+    }
+
+    private string FormatLegacyReceipt(string id) => $"LEGACY-{id}";
 }
 EOF
 
@@ -499,7 +644,7 @@ case "${MODE}" in
 esac
 
 echo "Demo repo created at: ${WORK_DIR}"
-echo "Isolated config:      ${XDG_DIR}/diffvet/config.toml (theme=${THEME_PRESET}, line_numbers=${LINE_NUMBERS}, custom_keys=${CUSTOM_KEYS})"
+echo "Isolated config:      ${XDG_DIR}/diffvet/config.toml (theme=${THEME_PRESET}, line_numbers=${LINE_NUMBERS}, custom_keys=${CUSTOM_KEYS}, roslyn=${ROSLYN_ACTIVE})"
 
 if [[ "${RUN_TUI}" -eq 0 ]]; then
   echo ""

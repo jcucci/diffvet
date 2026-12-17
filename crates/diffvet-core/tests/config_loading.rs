@@ -144,6 +144,7 @@ request_changes_header = "Repo review header:"
         border_style: Some("plain".to_owned()),
         collapse_paired_lockfiles: Some(true),
         rules: cli_rules,
+        trust_repo_analyzers: false,
     };
 
     let loaded = Config::load_with_options(&options).unwrap();

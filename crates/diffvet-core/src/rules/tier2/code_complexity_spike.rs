@@ -84,7 +84,7 @@ impl Rule for CodeComplexitySpikeRule {
                 let hunk_id = ast_file.hunks.hunk_for_change(None, func.span);
 
                 findings.push(Finding {
-                    rule_id: self.id(),
+                    rule_id: self.id().into(),
                     severity,
                     path: ast_file.path.clone(),
                     line_start: func.span.start_line,
@@ -96,6 +96,8 @@ impl Rule for CodeComplexitySpikeRule {
                     ),
                     remediation_hint: self.default_remediation_hint().to_owned(),
                     hunk_id,
+                    analyzer: None,
+                    category: None,
                 });
             }
         }

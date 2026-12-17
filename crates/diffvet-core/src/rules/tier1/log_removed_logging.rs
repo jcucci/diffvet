@@ -98,7 +98,7 @@ impl Rule for LogRemovedLoggingRule {
                 let sample = hunk.lines[first_removed_idx].content.trim();
 
                 findings.push(Finding {
-                    rule_id: self.id(),
+                    rule_id: self.id().into(),
                     severity,
                     path: file.path.clone(),
                     line_start,
@@ -117,6 +117,8 @@ impl Rule for LogRemovedLoggingRule {
                     },
                     remediation_hint: REMEDIATION_HINT.to_owned(),
                     hunk_id: Some(hunk.id.clone()),
+                    analyzer: None,
+                    category: None,
                 });
             }
         }

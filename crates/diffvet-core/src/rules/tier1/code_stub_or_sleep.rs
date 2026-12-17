@@ -78,7 +78,7 @@ impl Rule for CodeStubOrSleepRule {
                     };
 
                     findings.push(Finding {
-                        rule_id: self.id(),
+                        rule_id: self.id().into(),
                         severity,
                         path: file.path.clone(),
                         line_start: line_no,
@@ -87,6 +87,8 @@ impl Rule for CodeStubOrSleepRule {
                         explanation,
                         remediation_hint: remediation_hint.to_owned(),
                         hunk_id: Some(hunk.id.clone()),
+                        analyzer: None,
+                        category: None,
                     });
                 }
             }

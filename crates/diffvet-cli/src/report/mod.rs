@@ -8,9 +8,10 @@ use std::collections::BTreeMap;
 use std::fmt::Write as _;
 
 use diffvet_core::{
-    AnalysisReport, CheckpointResolution, CommentAnchor, FileStatus, Finding, FlagReason, HunkId,
-    MechanicalReason, ResolutionStatus, ResolutionSummary, ReviewBudget, ReviewLane, RuleId,
-    RuleSeverity, format_line_anchor, normalize_display_path,
+    AnalysisReport, AnalyzerDiagnostic, AnalyzerDiagnosticLevel, AnalyzerMetadata,
+    CheckpointResolution, CommentAnchor, FileStatus, Finding, FindingRuleId, FlagReason, HunkId,
+    MechanicalReason, ResolutionStatus, ResolutionSummary, ReviewBudget, ReviewLane, RuleSeverity,
+    format_line_anchor, normalize_display_path,
 };
 use serde::Serialize;
 
@@ -117,6 +118,14 @@ pub fn format_human(report: &AnalysisReport, resolution: Option<&CheckpointResol
         append_human_checkpoint_resolution(&mut out, res);
     }
 
+    if !report.analyzer_metadata.is_empty() {
+        append_human_analyzer_metadata(&mut out, &report.analyzer_metadata);
+    }
+
+    if !report.analyzer_diagnostics.is_empty() {
+        append_human_analyzer_diagnostics(&mut out, &report.analyzer_diagnostics);
+    }
+
     out
 }
 
@@ -168,7 +177,7 @@ pub fn format_json(
         .findings
         .iter()
         .map(|finding| JsonFinding {
-            rule_id: finding.rule_id,
+            rule_id: &finding.rule_id,
             severity: finding.severity,
             path: normalize_display_path(&finding.path),
             line_start: finding.line_start,
@@ -178,6 +187,7 @@ pub fn format_json(
             explanation: &finding.explanation,
             remediation_hint: &finding.remediation_hint,
             hunk_id: finding.hunk_id.as_ref(),
+            analyzer: finding.analyzer.as_deref(),
         })
         .collect();
 
@@ -191,6 +201,8 @@ pub fn format_json(
         budget: &report.budget,
         files,
         findings,
+        analyzer_metadata: &report.analyzer_metadata,
+        analyzer_diagnostics: &report.analyzer_diagnostics,
         checkpoint_resolution,
     };
 
@@ -273,6 +285,14 @@ pub fn format_markdown(
 
     if let Some(res) = resolution {
         append_markdown_checkpoint_resolution(&mut out, res);
+    }
+
+    if !report.analyzer_metadata.is_empty() {
+        append_markdown_analyzer_metadata(&mut out, &report.analyzer_metadata);
+    }
+
+    if !report.analyzer_diagnostics.is_empty() {
+        append_markdown_analyzer_diagnostics(&mut out, &report.analyzer_diagnostics);
     }
 
     out
@@ -459,13 +479,81 @@ fn append_markdown_checkpoint_resolution(out: &mut String, res: &CheckpointResol
     }
 }
 
+fn append_human_analyzer_metadata(out: &mut String, metadata: &[AnalyzerMetadata]) {
+    let _ = writeln!(out, "\nDeep Analyzer Impact ({}):", metadata.len());
+    for item in metadata {
+        let location = match (item.line_start, item.line_end) {
+            (Some(start), Some(end)) => format_line_anchor(&item.path, start, end),
+            (Some(start), None) => format_line_anchor(&item.path, start, start),
+            _ => normalize_display_path(&item.path),
+        };
+        let breaking_tag = if item.breaking { " [BREAKING]" } else { "" };
+        let _ = writeln!(
+            out,
+            "  [{}]{breaking_tag}  {location}  {}",
+            item.analyzer, item.summary
+        );
+        if let Some(symbol) = &item.symbol {
+            let _ = writeln!(out, "         Symbol: {symbol}");
+        }
+        if !item.callers.is_empty() {
+            let _ = writeln!(out, "         Callers: {}", item.callers.join(", "));
+        }
+    }
+}
+
+fn append_human_analyzer_diagnostics(out: &mut String, diagnostics: &[AnalyzerDiagnostic]) {
+    let _ = writeln!(out, "\nAnalyzer Warnings ({}):", diagnostics.len());
+    for diag in diagnostics {
+        let level = match diag.level {
+            AnalyzerDiagnosticLevel::Warn => "WARN",
+            AnalyzerDiagnosticLevel::Info => "INFO",
+        };
+        let _ = writeln!(
+            out,
+            "  {level}  [{}]  {} ({})",
+            diag.analyzer, diag.message, diag.kind
+        );
+    }
+}
+
+fn append_markdown_analyzer_metadata(out: &mut String, metadata: &[AnalyzerMetadata]) {
+    out.push_str("\n## Deep Analyzer Impact\n\n");
+    out.push_str("| Analyzer | Location | Kind | Summary |\n");
+    out.push_str("| :--- | :--- | :--- | :--- |\n");
+    for item in metadata {
+        let location = match (item.line_start, item.line_end) {
+            (Some(start), Some(end)) => format_line_anchor(&item.path, start, end),
+            (Some(start), None) => format_line_anchor(&item.path, start, start),
+            _ => normalize_display_path(&item.path),
+        };
+        let summary = escape_markdown_table_cell(&item.summary);
+        let _ = writeln!(
+            out,
+            "| `{}` | `{location}` | `{}` | {summary} |",
+            item.analyzer, item.kind
+        );
+    }
+}
+
+fn append_markdown_analyzer_diagnostics(out: &mut String, diagnostics: &[AnalyzerDiagnostic]) {
+    out.push_str("\n## Analyzer Warnings\n");
+    for diag in diagnostics {
+        let _ = writeln!(
+            out,
+            "- **[{}]** (`{}` / `{}`): {}",
+            diag.level, diag.analyzer, diag.kind, diag.message
+        );
+    }
+}
+
 fn build_json_checkpoint_resolution(res: &CheckpointResolution) -> JsonCheckpointResolution<'_> {
     let findings = res
         .findings
         .iter()
         .map(|item| JsonFindingResolution {
             status: item.status,
-            rule_id: item.finding.rule_id,
+            rule_id: &item.finding.rule_id,
             severity: item.finding.severity,
             path: normalize_display_path(&item.finding.path),
             line_start: item.finding.line_start,
@@ -516,8 +604,16 @@ struct CheckJsonReport<'a> {
     budget: &'a ReviewBudget,
     files: Vec<JsonFileAnalysis<'a>>,
     findings: Vec<JsonFinding<'a>>,
+    #[serde(skip_serializing_if = "is_empty_slice")]
+    analyzer_metadata: &'a [AnalyzerMetadata],
+    #[serde(skip_serializing_if = "is_empty_slice")]
+    analyzer_diagnostics: &'a [AnalyzerDiagnostic],
     #[serde(skip_serializing_if = "Option::is_none")]
     checkpoint_resolution: Option<JsonCheckpointResolution<'a>>,
+}
+
+const fn is_empty_slice<T>(slice: &&[T]) -> bool {
+    slice.is_empty()
 }
 
 #[derive(Debug, Serialize)]
@@ -535,7 +631,7 @@ struct JsonCheckpointResolution<'a> {
 #[derive(Debug, Serialize)]
 struct JsonFindingResolution<'a> {
     status: ResolutionStatus,
-    rule_id: RuleId,
+    rule_id: &'a FindingRuleId,
     severity: RuleSeverity,
     path: String,
     line_start: u32,
@@ -588,7 +684,7 @@ struct JsonHunkAnalysis<'a> {
 
 #[derive(Debug, Serialize)]
 struct JsonFinding<'a> {
-    rule_id: RuleId,
+    rule_id: &'a FindingRuleId,
     severity: RuleSeverity,
     path: String,
     line_start: u32,
@@ -598,6 +694,8 @@ struct JsonFinding<'a> {
     explanation: &'a str,
     remediation_hint: &'a str,
     hunk_id: Option<&'a HunkId>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    analyzer: Option<&'a str>,
 }
 
 #[cfg(test)]
@@ -651,7 +749,7 @@ mod tests {
         let report = AnalysisReport {
             source_label: "working tree".to_owned(),
             findings: vec![Finding {
-                rule_id: RuleId::CodeStubOrSleep,
+                rule_id: RuleId::CodeStubOrSleep.into(),
                 severity: RuleSeverity::Warn,
                 path: PathBuf::from("src/lib.rs"),
                 line_start: 2,
@@ -660,9 +758,13 @@ mod tests {
                 explanation: String::new(),
                 remediation_hint: "Finish implementation.".to_owned(),
                 hunk_id: None,
+                analyzer: None,
+                category: None,
             }],
             files: Vec::new(),
             budget: empty_budget(1, 0, 1, 0),
+            analyzer_metadata: Vec::new(),
+            analyzer_diagnostics: Vec::new(),
         };
 
         assert!(!exceeds_threshold(&report, None));

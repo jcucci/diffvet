@@ -158,7 +158,7 @@ fn collect_group_duplicates(
             path: item.ast_file.path.clone(),
             span: item.fp.span,
             finding: Finding {
-                rule_id: rule.id(),
+                rule_id: rule.id().into(),
                 severity,
                 path: item.ast_file.path.clone(),
                 line_start: item.fp.span.start_line,
@@ -176,6 +176,8 @@ fn collect_group_duplicates(
                 ),
                 remediation_hint: rule.default_remediation_hint().to_owned(),
                 hunk_id,
+                analyzer: None,
+                category: None,
             },
         });
     }

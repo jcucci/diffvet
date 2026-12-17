@@ -128,7 +128,7 @@ mod helpers {
             findings: vec![
                 FindingResolution {
                     finding: Finding {
-                        rule_id: RuleId::CodeStubOrSleep,
+                        rule_id: RuleId::CodeStubOrSleep.into(),
                         severity: RuleSeverity::Warn,
                         path: PathBuf::from("src/auth.rs"),
                         line_start: 2,
@@ -137,6 +137,8 @@ mod helpers {
                         explanation: "Contains todo!()".to_owned(),
                         remediation_hint: "Implement logic".to_owned(),
                         hunk_id: None,
+                        analyzer: None,
+                        category: None,
                     },
                     status: ResolutionStatus::Unchanged,
                     current_path: Some(PathBuf::from("src/auth.rs")),
@@ -145,7 +147,7 @@ mod helpers {
                 },
                 FindingResolution {
                     finding: Finding {
-                        rule_id: RuleId::LogVerboseDebug,
+                        rule_id: RuleId::LogVerboseDebug.into(),
                         severity: RuleSeverity::Warn,
                         path: PathBuf::from("src/service.rs"),
                         line_start: 2,
@@ -154,6 +156,8 @@ mod helpers {
                         explanation: "Removed println!".to_owned(),
                         remediation_hint: "Remove debug logs".to_owned(),
                         hunk_id: None,
+                        analyzer: None,
+                        category: None,
                     },
                     status: ResolutionStatus::Resolved,
                     current_path: Some(PathBuf::from("src/service.rs")),
@@ -1883,4 +1887,97 @@ fn regression_issue_48_key_repeat_does_not_skip_hunks_on_approve_while_scrolling
         KeyEventKind::Repeat,
     ));
     assert_eq!(state.diff_view().cursor, before_cursor + 1);
+}
+
+#[test]
+fn deep_analyzer_findings_and_warnings_surface_in_tui_and_gate_prompt() {
+    let patch = concat!(
+        "diff --git a/src/OrderService.cs b/src/OrderService.cs\n",
+        "--- a/src/OrderService.cs\n",
+        "+++ b/src/OrderService.cs\n",
+        "@@ -1,3 +1,5 @@\n",
+        " public class OrderService {\n",
+        "-    public string Create(string id) => id;\n",
+        "+    public int Create(int id) {\n",
+        "+        return id;\n",
+        "+    }\n",
+        " }\n",
+    );
+    let files = parse_unified_diff(patch.as_bytes()).unwrap();
+    let hunk_id = files[0].hunks[0].id.clone();
+    let diff = DiffSet::new("working tree", None, files);
+    let config = Config::default();
+
+    let findings = vec![diffvet_core::Finding {
+        rule_id: diffvet_core::FindingRuleId::External("roslyn.api-breaking-change".to_owned()),
+        severity: diffvet_core::RuleSeverity::Error,
+        path: PathBuf::from("src/OrderService.cs"),
+        line_start: 2,
+        line_end: 2,
+        title: "Breaking public API change on OrderService.Create".to_owned(),
+        explanation: "Parameter type changed from string to int.".to_owned(),
+        remediation_hint: "Preserve overload or update callers.".to_owned(),
+        hunk_id: Some(hunk_id),
+        analyzer: Some("roslyn".to_owned()),
+        category: Some(diffvet_core::RuleCategory::Contract),
+    }];
+    let diagnostics = vec![diffvet_core::AnalyzerDiagnostic {
+        analyzer: "mypy".to_owned(),
+        level: diffvet_core::AnalyzerDiagnosticLevel::Warn,
+        kind: diffvet_core::AnalyzerDiagnosticKind::Timeout,
+        message: "analyzer `mypy` timed out after 5000ms".to_owned(),
+    }];
+
+    let report = diffvet_core::build_analysis_report_with_analyzers(
+        &diff,
+        &config,
+        findings,
+        None,
+        &diffvet_core::HeuristicRegistry::with_builtin_defaults(),
+        Vec::new(),
+        diagnostics,
+    );
+
+    let mut state = AppState::new(ReviewSessionInput::new(diff, report, config));
+    let initial_screen = buffer_to_text(&render_to_buffer(&mut state, 120, 28));
+    assert!(
+        initial_screen.contains("roslyn.api-breaking-change"),
+        "expected external rule inline in diff pane:\n{initial_screen}"
+    );
+    assert!(
+        initial_screen.contains("Warning: analyzer `mypy` timed out"),
+        "expected non-fatal analyzer warning in status bar:\n{initial_screen}"
+    );
+
+    // Move to the inline finding, keep it with `f`, open verdict with `v`, and check compiled prompt.
+    let finding_row = state
+        .diff_view()
+        .rows
+        .iter()
+        .position(|r| matches!(r, diffvet_tui::DiffRow::InlineFinding { .. }))
+        .expect("inline sidecar finding row");
+    for _ in 0..finding_row {
+        state.handle_key_stroke(KeyStroke::char('j'));
+    }
+    state.handle_key_stroke(KeyStroke::char('f'));
+    assert_eq!(state.smell_state(0), SmellTriageState::Kept);
+
+    state.handle_key_stroke(KeyStroke::char('v'));
+    let verdict = state.gate_verdict_state().expect("verdict screen open");
+    assert!(
+        verdict
+            .request_changes_prompt
+            .markdown
+            .contains("roslyn.api-breaking-change"),
+        "prompt:\n{}",
+        verdict.request_changes_prompt.markdown
+    );
+    assert!(
+        verdict
+            .request_changes_prompt
+            .markdown
+            .contains("Preserve overload or update callers."),
+        "prompt:\n{}",
+        verdict.request_changes_prompt.markdown
+    );
 }

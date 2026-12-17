@@ -58,6 +58,9 @@ pub struct ReviewArgs {
     /// Gate prompt delivery target (`clipboard`, `stdout`, `file:<path>`, or `none`).
     #[arg(long, value_name = "TARGET")]
     pub output: Option<String>,
+    /// Allow executing `[[analyzers]]` commands declared in repository `.diffvet.toml` files.
+    #[arg(long)]
+    pub trust_analyzers: bool,
 }
 
 /// Arguments for `diffvet check`.
@@ -83,6 +86,9 @@ pub struct CheckArgs {
     /// Exit with a non-zero status when findings meet or exceed this severity.
     #[arg(long, value_enum)]
     pub fail_on: Option<SeverityThreshold>,
+    /// Allow executing `[[analyzers]]` commands declared in repository `.diffvet.toml` files.
+    #[arg(long)]
+    pub trust_analyzers: bool,
 }
 
 /// Supported output formats for `diffvet check`.
@@ -190,6 +196,7 @@ mod tests {
                 staged: false,
                 since_last: false,
                 output: None,
+                trust_analyzers: false,
             }
         );
     }
@@ -240,6 +247,7 @@ mod tests {
                 staged: false,
                 since_last: false,
                 output: Some("stdout".to_owned()),
+                trust_analyzers: false,
             }))
         );
 
@@ -251,6 +259,7 @@ mod tests {
                 staged: true,
                 since_last: false,
                 output: None,
+                trust_analyzers: false,
             }))
         );
 
@@ -262,6 +271,7 @@ mod tests {
                 staged: false,
                 since_last: true,
                 output: None,
+                trust_analyzers: false,
             }))
         );
     }
@@ -299,6 +309,7 @@ mod tests {
                 sarif_out: None,
                 markdown_out: None,
                 fail_on: Some(SeverityThreshold::Error),
+                trust_analyzers: false,
             }))
         );
 
@@ -313,6 +324,7 @@ mod tests {
                 sarif_out: None,
                 markdown_out: None,
                 fail_on: None,
+                trust_analyzers: false,
             }))
         );
 
@@ -327,6 +339,7 @@ mod tests {
                 sarif_out: None,
                 markdown_out: None,
                 fail_on: None,
+                trust_analyzers: false,
             }))
         );
 
@@ -342,6 +355,7 @@ mod tests {
             "out/summary.md",
             "--fail-on",
             "warn",
+            "--trust-analyzers",
         ])
         .unwrap();
         assert_eq!(
@@ -354,6 +368,7 @@ mod tests {
                 sarif_out: Some(PathBuf::from("out/diffvet.sarif")),
                 markdown_out: Some(PathBuf::from("out/summary.md")),
                 fail_on: Some(SeverityThreshold::Warn),
+                trust_analyzers: true,
             }))
         );
     }

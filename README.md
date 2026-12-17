@@ -101,6 +101,13 @@ Run `diffvet check` on pull requests (`origin/<base>...HEAD`) with inline PR dif
 - **Composite GitHub Action:** [`action.yml`](./action.yml) (`uses: jcucci/diffvet@main`)
 - **Reusable PR Workflow:** [`.github/workflows/diffvet-pr.yml`](./.github/workflows/diffvet-pr.yml)
 
+## Deep Analyzers (Compiler-Grade Semantic Sidecars)
+
+Opt into out-of-process compiler/LSP intelligence via `[[analyzers]]` in `.diffvet.toml` without adding any overhead to zero-config Tier 1 & Tier 2 analysis:
+
+- **Sidecar Protocol (`v1`) & Integration Guide:** [`docs/DEEP_ANALYZERS.md`](./docs/DEEP_ANALYZERS.md) (covers `diffvet-roslyn` plus third-party `tsserver`, `rust-analyzer`, and `mypy` wrappers)
+- **First-Party `.NET` Roslyn Sidecar:** [`analyzers/diffvet-roslyn/`](./analyzers/diffvet-roslyn/)
+
 ## Development & CI
 
 `diffvet` targets Rust 2024 edition (`rust-version = "1.85"` in [`Cargo.toml`](./Cargo.toml)). Before opening or updating a pull request, run the same checks enforced by [`.github/workflows/ci.yml`](./.github/workflows/ci.yml):
