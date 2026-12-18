@@ -1,5 +1,6 @@
 //! Binary entrypoint for `diffvet`.
 
+mod analyzer_cli;
 mod cli;
 mod languages;
 mod report;
@@ -21,7 +22,7 @@ use crate::cli::{CheckArgs, CheckpointAction, Cli, Command, PromptArgs, ReviewAr
 use crate::report::{exceeds_threshold, format_check_report, format_markdown, format_sarif};
 
 /// Exit code when `diffvet check` findings meet or exceed `--fail-on` per PRD section 4.5.
-const EXIT_THRESHOLD_EXCEEDED: u8 = 1;
+pub(crate) const EXIT_THRESHOLD_EXCEEDED: u8 = 1;
 
 /// Exit code for configuration, git, or runtime errors per PRD section 4.5.
 const EXIT_RUNTIME_ERROR: u8 = 2;
@@ -53,12 +54,9 @@ fn dispatch_in(
         Command::Check(args) => run_check(args, start_dir, skip_user_config),
         Command::Prompt(args) => run_prompt(args, start_dir, skip_user_config),
         Command::Checkpoint(args) => run_checkpoint(&args.action, start_dir),
-        Command::Init(args) => {
-            let path = diffvet_core::write_starter_config(start_dir, args.force)?;
-            println!("Created {}", path.display());
-            Ok(ExitCode::SUCCESS)
-        }
+        Command::Init(args) => analyzer_cli::run_init(args, start_dir),
         Command::Languages(args) => languages::run_languages(args, start_dir, skip_user_config),
+        Command::Analyzer(args) => analyzer_cli::run_analyzer(args, start_dir, skip_user_config),
     }
 }
 
@@ -355,7 +353,7 @@ fn format_checkpoint_list(checkpoints: &[Checkpoint]) -> String {
     out
 }
 
-fn write_stdout_ignoring_broken_pipe(bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn write_stdout_ignoring_broken_pipe(bytes: &[u8]) -> io::Result<()> {
     let mut stdout = io::stdout().lock();
     match stdout.write_all(bytes).and_then(|()| stdout.flush()) {
         Ok(()) => Ok(()),

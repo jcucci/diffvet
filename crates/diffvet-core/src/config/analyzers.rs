@@ -1,6 +1,7 @@
 //! `[[analyzers]]` configuration for out-of-process Deep Analyzer sidecars.
 
 use std::collections::{BTreeMap, HashSet};
+use std::fmt;
 use std::path::Path;
 use std::time::Duration;
 
@@ -12,6 +13,90 @@ use super::rules::{ExternalRuleConfig, RawExternalRuleEntry, apply_external_rule
 
 /// Default per-analyzer execution timeout in milliseconds (15 seconds).
 pub const DEFAULT_ANALYZER_TIMEOUT_MS: u64 = 15_000;
+
+/// Trust provenance for a configured analyzer's `command`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnalyzerTrustStatus {
+    /// Command was declared in trusted user configuration (`~/.config/diffvet/config.toml`).
+    UserTrusted,
+    /// Command was declared or overridden in repository `.diffvet.toml` and requires
+    /// `--trust-analyzers` (or moving `command` to user config) before execution.
+    RepoUntrusted,
+    /// Command was declared in repository `.diffvet.toml` and explicitly opted in via
+    /// `--trust-analyzers` for this invocation.
+    CliTrusted,
+}
+
+impl AnalyzerTrustStatus {
+    /// Canonical `snake_case` label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::UserTrusted => "user_trusted",
+            Self::RepoUntrusted => "repo_untrusted",
+            Self::CliTrusted => "cli_trusted",
+        }
+    }
+
+    /// Returns `true` when this analyzer is permitted to spawn under the current trust state.
+    #[must_use]
+    pub const fn is_trusted(self) -> bool {
+        !matches!(self, Self::RepoUntrusted)
+    }
+
+    /// Returns `true` when this analyzer requires `--trust-analyzers` before it can execute.
+    #[must_use]
+    pub const fn requires_trust_flag(self) -> bool {
+        matches!(self, Self::RepoUntrusted)
+    }
+}
+
+impl fmt::Display for AnalyzerTrustStatus {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Configuration layer(s) that contributed to an [`AnalyzerConfig`] entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnalyzerConfigLayer {
+    /// Defined only in user configuration (`~/.config/diffvet/config.toml`).
+    User,
+    /// Defined only in repository configuration (`.diffvet.toml`).
+    Repo,
+    /// Defined in user configuration and tuned or overridden in repository `.diffvet.toml`.
+    UserAndRepo,
+}
+
+impl AnalyzerConfigLayer {
+    /// Canonical `snake_case` label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Repo => "repo",
+            Self::UserAndRepo => "user_and_repo",
+        }
+    }
+
+    /// Concise human-readable label for CLI tables.
+    #[must_use]
+    pub const fn display_label(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Repo => "repo",
+            Self::UserAndRepo => "user + repo",
+        }
+    }
+}
+
+impl fmt::Display for AnalyzerConfigLayer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
 
 /// Resolved configuration for a single out-of-process Deep Analyzer sidecar (`[[analyzers]]`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -37,6 +122,10 @@ pub struct AnalyzerConfig {
     /// Whether this analyzer's `command` originated from a trusted source (user config or explicit
     /// CLI `--trust-analyzers` opt-in). Untrusted repository-defined commands are never spawned.
     pub trusted: bool,
+    /// Detailed trust provenance of [`Self::command`].
+    pub trust_status: AnalyzerTrustStatus,
+    /// Configuration layer(s) that contributed to this analyzer entry.
+    pub source_layer: AnalyzerConfigLayer,
 }
 
 impl AnalyzerConfig {
@@ -220,6 +309,16 @@ fn build_new_analyzer(
         options,
         rules,
         trusted: trust_commands,
+        trust_status: if trust_commands {
+            AnalyzerTrustStatus::UserTrusted
+        } else {
+            AnalyzerTrustStatus::RepoUntrusted
+        },
+        source_layer: if trust_commands {
+            AnalyzerConfigLayer::User
+        } else {
+            AnalyzerConfigLayer::Repo
+        },
     })
 }
 
@@ -230,10 +329,24 @@ fn apply_analyzer_updates(
     base_field: &str,
     trust_commands: bool,
 ) -> Result<(), ConfigError> {
+    let incoming_layer = if trust_commands {
+        AnalyzerConfigLayer::User
+    } else {
+        AnalyzerConfigLayer::Repo
+    };
+    if existing.source_layer != incoming_layer {
+        existing.source_layer = AnalyzerConfigLayer::UserAndRepo;
+    }
+
     if let Some(command) = raw.command {
         validate_command(&command, source, &format!("{base_field}.command"))?;
         existing.command = command;
         existing.trusted = trust_commands;
+        existing.trust_status = if trust_commands {
+            AnalyzerTrustStatus::UserTrusted
+        } else {
+            AnalyzerTrustStatus::RepoUntrusted
+        };
     }
 
     if let Some(raw_extensions) = raw.extensions {

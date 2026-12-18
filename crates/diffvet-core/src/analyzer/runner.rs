@@ -26,10 +26,10 @@ use super::{
 };
 
 /// Maximum number of NDJSON lines accepted from a single sidecar invocation.
-const MAX_SIDECAR_LINES: usize = 50_000;
+pub(super) const MAX_SIDECAR_LINES: usize = 50_000;
 
 /// Maximum bytes read from a single NDJSON stdout line (2 MiB).
-const MAX_SIDECAR_LINE_BYTES: usize = 2 * 1024 * 1024;
+pub(super) const MAX_SIDECAR_LINE_BYTES: usize = 2 * 1024 * 1024;
 
 /// Maximum bytes captured from sidecar `stderr` for crash diagnostics (8 KiB).
 const MAX_STDERR_BYTES: usize = 8 * 1024;
@@ -39,6 +39,18 @@ const MAX_MALFORMED_WARNINGS_PER_ANALYZER: usize = 5;
 
 /// Poll interval used while waiting for a child process to exit after stdout EOF.
 const EXIT_POLL_INTERVAL: Duration = Duration::from_millis(5);
+
+/// Fallback upper bound used if `started + timeout` would overflow [`Instant`] on extreme
+/// `timeout_ms` values.
+const MAX_SAFE_DEADLINE_OFFSET: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Computes a deadline from `started` and `timeout` without panicking on [`Instant`] overflow.
+pub(super) fn compute_deadline(started: Instant, timeout: Duration) -> Instant {
+    started
+        .checked_add(timeout)
+        .or_else(|| started.checked_add(MAX_SAFE_DEADLINE_OFFSET))
+        .unwrap_or(started)
+}
 
 /// Executes all enabled configured `[[analyzers]]` matching files in `diff`.
 ///
@@ -131,7 +143,7 @@ pub fn run_single_analyzer(
         return output;
     };
 
-    let deadline = Instant::now() + analyzer.timeout();
+    let deadline = compute_deadline(Instant::now(), analyzer.timeout());
     let Some(pipes) = take_child_pipes(&mut child, &analyzer.name, &mut output.diagnostics) else {
         return output;
     };
@@ -265,7 +277,7 @@ fn take_child_pipes(
     })
 }
 
-fn spawn_stdin_writer(
+pub(super) fn spawn_stdin_writer(
     mut stdin: std::process::ChildStdin,
     request_json: String,
 ) -> thread::JoinHandle<io::Result<()>> {
@@ -366,7 +378,7 @@ fn finalize_analyzer_process(
     }
 }
 
-enum StdoutEvent {
+pub(super) enum StdoutEvent {
     Line { line_no: usize, content: String },
     LineTooLong { line_no: usize },
     LineLimitExceeded,
@@ -743,9 +755,6 @@ impl CompiledExternalRule {
             return false;
         }
         if let Some(override_sev) = self.severity {
-            if override_sev == RuleSeverity::Off {
-                return false;
-            }
             *severity = override_sev;
         }
         true
@@ -811,12 +820,11 @@ impl CompiledRuleOverrides {
         let mut severity = sidecar_severity;
 
         // 1. Apply global `[rules]` config (built-in or `<analyzer>.*` external rule override).
+        // Defer `RuleSeverity::Off` filtering until after analyzer-scoped overrides run so
+        // `[[analyzers]].rules` retains highest precedence (matching `effective_analyzer_rules`).
         match rule_id {
             FindingRuleId::Builtin(builtin) => {
                 if let Some(rule_cfg) = self.builtins.get(builtin) {
-                    if rule_cfg.severity == RuleSeverity::Off {
-                        return None;
-                    }
                     if rule_cfg
                         .ignore
                         .as_ref()
@@ -1092,7 +1100,7 @@ fn build_request(
     }
 }
 
-fn read_stdout_lines<R: Read>(stdout: R, tx: &mpsc::Sender<StdoutEvent>) {
+pub(super) fn read_stdout_lines<R: Read>(stdout: R, tx: &mpsc::Sender<StdoutEvent>) {
     let mut reader = BufReader::new(stdout);
     let mut buf = Vec::new();
     let mut line_no: usize = 0;
@@ -1178,7 +1186,7 @@ fn read_bounded_line<R: BufRead>(
     }
 }
 
-fn read_bounded_stderr<R: Read>(mut stderr: R) -> String {
+pub(super) fn read_bounded_stderr<R: Read>(mut stderr: R) -> String {
     let mut collected = Vec::new();
     let mut chunk = [0u8; 1024];
     loop {
@@ -1195,7 +1203,7 @@ fn read_bounded_stderr<R: Read>(mut stderr: R) -> String {
     String::from_utf8_lossy(&collected).into_owned()
 }
 
-fn summarize_stderr(stderr: &str) -> String {
+pub(super) fn summarize_stderr(stderr: &str) -> String {
     let compact: Vec<&str> = stderr
         .lines()
         .map(str::trim)
@@ -1215,7 +1223,7 @@ fn summarize_stderr(stderr: &str) -> String {
     }
 }
 
-fn wait_for_exit_until(child: &mut Child, deadline: Instant) -> Option<ExitStatus> {
+pub(super) fn wait_for_exit_until(child: &mut Child, deadline: Instant) -> Option<ExitStatus> {
     loop {
         match child.try_wait() {
             Ok(Some(status)) => return Some(status),
@@ -1228,7 +1236,7 @@ fn wait_for_exit_until(child: &mut Child, deadline: Instant) -> Option<ExitStatu
     }
 }
 
-fn kill_and_reap(child: &mut Child) {
+pub(super) fn kill_and_reap(child: &mut Child) {
     let _ = child.kill();
     let _ = child.wait();
 }
@@ -1267,4 +1275,49 @@ fn sort_metadata(metadata: &mut [AnalyzerMetadata]) {
             .then_with(|| a.symbol.cmp(&b.symbol))
             .then_with(|| a.summary.cmp(&b.summary))
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    use crate::config::{Config, FindingRuleId, RuleSeverity};
+
+    use super::{CompiledRuleOverrides, compute_deadline};
+
+    #[test]
+    fn compute_deadline_never_panics_on_extreme_timeout() {
+        let now = Instant::now();
+        let deadline = compute_deadline(now, Duration::from_millis(u64::MAX));
+        assert!(deadline >= now);
+    }
+
+    #[test]
+    fn analyzer_scoped_rule_override_can_reenable_globally_disabled_rule() {
+        let cfg = Config::from_toml_str(
+            r#"
+[[analyzers]]
+name = "roslyn"
+command = ["diffvet-roslyn", "--stdio"]
+extensions = ["cs"]
+
+[analyzers.rules]
+"roslyn.CS0168" = "warn"
+
+[rules]
+"roslyn.CS0168" = "off"
+"#,
+            Path::new("config.toml"),
+        )
+        .unwrap();
+
+        let compiled = CompiledRuleOverrides::compile(&cfg.analyzers[0], &cfg);
+        let effective = compiled.resolve_effective_severity(
+            &FindingRuleId::parse("roslyn.CS0168"),
+            RuleSeverity::Info,
+            Path::new("src/App.cs"),
+        );
+        assert_eq!(effective, Some(RuleSeverity::Warn));
+    }
 }
