@@ -31,6 +31,10 @@ pub struct MechanicalConfig {
     pub generated_globs: Vec<String>,
     /// Whether lockfile diffs paired with a matching manifest edit collapse into the mechanical lane.
     pub collapse_paired_lockfiles: bool,
+    /// Whether AST-detected orphan-delimiter hunks (`}`, `)`, `]`, `end`) group with their enclosing parent hunk.
+    pub group_delimiter_hunks: bool,
+    /// Whether semantically unchanged re-indented interior lines inside wrapped blocks collapse in review views.
+    pub collapse_reindented_lines: bool,
 }
 
 impl Default for MechanicalConfig {
@@ -45,6 +49,8 @@ impl Default for MechanicalConfig {
                 .map(|&s| s.to_owned())
                 .collect(),
             collapse_paired_lockfiles: true,
+            group_delimiter_hunks: true,
+            collapse_reindented_lines: true,
         }
     }
 }
@@ -79,6 +85,12 @@ impl MechanicalConfig {
         if let Some(collapse) = raw.collapse_paired_lockfiles {
             self.collapse_paired_lockfiles = collapse;
         }
+        if let Some(group_delims) = raw.group_delimiter_hunks {
+            self.group_delimiter_hunks = group_delims;
+        }
+        if let Some(collapse_reindent) = raw.collapse_reindented_lines {
+            self.collapse_reindented_lines = collapse_reindent;
+        }
         Ok(())
     }
 }
@@ -90,4 +102,6 @@ pub(crate) struct RawMechanicalConfig {
     pub(crate) version_bump_files: Option<Vec<String>>,
     pub(crate) generated_globs: Option<Vec<String>>,
     pub(crate) collapse_paired_lockfiles: Option<bool>,
+    pub(crate) group_delimiter_hunks: Option<bool>,
+    pub(crate) collapse_reindented_lines: Option<bool>,
 }

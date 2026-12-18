@@ -10,6 +10,7 @@ pub mod ast;
 pub mod custom_query;
 pub mod diff;
 pub mod error;
+pub mod grouping;
 pub mod highlight;
 pub mod packs;
 pub mod queries;
@@ -28,6 +29,11 @@ pub use custom_query::{
 };
 pub use diff::{HunkAstKind, HunkLineSpan};
 pub use error::{LangError, Result};
+pub use grouping::{
+    FileHunkGrouping, GroupingDiffLine, GroupingHunkInput, GroupingLineKind, HunkGroup,
+    HunkGroupReason, HunkGrouping, HunkGroupingOptions, ReindentedBlock, ReindentedLinePair,
+    SliderShift, apply_slider_shifts_to_lines,
+};
 pub use highlight::{HighlightSpan, LineHighlightSpan};
 pub use queries::{CaptureKind, HighlightKind, QueryPack, SymbolKind};
 pub use registry::{LanguageRegistry, extract_shebang_interpreter};

@@ -8,7 +8,8 @@
 use std::path::{Path, PathBuf};
 
 use diffvet_langs::{
-    AstAnalysisOptions, FileAstAnalysis, HunkAstKind, HunkLineSpan, LangError, LanguageRegistry,
+    AstAnalysisOptions, FileAstAnalysis, FileHunkGrouping, GroupingDiffLine, GroupingHunkInput,
+    GroupingLineKind, HunkAstKind, HunkGroupingOptions, HunkLineSpan, LangError, LanguageRegistry,
     TextSpan,
 };
 
@@ -391,6 +392,9 @@ pub struct AstFileDiff {
     /// Per-hunk semantic AST classifications (`FormattingOnly`, `ImportOnly`, `SemanticChange`)
     /// computed when both `before` and `after` parsed cleanly without syntax errors.
     pub hunk_ast_kinds: Vec<(HunkId, HunkAstKind)>,
+    /// AST-aware slider boundary shifts, collapsible re-indented interior blocks, and
+    /// orphan-delimiter hunk grouping metadata computed when both trees parsed cleanly.
+    pub hunk_grouping: FileHunkGrouping,
 }
 
 impl AstFileDiff {
@@ -453,6 +457,7 @@ impl AstDiffSet {
 pub struct AstDiffRunner<'a> {
     registry: &'a LanguageRegistry,
     options: AstAnalysisOptions,
+    grouping_options: HunkGroupingOptions,
     language_overrides: Option<&'a CompiledLanguageOverrides>,
 }
 
@@ -463,6 +468,7 @@ impl<'a> AstDiffRunner<'a> {
         Self {
             registry,
             options: AstAnalysisOptions::default(),
+            grouping_options: HunkGroupingOptions::default(),
             language_overrides: None,
         }
     }
@@ -474,8 +480,21 @@ impl<'a> AstDiffRunner<'a> {
         Self {
             registry,
             options,
+            grouping_options: HunkGroupingOptions {
+                group_delimiter_hunks: true,
+                collapse_reindented_lines: true,
+                refine_sliders: true,
+            },
             language_overrides: None,
         }
+    }
+
+    /// Overrides the [`HunkGroupingOptions`] controlling AST slider refinement, re-indented
+    /// interior collapsing, and orphan-delimiter hunk grouping.
+    #[must_use]
+    pub const fn with_grouping_options(mut self, grouping_options: HunkGroupingOptions) -> Self {
+        self.grouping_options = grouping_options;
+        self
     }
 
     /// Attaches compiled `[languages.overrides]` glob mappings so matched paths resolve to
@@ -545,8 +564,8 @@ impl<'a> AstDiffRunner<'a> {
             return Err(AstSkipReason::SyntaxErrors);
         }
 
-        let (before, hunk_ast_kinds) = if file.status == FileStatus::Added {
-            (None, Vec::new())
+        let (before, hunk_ast_kinds, hunk_grouping) = if file.status == FileStatus::Added {
+            (None, Vec::new(), FileHunkGrouping::default())
         } else if let Some(before_source) = file.before_content_utf8() {
             let before_path = file.old_path.as_deref().unwrap_or(file.path.as_path());
             let before_override = self
@@ -595,6 +614,14 @@ impl<'a> AstDiffRunner<'a> {
                     .map(|(hunk, kind)| (hunk.id.clone(), kind))
                     .collect();
 
+                let hunk_grouping = compute_file_hunk_grouping(
+                    &before_parsed,
+                    &after_parsed,
+                    file,
+                    &hunk_spans,
+                    self.grouping_options,
+                );
+
                 // Before-trees do not need block fingerprints (duplicates are compared against
                 // after-tree blocks across the diff and modified files).
                 let before_analysis = before_parsed.analyze(AstAnalysisOptions {
@@ -602,12 +629,12 @@ impl<'a> AstDiffRunner<'a> {
                     ..self.options
                 });
 
-                (Some(before_analysis), hunk_ast_kinds)
+                (Some(before_analysis), hunk_ast_kinds, hunk_grouping)
             } else {
-                (None, Vec::new())
+                (None, Vec::new(), FileHunkGrouping::default())
             }
         } else {
-            (None, Vec::new())
+            (None, Vec::new(), FileHunkGrouping::default())
         };
 
         let language_id = after_parsed.language_id();
@@ -623,6 +650,7 @@ impl<'a> AstDiffRunner<'a> {
             after,
             hunks,
             hunk_ast_kinds,
+            hunk_grouping,
         })
     }
 
@@ -654,6 +682,44 @@ impl<'a> AstDiffRunner<'a> {
             .map_err(|_| AstSkipReason::ParseFailed)?
             .ok_or(AstSkipReason::UnsupportedLanguage)
     }
+}
+
+fn compute_file_hunk_grouping(
+    before_parsed: &diffvet_langs::ParsedFile<'_>,
+    after_parsed: &diffvet_langs::ParsedFile<'_>,
+    file: &FileDiff,
+    hunk_spans: &[HunkLineSpan],
+    options: HunkGroupingOptions,
+) -> FileHunkGrouping {
+    let grouping_lines: Vec<Vec<GroupingDiffLine<'_>>> = file
+        .hunks
+        .iter()
+        .map(|hunk| {
+            hunk.lines
+                .iter()
+                .map(|line| GroupingDiffLine {
+                    kind: match line.kind {
+                        DiffLineKind::Context => GroupingLineKind::Context,
+                        DiffLineKind::Added => GroupingLineKind::Added,
+                        DiffLineKind::Removed => GroupingLineKind::Removed,
+                    },
+                    old_line_no: line.old_line_no,
+                    new_line_no: line.new_line_no,
+                    content: line.content.as_str(),
+                })
+                .collect()
+        })
+        .collect();
+    let grouping_inputs: Vec<GroupingHunkInput<'_>> = hunk_spans
+        .iter()
+        .zip(&grouping_lines)
+        .map(|(span, lines)| GroupingHunkInput {
+            old_lines: span.old_lines,
+            new_lines: span.new_lines,
+            lines: lines.as_slice(),
+        })
+        .collect();
+    before_parsed.analyze_hunk_grouping_against(after_parsed, &grouping_inputs, options)
 }
 
 fn has_line_in_range(lines: &[(u32, HunkId)], start: u32, end: u32) -> bool {

@@ -17,8 +17,13 @@ use crate::prompt::{normalize_display_path, normalize_line_span};
 use crate::rules::Finding;
 
 use super::protocol::{
-    AnalyzeFileRequest, AnalyzeHunkRequest, AnalyzeRequest, DEEP_ANALYZER_PROTOCOL_VERSION,
-    SidecarDiagnosticLevel, SidecarFinding, SidecarMessage, SidecarMetadata,
+    AnalyzeFileRequest, AnalyzeHunkRequest, AnalyzeRequest, DEEP_ANALYZER_PROTOCOL_V2,
+    DEEP_ANALYZER_PROTOCOL_VERSION, SidecarDiagnosticLevel, SidecarFinding, SidecarMessage,
+    SidecarMetadata, is_supported_protocol_version,
+};
+use super::session::{
+    IpcConnection, WarmConnectOutcome, connect_or_start_warm_session, resolve_session_endpoint,
+    spawn_and_connect_warm_session,
 };
 use super::{
     AnalyzerDiagnostic, AnalyzerDiagnosticKind, AnalyzerDiagnosticLevel, AnalyzerMetadata,
@@ -127,11 +132,29 @@ pub fn run_single_analyzer(
     };
 
     let repo_root = resolve_repo_root(diff);
+    let compiled_rules = CompiledRuleOverrides::compile(analyzer, config);
+
+    if analyzer.session.is_warm() {
+        if let Some(mut warm_output) = run_warm_analyzer(
+            analyzer,
+            program,
+            diff,
+            &compiled_rules,
+            &repo_root,
+            &matched_files,
+            &analyzer_ignores,
+        ) {
+            dedup_findings(&mut warm_output.findings);
+            return warm_output;
+        }
+    }
+
     let Some(request_json) = serialize_analyzer_request(
         analyzer,
         diff,
         &repo_root,
         &matched_files,
+        DEEP_ANALYZER_PROTOCOL_VERSION,
         &mut output.diagnostics,
     ) else {
         return output;
@@ -148,7 +171,6 @@ pub fn run_single_analyzer(
         return output;
     };
 
-    let compiled_rules = CompiledRuleOverrides::compile(analyzer, config);
     let stdin_handle = spawn_stdin_writer(pipes.stdin, request_json);
     let stderr_handle = thread::spawn(move || read_bounded_stderr(pipes.stderr));
     let (tx, rx) = mpsc::channel::<StdoutEvent>();
@@ -182,6 +204,223 @@ pub fn run_single_analyzer(
     output
 }
 
+fn run_warm_analyzer(
+    analyzer: &AnalyzerConfig,
+    program: &str,
+    diff: &DiffSet,
+    compiled_rules: &CompiledRuleOverrides,
+    repo_root: &Path,
+    matched_files: &[&FileDiff],
+    analyzer_ignores: &GlobSet,
+) -> Option<AnalyzerRunOutput> {
+    let mut output = AnalyzerRunOutput::default();
+    let request_json = serialize_analyzer_request(
+        analyzer,
+        diff,
+        repo_root,
+        matched_files,
+        DEEP_ANALYZER_PROTOCOL_V2,
+        &mut output.diagnostics,
+    )?;
+
+    let deadline = compute_deadline(Instant::now(), analyzer.timeout());
+    let endpoint = resolve_session_endpoint(analyzer, repo_root);
+
+    let (connection, reused) =
+        match connect_or_start_warm_session(analyzer, program, repo_root, &endpoint, deadline) {
+            WarmConnectOutcome::Connected { connection, reused } => (connection, reused),
+            other => {
+                return handle_warm_connect_outcome(analyzer, program, other, "starting", output);
+            }
+        };
+
+    match exchange_warm_ipc_request(
+        analyzer,
+        diff,
+        compiled_rules,
+        repo_root,
+        analyzer_ignores,
+        connection,
+        &request_json,
+        deadline,
+        &mut output,
+    ) {
+        WarmExchangeResult::Done => Some(output),
+        WarmExchangeResult::EmptyDisconnect if reused => {
+            // The cached warm daemon likely shut down due to idle TTL right as we connected;
+            // restart once and retry before falling back.
+            output = AnalyzerRunOutput::default();
+            match spawn_and_connect_warm_session(analyzer, program, repo_root, &endpoint, deadline)
+            {
+                WarmConnectOutcome::Connected { connection, .. } => {
+                    match exchange_warm_ipc_request(
+                        analyzer,
+                        diff,
+                        compiled_rules,
+                        repo_root,
+                        analyzer_ignores,
+                        connection,
+                        &request_json,
+                        deadline,
+                        &mut output,
+                    ) {
+                        WarmExchangeResult::Done => Some(output),
+                        WarmExchangeResult::EmptyDisconnect => None,
+                    }
+                }
+                other => {
+                    handle_warm_connect_outcome(analyzer, program, other, "restarting", output)
+                }
+            }
+        }
+        WarmExchangeResult::EmptyDisconnect => None,
+    }
+}
+
+fn handle_warm_connect_outcome(
+    analyzer: &AnalyzerConfig,
+    program: &str,
+    outcome: WarmConnectOutcome,
+    phase: &str,
+    mut output: AnalyzerRunOutput,
+) -> Option<AnalyzerRunOutput> {
+    match outcome {
+        WarmConnectOutcome::Connected { .. } | WarmConnectOutcome::FallbackToV1 => None,
+        WarmConnectOutcome::MissingBinary => {
+            output.diagnostics.push(warn_diag(
+                &analyzer.name,
+                AnalyzerDiagnosticKind::MissingBinary,
+                format!(
+                    "analyzer `{}` binary `{program}` was not found on PATH; continuing without it",
+                    analyzer.name
+                ),
+            ));
+            Some(output)
+        }
+        WarmConnectOutcome::SpawnFailed(message) => {
+            output.diagnostics.push(warn_diag(
+                &analyzer.name,
+                AnalyzerDiagnosticKind::SpawnFailed,
+                format!("{message}; continuing without it"),
+            ));
+            Some(output)
+        }
+        WarmConnectOutcome::Timeout => {
+            output.diagnostics.push(warn_diag(
+                &analyzer.name,
+                AnalyzerDiagnosticKind::Timeout,
+                format!(
+                    "analyzer `{}` timed out after {}ms {phase} warm session; continuing with built-in analysis",
+                    analyzer.name, analyzer.timeout_ms
+                ),
+            ));
+            Some(output)
+        }
+    }
+}
+
+enum WarmExchangeResult {
+    Done,
+    EmptyDisconnect,
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "IPC exchange drives request write, bounded NDJSON stream collection, cancellation, and timeout diagnostics"
+)]
+fn exchange_warm_ipc_request(
+    analyzer: &AnalyzerConfig,
+    diff: &DiffSet,
+    compiled_rules: &CompiledRuleOverrides,
+    repo_root: &Path,
+    analyzer_ignores: &GlobSet,
+    mut connection: IpcConnection,
+    request_json: &str,
+    deadline: Instant,
+    output: &mut AnalyzerRunOutput,
+) -> WarmExchangeResult {
+    let write_timeout = deadline.checked_duration_since(Instant::now());
+    if write_timeout.is_none() {
+        output.diagnostics.push(warn_diag(
+            &analyzer.name,
+            AnalyzerDiagnosticKind::Timeout,
+            format!(
+                "analyzer `{}` timed out after {}ms before sending warm request; continuing with built-in analysis",
+                analyzer.name, analyzer.timeout_ms
+            ),
+        ));
+        return WarmExchangeResult::Done;
+    }
+
+    if connection
+        .write_request_line(request_json, write_timeout)
+        .is_err()
+    {
+        return WarmExchangeResult::EmptyDisconnect;
+    }
+
+    let read_timeout = deadline.checked_duration_since(Instant::now());
+    let (reader, cancel) = match connection.into_reader_and_cancel(read_timeout) {
+        Ok(handles) => handles,
+        Err(err) => {
+            output.diagnostics.push(warn_diag(
+                &analyzer.name,
+                AnalyzerDiagnosticKind::SpawnFailed,
+                format!(
+                    "failed preparing warm IPC stream for analyzer `{}`: {err}",
+                    analyzer.name
+                ),
+            ));
+            return WarmExchangeResult::Done;
+        }
+    };
+
+    let (tx, rx) = mpsc::channel::<StdoutEvent>();
+    let reader_handle = thread::spawn(move || read_stdout_lines(reader, &tx));
+
+    let stream_outcome = collect_stream_messages(
+        analyzer,
+        diff,
+        compiled_rules,
+        repo_root,
+        analyzer_ignores,
+        &rx,
+        deadline,
+        output,
+    );
+    drop(rx);
+    cancel.cancel();
+    if !stream_outcome.timed_out || super::session::IpcCancelHandle::can_cancel_blocking_read() {
+        let _ = reader_handle.join();
+    }
+
+    if stream_outcome.timed_out {
+        output.findings.clear();
+        output.metadata.clear();
+        output.diagnostics.push(warn_diag(
+            &analyzer.name,
+            AnalyzerDiagnosticKind::Timeout,
+            format!(
+                "analyzer `{}` timed out after {}ms during warm session request; continuing with built-in analysis",
+                analyzer.name, analyzer.timeout_ms
+            ),
+        ));
+        return WarmExchangeResult::Done;
+    }
+
+    if stream_outcome.incompatible_protocol {
+        output.findings.clear();
+        output.metadata.clear();
+        return WarmExchangeResult::Done;
+    }
+
+    if !stream_outcome.received_any_line && output.diagnostics.is_empty() {
+        return WarmExchangeResult::EmptyDisconnect;
+    }
+
+    WarmExchangeResult::Done
+}
+
 struct ChildPipes {
     stdin: std::process::ChildStdin,
     stdout: std::process::ChildStdout,
@@ -193,9 +432,10 @@ fn serialize_analyzer_request(
     diff: &DiffSet,
     repo_root: &Path,
     matched_files: &[&FileDiff],
+    protocol_version: u32,
     diagnostics: &mut Vec<AnalyzerDiagnostic>,
 ) -> Option<String> {
-    let request = build_request(analyzer, diff, repo_root, matched_files);
+    let request = build_request(analyzer, diff, repo_root, matched_files, protocol_version);
     match serde_json::to_string(&request) {
         Ok(mut json) => {
             json.push('\n');
@@ -390,6 +630,25 @@ pub(super) enum StdoutEvent {
 struct StreamOutcome {
     timed_out: bool,
     incompatible_protocol: bool,
+    received_any_line: bool,
+}
+
+impl StreamOutcome {
+    const fn timed_out(received_any_line: bool) -> Self {
+        Self {
+            timed_out: true,
+            incompatible_protocol: false,
+            received_any_line,
+        }
+    }
+
+    const fn incompatible(received_any_line: bool) -> Self {
+        Self {
+            timed_out: false,
+            incompatible_protocol: true,
+            received_any_line,
+        }
+    }
 }
 
 #[expect(
@@ -408,23 +667,15 @@ fn collect_stream_messages(
 ) -> StreamOutcome {
     let mut malformed_count: usize = 0;
     let mut suppressed_malformed: usize = 0;
+    let mut received_any_line = false;
 
     loop {
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
-            return StreamOutcome {
-                timed_out: true,
-                incompatible_protocol: false,
-            };
+            return StreamOutcome::timed_out(received_any_line);
         };
-
         let event = match rx.recv_timeout(remaining) {
             Ok(ev) => ev,
-            Err(RecvTimeoutError::Timeout) => {
-                return StreamOutcome {
-                    timed_out: true,
-                    incompatible_protocol: false,
-                };
-            }
+            Err(RecvTimeoutError::Timeout) => return StreamOutcome::timed_out(received_any_line),
             Err(RecvTimeoutError::Disconnected) => break,
         };
 
@@ -442,6 +693,7 @@ fn collect_stream_messages(
                 break;
             }
             StdoutEvent::LineTooLong { line_no } => {
+                received_any_line = true;
                 record_malformed_warning(
                     &analyzer.name,
                     &mut malformed_count,
@@ -454,6 +706,7 @@ fn collect_stream_messages(
                 );
             }
             StdoutEvent::LineLimitExceeded => {
+                received_any_line = true;
                 output.diagnostics.push(warn_diag(
                     &analyzer.name,
                     AnalyzerDiagnosticKind::MalformedOutput,
@@ -464,27 +717,29 @@ fn collect_stream_messages(
                 ));
                 break;
             }
-            StdoutEvent::Line { line_no, content } => match parse_and_dispatch_line(
-                analyzer,
-                diff,
-                compiled_rules,
-                repo_root,
-                analyzer_ignores,
-                line_no,
-                &content,
-                &mut malformed_count,
-                &mut suppressed_malformed,
-                output,
-            ) {
-                MessageFlow::Continue => {}
-                MessageFlow::Done => break,
-                MessageFlow::IncompatibleProtocol => {
-                    return StreamOutcome {
-                        timed_out: false,
-                        incompatible_protocol: true,
-                    };
+            StdoutEvent::Line { line_no, content } => {
+                if !content.trim().is_empty() {
+                    received_any_line = true;
                 }
-            },
+                match parse_and_dispatch_line(
+                    analyzer,
+                    diff,
+                    compiled_rules,
+                    repo_root,
+                    analyzer_ignores,
+                    line_no,
+                    &content,
+                    &mut malformed_count,
+                    &mut suppressed_malformed,
+                    output,
+                ) {
+                    MessageFlow::Continue => {}
+                    MessageFlow::Done => break,
+                    MessageFlow::IncompatibleProtocol => {
+                        return StreamOutcome::incompatible(received_any_line);
+                    }
+                }
+            }
         }
     }
 
@@ -502,6 +757,7 @@ fn collect_stream_messages(
     StreamOutcome {
         timed_out: false,
         incompatible_protocol: false,
+        received_any_line,
     }
 }
 
@@ -581,13 +837,13 @@ fn handle_sidecar_message(
 ) -> MessageFlow {
     match message {
         SidecarMessage::Hello(hello) => {
-            if hello.protocol_version != DEEP_ANALYZER_PROTOCOL_VERSION {
+            if !is_supported_protocol_version(hello.protocol_version) {
                 output.diagnostics.push(warn_diag(
                     &analyzer.name,
                     AnalyzerDiagnosticKind::IncompatibleProtocol,
                     format!(
-                        "analyzer `{}` reported unsupported protocol_version {} (expected {}); ignoring sidecar results",
-                        analyzer.name, hello.protocol_version, DEEP_ANALYZER_PROTOCOL_VERSION
+                        "analyzer `{}` reported unsupported protocol_version {} (expected {DEEP_ANALYZER_PROTOCOL_VERSION} or {DEEP_ANALYZER_PROTOCOL_V2}); ignoring sidecar results",
+                        analyzer.name, hello.protocol_version
                     ),
                 ));
                 return MessageFlow::IncompatibleProtocol;
@@ -1047,6 +1303,7 @@ fn build_request(
     diff: &DiffSet,
     repo_root: &Path,
     files: &[&FileDiff],
+    protocol_version: u32,
 ) -> AnalyzeRequest {
     let file_requests = files
         .iter()
@@ -1091,7 +1348,7 @@ fn build_request(
         .collect();
 
     AnalyzeRequest {
-        protocol_version: DEEP_ANALYZER_PROTOCOL_VERSION,
+        protocol_version,
         analyzer: analyzer.name.clone(),
         repo_root: repo_root.to_string_lossy().into_owned(),
         source_label: diff.source_label.clone(),

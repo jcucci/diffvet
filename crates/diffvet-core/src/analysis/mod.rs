@@ -10,11 +10,14 @@ pub(crate) mod mechanical;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
+use diffvet_langs::{
+    GroupingDiffLine, GroupingLineKind, SliderShift, apply_slider_shifts_to_lines,
+};
 use serde::Serialize;
 
 use crate::analyzer::{AnalyzerDiagnostic, AnalyzerMetadata};
 use crate::config::RuleSeverity;
-use crate::diff::{FileStatus, HunkId};
+use crate::diff::{DiffLine, DiffLineKind, FileStatus, Hunk, HunkId};
 use crate::rules::Finding;
 
 pub use lanes::{build_analysis_report, build_analysis_report_with_analyzers};
@@ -121,6 +124,89 @@ impl fmt::Display for FlagReason {
     }
 }
 
+/// AST-guided boundary shift applied to a pure-insertion or pure-deletion run inside a [`Hunk`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+pub struct HunkSliderShift {
+    /// Original inclusive start index of the shifted run in [`Hunk::lines`].
+    pub original_start: usize,
+    /// Original exclusive end index of the shifted run in [`Hunk::lines`].
+    pub original_end: usize,
+    /// Signed line shift within [`Hunk::lines`] (`< 0` slides up, `> 0` slides down).
+    pub delta: isize,
+}
+
+/// A single semantically unchanged re-indented (or bridging blank) line inside a [`ReindentedBlock`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
+pub struct ReindentedLinePair {
+    /// Index in the slider-refined hunk lines for the removed side (`None` for a bridging blank context line).
+    pub removed_line_index: Option<usize>,
+    /// Index in the slider-refined hunk lines for the added (or bridging blank context) side.
+    pub added_line_index: usize,
+    /// Exact 1-based line number in the before-file.
+    pub old_line_no: Option<u32>,
+    /// Exact 1-based line number in the after-file.
+    pub new_line_no: Option<u32>,
+}
+
+/// Contiguous run of semantically unchanged re-indented interior lines inside a [`Hunk`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ReindentedBlock {
+    /// Ordered line pairs belonging to this collapsible interior block.
+    pub lines: Vec<ReindentedLinePair>,
+    /// 1-based inclusive before-file line span covered by this block, if available.
+    pub old_line_span: Option<(u32, u32)>,
+    /// 1-based inclusive after-file line span covered by this block, if available.
+    pub new_line_span: Option<(u32, u32)>,
+}
+
+/// Applies AST-guided [`HunkSliderShift`]s to `hunk.lines`, returning slider-aligned [`DiffLine`]s
+/// while preserving exact 1-based `old_line_no` and `new_line_no` coordinates.
+///
+/// When `shifts` is empty, returns a clone of `hunk.lines`.
+#[must_use]
+pub fn apply_slider_shifts(hunk: &Hunk, shifts: &[HunkSliderShift]) -> Vec<DiffLine> {
+    if shifts.is_empty() {
+        return hunk.lines.clone();
+    }
+
+    let borrowed: Vec<GroupingDiffLine<'_>> = hunk
+        .lines
+        .iter()
+        .map(|line| GroupingDiffLine {
+            kind: match line.kind {
+                DiffLineKind::Context => GroupingLineKind::Context,
+                DiffLineKind::Added => GroupingLineKind::Added,
+                DiffLineKind::Removed => GroupingLineKind::Removed,
+            },
+            old_line_no: line.old_line_no,
+            new_line_no: line.new_line_no,
+            content: line.content.as_str(),
+        })
+        .collect();
+    let lang_shifts: Vec<SliderShift> = shifts
+        .iter()
+        .map(|s| SliderShift {
+            original_start: s.original_start,
+            original_end: s.original_end,
+            delta: s.delta,
+        })
+        .collect();
+
+    apply_slider_shifts_to_lines(&borrowed, &lang_shifts)
+        .into_iter()
+        .map(|line| DiffLine {
+            kind: match line.kind {
+                GroupingLineKind::Context => DiffLineKind::Context,
+                GroupingLineKind::Added => DiffLineKind::Added,
+                GroupingLineKind::Removed => DiffLineKind::Removed,
+            },
+            old_line_no: line.old_line_no,
+            new_line_no: line.new_line_no,
+            content: line.content.to_owned(),
+        })
+        .collect()
+}
+
 /// Risk-lane classification and metadata for a single [`crate::Hunk`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct HunkAnalysis {
@@ -147,6 +233,22 @@ pub struct HunkAnalysis {
     pub additions: usize,
     /// Number of removed lines in this hunk.
     pub deletions: usize,
+    /// Primary hunk index when this hunk is an orphan-delimiter / wrapped-continuation hunk
+    /// grouped into an earlier enclosing hunk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub grouped_with_hunk_index: Option<usize>,
+    /// Ordered orphan-delimiter member hunk indices grouped into this primary hunk.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grouped_member_hunk_indices: Vec<usize>,
+    /// Enclosing Tree-sitter AST node kind linking a grouped wrapper hunk pair (e.g., `"if_statement"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group_enclosing_kind: Option<String>,
+    /// AST-guided slider boundary refinements computed for pure-insertion/deletion runs in this hunk.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slider_shifts: Vec<HunkSliderShift>,
+    /// Semantically unchanged re-indented interior blocks collapsible inside this hunk.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reindented_blocks: Vec<ReindentedBlock>,
 }
 
 /// Risk-lane classification and metadata for a single [`crate::FileDiff`].

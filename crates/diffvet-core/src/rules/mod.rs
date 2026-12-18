@@ -570,22 +570,13 @@ impl RuleEngine {
 
         let ast_diff = if needs_ast && !diff.is_empty() {
             language_registry.map(|reg| {
-                let (duplicate_min_lines, duplicate_min_tokens) =
-                    match config.rules.get(RuleId::CodeDuplicateBlock).thresholds {
-                        RuleThresholds::DuplicateBlock {
-                            min_lines,
-                            min_tokens,
-                        } => (min_lines, min_tokens),
-                        _ => (DEFAULT_DUPLICATE_MIN_LINES, DEFAULT_DUPLICATE_MIN_TOKENS),
-                    };
-                let options = AstAnalysisOptions {
-                    collect_fingerprints: needs_fingerprints,
-                    duplicate_min_lines,
-                    duplicate_min_tokens,
-                };
-                AstDiffRunner::with_options(reg, options)
-                    .with_language_overrides(&compiled_language_overrides)
-                    .run(diff)
+                run_ast_diff(
+                    reg,
+                    diff,
+                    config,
+                    needs_fingerprints,
+                    &compiled_language_overrides,
+                )
             })
         } else {
             None
@@ -692,4 +683,36 @@ impl RuleEngine {
         }
         detected
     }
+}
+
+fn run_ast_diff(
+    registry: &LanguageRegistry,
+    diff: &DiffSet,
+    config: &Config,
+    needs_fingerprints: bool,
+    compiled_language_overrides: &CompiledLanguageOverrides,
+) -> AstDiffSet {
+    let (duplicate_min_lines, duplicate_min_tokens) =
+        match config.rules.get(RuleId::CodeDuplicateBlock).thresholds {
+            RuleThresholds::DuplicateBlock {
+                min_lines,
+                min_tokens,
+            } => (min_lines, min_tokens),
+            _ => (DEFAULT_DUPLICATE_MIN_LINES, DEFAULT_DUPLICATE_MIN_TOKENS),
+        };
+    let options = AstAnalysisOptions {
+        collect_fingerprints: needs_fingerprints,
+        duplicate_min_lines,
+        duplicate_min_tokens,
+    };
+    let grouping_options = diffvet_langs::HunkGroupingOptions {
+        group_delimiter_hunks: config.mechanical.group_delimiter_hunks,
+        collapse_reindented_lines: config.mechanical.collapse_reindented_lines,
+        refine_sliders: config.mechanical.group_delimiter_hunks
+            || config.mechanical.collapse_reindented_lines,
+    };
+    AstDiffRunner::with_options(registry, options)
+        .with_grouping_options(grouping_options)
+        .with_language_overrides(compiled_language_overrides)
+        .run(diff)
 }

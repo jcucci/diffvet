@@ -501,11 +501,16 @@ pub fn find_matches_in_rows(rows: &[DiffRow], query: &str) -> Vec<SearchMatch> {
 
     for (row_index, row) in rows.iter().enumerate() {
         let text = match row {
-            DiffRow::DiffLine { content, .. } | DiffRow::ExpandedContext { content, .. } => {
-                content.as_str()
+            DiffRow::DiffLine { content, .. }
+            | DiffRow::ExpandedContext { content, .. }
+            | DiffRow::ReindentedLine { content, .. } => content.as_str(),
+            DiffRow::HunkHeader { header, .. } | DiffRow::GroupedHunkSeparator { header, .. } => {
+                header.as_str()
             }
-            DiffRow::HunkHeader { header, .. } => header.as_str(),
-            DiffRow::InlineFinding { .. } | DiffRow::InlineComment { .. } | DiffRow::Notice(_) => {
+            DiffRow::CollapsedReindented { .. }
+            | DiffRow::InlineFinding { .. }
+            | DiffRow::InlineComment { .. }
+            | DiffRow::Notice(_) => {
                 continue;
             }
         };
