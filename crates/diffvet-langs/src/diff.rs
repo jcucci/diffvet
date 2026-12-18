@@ -232,27 +232,34 @@ fn token_slices_semantic_eq(a: &[CanonicalToken<'_>], b: &[CanonicalToken<'_>]) 
     a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.semantic_eq(y))
 }
 
+enum ExtractStep<'tree> {
+    Enter(Node<'tree>),
+    Gap {
+        start_byte: usize,
+        end_byte: usize,
+        start_line: u32,
+        end_line: u32,
+        kind: &'static str,
+    },
+    Exit {
+        popped_ancestor: bool,
+        exited_import: bool,
+    },
+}
+
 fn extract_canonical_tokens<'a>(
     root: Node<'_>,
     source: &'a str,
     semantics: LanguageSemantics,
 ) -> Vec<CanonicalToken<'a>> {
-    enum Step<'tree> {
-        Enter(Node<'tree>),
-        Exit {
-            popped_ancestor: bool,
-            exited_import: bool,
-        },
-    }
-
     let mut tokens = Vec::new();
     let mut ancestor_hashes: Vec<u128> = vec![FNV_OFFSET_BASIS];
     let mut import_depth: usize = 0;
 
-    let mut stack = vec![Step::Enter(root)];
+    let mut stack = vec![ExtractStep::Enter(root)];
     while let Some(step) = stack.pop() {
         match step {
-            Step::Exit {
+            ExtractStep::Exit {
                 popped_ancestor,
                 exited_import,
             } => {
@@ -263,7 +270,25 @@ fn extract_canonical_tokens<'a>(
                     import_depth = import_depth.saturating_sub(1);
                 }
             }
-            Step::Enter(node) => {
+            ExtractStep::Gap {
+                start_byte,
+                end_byte,
+                start_line,
+                end_line,
+                kind,
+            } => {
+                let raw = source.get(start_byte..end_byte).unwrap_or("");
+                let ancestor_hash = *ancestor_hashes.last().unwrap_or(&FNV_OFFSET_BASIS);
+                tokens.push(CanonicalToken {
+                    start_line,
+                    end_line,
+                    ancestor_hash,
+                    kind,
+                    text: Cow::Borrowed(raw),
+                    is_import: import_depth > 0,
+                });
+            }
+            ExtractStep::Enter(node) => {
                 let kind = node.kind();
 
                 // Skip line-continuation layout markers (e.g., Python `\` line continuations).
@@ -330,22 +355,121 @@ fn extract_canonical_tokens<'a>(
                     ancestor_hashes.push(extend_hash(parent_hash, kind));
                 }
 
-                stack.push(Step::Exit {
+                stack.push(ExtractStep::Exit {
                     popped_ancestor: pushed_ancestor,
                     exited_import: entered_import,
                 });
 
-                let count = u32::try_from(child_count).unwrap_or(u32::MAX);
-                for idx in (0..count).rev() {
-                    if let Some(child) = node.child(idx) {
-                        stack.push(Step::Enter(child));
-                    }
-                }
+                push_children_with_gaps(&mut stack, node, source, kind, child_count);
             }
         }
     }
 
     tokens
+}
+
+/// Pushes a composite node's children onto `stack` in reverse traversal order, interleaving
+/// [`ExtractStep::Gap`] items for any significant uncovered byte ranges between children
+/// (e.g., CSS `color_value`, YAML quoted scalars, or TOML strings that omit inner text nodes).
+fn push_children_with_gaps<'tree>(
+    stack: &mut Vec<ExtractStep<'tree>>,
+    node: Node<'tree>,
+    source: &str,
+    kind: &'static str,
+    child_count: usize,
+) {
+    let preserve_ws = is_whitespace_significant_literal(kind);
+    let count = u32::try_from(child_count).unwrap_or(u32::MAX);
+    let mut child_steps = Vec::with_capacity(child_count.saturating_add(2));
+    let mut cursor_byte = node.start_byte();
+    let mut cursor_line = u32::try_from(node.start_position().row.saturating_add(1)).unwrap_or(1);
+
+    for idx in 0..count {
+        if let Some(child) = node.child(idx) {
+            let c_start = child.start_byte();
+            if c_start > cursor_byte {
+                push_gap_step(
+                    &mut child_steps,
+                    source,
+                    cursor_byte,
+                    c_start,
+                    cursor_line,
+                    kind,
+                    preserve_ws,
+                );
+            }
+            child_steps.push(ExtractStep::Enter(child));
+            if child.end_byte() >= cursor_byte {
+                cursor_byte = child.end_byte();
+                cursor_line =
+                    u32::try_from(child.end_position().row.saturating_add(1)).unwrap_or(1);
+            }
+        }
+    }
+    if node.end_byte() > cursor_byte {
+        push_gap_step(
+            &mut child_steps,
+            source,
+            cursor_byte,
+            node.end_byte(),
+            cursor_line,
+            kind,
+            preserve_ws,
+        );
+    }
+    for child_step in child_steps.into_iter().rev() {
+        stack.push(child_step);
+    }
+}
+
+fn is_whitespace_significant_literal(kind: &str) -> bool {
+    matches!(
+        kind,
+        "string"
+            | "string_literal"
+            | "string_value"
+            | "double_quote_scalar"
+            | "single_quote_scalar"
+            | "block_scalar"
+            | "color_value"
+            | "raw_string"
+            | "ansi_c_string"
+            | "heredoc_body"
+            | "literal"
+    )
+}
+
+fn push_gap_step(
+    steps: &mut Vec<ExtractStep<'_>>,
+    source: &str,
+    start_byte: usize,
+    end_byte: usize,
+    start_line: u32,
+    kind: &'static str,
+    preserve_ws: bool,
+) {
+    let Some(raw) = source.get(start_byte..end_byte) else {
+        return;
+    };
+    let keep = if preserve_ws {
+        !raw.is_empty()
+    } else {
+        !raw.trim().is_empty()
+    };
+    if !keep {
+        return;
+    }
+
+    let span_newlines = raw.bytes().filter(|&b| b == b'\n').count();
+    let end_line = start_line.saturating_add(u32::try_from(span_newlines).unwrap_or(u32::MAX));
+
+    steps.push(ExtractStep::Gap {
+        start_byte,
+        end_byte,
+        start_line,
+        end_line,
+        kind,
+    });
 }
 
 fn is_plain_import_node(node: Node<'_>, semantics: LanguageSemantics) -> bool {
@@ -454,7 +578,7 @@ fn is_optional_trailing_comma(node: Node<'_>) -> bool {
 fn is_comment_node(node: Node<'_>) -> bool {
     matches!(
         node.kind(),
-        "comment" | "line_comment" | "block_comment" | "doc_comment"
+        "comment" | "line_comment" | "block_comment" | "doc_comment" | "marginalia" | "js_comment"
     )
 }
 

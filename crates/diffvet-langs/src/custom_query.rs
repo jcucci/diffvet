@@ -213,11 +213,18 @@ pub fn compile_custom_query(
 
 #[cfg(test)]
 mod tests {
+    #[cfg(any(
+        feature = "lang-rust",
+        feature = "lang-typescript",
+        feature = "lang-csharp"
+    ))]
     use std::path::Path;
 
     use crate::{LangError, LanguageRegistry};
 
-    use super::{CompiledCustomQuery, compile_custom_query};
+    #[cfg(feature = "lang-rust")]
+    use super::CompiledCustomQuery;
+    use super::compile_custom_query;
 
     #[test]
     fn rejects_unknown_language_and_invalid_queries() {

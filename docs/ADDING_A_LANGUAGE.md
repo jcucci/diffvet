@@ -81,7 +81,7 @@ crates/diffvet-langs/
    tree-sitter-ruby = "0.23"
    ```
 
-2. Add the feature flag and optional dependency in [`crates/diffvet-langs/Cargo.toml`](../crates/diffvet-langs/Cargo.toml):
+2. Add the feature flag and optional dependency in [`crates/diffvet-langs/Cargo.toml`](../crates/diffvet-langs/Cargo.toml) (add it to `default`, or to an existing bundle such as `lang-data` or `lang-infra` when appropriate):
 
    ```toml
    [features]
@@ -91,6 +91,8 @@ crates/diffvet-langs/
        "lang-rust",
        "lang-go",
        "lang-python",
+       "lang-data",
+       "lang-infra",
        "lang-ruby",
    ]
    lang-ruby = ["dep:tree-sitter-ruby"]
@@ -248,9 +250,9 @@ impl LanguageSupport for RubyLanguage {
 }
 ```
 
-#### Example B: `LanguageTier::StructuredData` Pack (TOML / JSON / YAML)
+#### Example B: `LanguageTier::StructuredData` Pack (TOML / JSON / YAML / HCL / SQL / HTML / CSS)
 
-Create `crates/diffvet-langs/src/packs/toml_lang.rs`:
+Built-in structured-data packs live under `crates/diffvet-langs/src/packs/` (for example, [`crates/diffvet-langs/src/packs/toml.rs`](../crates/diffvet-langs/src/packs/toml.rs)):
 
 ```rust
 //! TOML (`lang-toml`) structured-data Tree-sitter language pack.
@@ -263,7 +265,7 @@ use crate::support::{LanguageSupport, LanguageTier};
 const HIGHLIGHTS_QUERY: &str = include_str!("../../queries/toml/highlights.scm");
 const SYMBOLS_QUERY: &str = include_str!("../../queries/toml/symbols.scm");
 
-/// Built-in Tree-sitter structured-data pack for TOML (`.toml`, `Cargo.lock`).
+/// Built-in Tree-sitter structured-data pack for TOML (`.toml`).
 #[derive(Debug, Default, Clone, Copy)]
 pub struct TomlLanguage;
 

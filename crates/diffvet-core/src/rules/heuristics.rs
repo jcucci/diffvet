@@ -36,6 +36,16 @@ pub enum CodeMatchKind {
     /// Preceded by a non-identifier byte and followed immediately by `(` or `.`
     /// (e.g., `"xit"` matching `xit(...)` or `xit.each(...)`).
     CallOrMember,
+    /// Shell command invocation in command position outside quoted strings and variable
+    /// assignments, requiring at least one non-flag argument (e.g., `sleep 5`, `logger "msg"`).
+    ShellCommand,
+    /// Shell command invocation in command position whose stdout is neither piped (`|`),
+    /// redirected to a file (`>`/`>>`), nor captured inside `$(...)` (stderr redirections
+    /// such as `>&2` still match). Used for debug `echo` detection without flagging data pipes.
+    ShellUnredirectedCommand,
+    /// Shell `set` invocation disabling an option via `+e` (single-letter short option) or
+    /// `+o errexit` (long option name).
+    ShellDisableOption,
 }
 
 /// Declarative code-level token pattern used by Tier 1 rules.
@@ -100,6 +110,39 @@ impl CodePattern {
         }
     }
 
+    /// Creates a shell command invocation [`CodePattern`] matching `needle` in command position
+    /// with at least one non-flag argument.
+    #[must_use]
+    pub const fn shell_command(label: &'static str, needle: &'static str) -> Self {
+        Self {
+            label,
+            needle,
+            match_kind: CodeMatchKind::ShellCommand,
+        }
+    }
+
+    /// Creates an unredirected shell command [`CodePattern`] (e.g., debug `echo` bursts) that
+    /// ignores piped, file-redirected, or command-substituted invocations.
+    #[must_use]
+    pub const fn shell_unredirected_command(label: &'static str, needle: &'static str) -> Self {
+        Self {
+            label,
+            needle,
+            match_kind: CodeMatchKind::ShellUnredirectedCommand,
+        }
+    }
+
+    /// Creates a shell `set` option-disabling [`CodePattern`] matching either a single-letter
+    /// short flag (`+e` for `"e"`) or a long option (`+o errexit` for `"errexit"`).
+    #[must_use]
+    pub const fn shell_disable_option(label: &'static str, needle: &'static str) -> Self {
+        Self {
+            label,
+            needle,
+            match_kind: CodeMatchKind::ShellDisableOption,
+        }
+    }
+
     /// Returns `true` if `code` matches this pattern.
     #[must_use]
     pub fn matches(&self, code: &str) -> bool {
@@ -114,6 +157,11 @@ impl CodePattern {
             CodeMatchKind::Word => find_word(code, self.needle).is_some(),
             CodeMatchKind::RustMacro => matches_rust_macro(code, self.needle),
             CodeMatchKind::CallOrMember => matches_call_or_member(code, self.needle),
+            CodeMatchKind::ShellCommand => matches_shell_command(code, self.needle, false),
+            CodeMatchKind::ShellUnredirectedCommand => {
+                matches_shell_command(code, self.needle, true)
+            }
+            CodeMatchKind::ShellDisableOption => matches_shell_disable_option(code, self.needle),
         }
     }
 }
@@ -131,6 +179,16 @@ pub enum CommentDirectiveKind {
         prefix: &'static str,
         /// Case-insensitive directive token (e.g., `"nolint"`, `"noqa"`, `"type: ignore"`, `"rubocop:disable"`).
         token: &'static str,
+    },
+    /// Matches a leading comment directive `head` (e.g., `"shellcheck"`) whose remaining directive
+    /// arguments contain `subtoken` (e.g., `"disable="`) at a non-identifier leading boundary.
+    LeadingSubdirective {
+        /// Comment opener prefix (`"//"` or `"#"`).
+        prefix: &'static str,
+        /// Leading directive keyword immediately after `prefix` + optional whitespace.
+        head: &'static str,
+        /// Case-insensitive sub-directive token searched in the directive arguments.
+        subtoken: &'static str,
     },
 }
 
@@ -162,6 +220,24 @@ impl CommentDirective {
         }
     }
 
+    /// Creates a leading-comment-subdirective [`CommentDirective`] (e.g., `# shellcheck ... disable=`).
+    #[must_use]
+    pub const fn leading_subdirective(
+        label: &'static str,
+        prefix: &'static str,
+        head: &'static str,
+        subtoken: &'static str,
+    ) -> Self {
+        Self {
+            label,
+            kind: CommentDirectiveKind::LeadingSubdirective {
+                prefix,
+                head,
+                subtoken,
+            },
+        }
+    }
+
     /// Returns `true` if `comment` matches this directive.
     #[must_use]
     pub fn matches(&self, comment: &str) -> bool {
@@ -170,6 +246,11 @@ impl CommentDirective {
             CommentDirectiveKind::LeadingDirective { prefix, token } => {
                 matches_leading_directive(comment, prefix, token)
             }
+            CommentDirectiveKind::LeadingSubdirective {
+                prefix,
+                head,
+                subtoken,
+            } => matches_leading_subdirective(comment, prefix, head, subtoken),
         }
     }
 }
@@ -199,7 +280,7 @@ pub enum SyntaxHook {
 
 /// Declarative Tier 1 heuristic profile for a single language or language family.
 ///
-/// Built-in profiles cover `csharp`, `typescript`, `rust`, `go`, `python`, and `jvm`.
+/// Built-in profiles cover `csharp`, `typescript`, `rust`, `go`, `python`, `bash`, `jvm`, and `cpp`.
 /// Additional languages (such as Ruby, Swift, or PHP) can be registered at runtime via
 /// [`HeuristicRegistry::register_language`] or [`crate::RuleEngine::register_language`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -426,7 +507,7 @@ impl HeuristicRegistry {
     }
 
     /// Creates a [`HeuristicRegistry`] pre-populated with all built-in Tier 1 language profiles
-    /// (`csharp`, `typescript`, `rust`, `go`, `python`, `jvm`) and lockfile specs.
+    /// (`csharp`, `typescript`, `rust`, `go`, `python`, `bash`, `jvm`, `cpp`) and lockfile specs.
     #[must_use]
     pub fn with_builtin_defaults() -> Self {
         let mut registry = Self::new();
@@ -544,6 +625,7 @@ pub fn builtin_language_heuristics() -> Vec<LanguageHeuristics> {
         rust_heuristics(),
         go_heuristics(),
         python_heuristics(),
+        bash_heuristics(),
         jvm_heuristics(),
         cpp_heuristics(),
     ]
@@ -804,6 +886,33 @@ const fn python_heuristics() -> LanguageHeuristics {
         .with_hooks(PYTHON_HOOKS)
 }
 
+const BASH_STRUCTURED_LOGS: &[CodePattern] = &[CodePattern::shell_command("logger", "logger")];
+
+const BASH_DEBUG_LOGS: &[CodePattern] = &[CodePattern::shell_unredirected_command("echo", "echo")];
+
+const BASH_COMMENT_SUPPRESSIONS: &[CommentDirective] = &[CommentDirective::leading_subdirective(
+    "shellcheck disable",
+    "#",
+    "shellcheck",
+    "disable=",
+)];
+
+const BASH_CODE_SUPPRESSIONS: &[CodePattern] = &[
+    CodePattern::shell_disable_option("set +e", "e"),
+    CodePattern::shell_disable_option("set +o errexit", "errexit"),
+];
+
+const BASH_SLEEPS: &[CodePattern] = &[CodePattern::shell_command("sleep", "sleep")];
+
+const fn bash_heuristics() -> LanguageHeuristics {
+    LanguageHeuristics::new("bash", &["sh", "bash", "zsh"])
+        .with_structured_logs(BASH_STRUCTURED_LOGS)
+        .with_debug_logs(BASH_DEBUG_LOGS)
+        .with_comment_suppressions(BASH_COMMENT_SUPPRESSIONS)
+        .with_code_suppressions(BASH_CODE_SUPPRESSIONS)
+        .with_sleeps(BASH_SLEEPS)
+}
+
 const JVM_DEBUG_LOGS: &[CodePattern] = &[CodePattern::leading(
     "System.out.println",
     "System.out.println(",
@@ -934,6 +1043,528 @@ fn matches_leading_directive(comment: &str, prefix: &str, token: &str) -> bool {
         || tail.starts_with(char::is_whitespace)
 }
 
+fn matches_leading_subdirective(comment: &str, prefix: &str, head: &str, subtoken: &str) -> bool {
+    let Some(rest) = comment.strip_prefix(prefix) else {
+        return false;
+    };
+    let trimmed = rest.trim_start();
+    let Some(after_head) = strip_prefix_ignore_ascii_case(trimmed, head) else {
+        return false;
+    };
+    if !after_head.starts_with(char::is_whitespace) {
+        return false;
+    }
+    let args = after_head.trim_start();
+    if subtoken.is_empty() || subtoken.len() > args.len() {
+        return false;
+    }
+    let args_lower = args.to_ascii_lowercase();
+    let sub_lower = subtoken.to_ascii_lowercase();
+    find_with_leading_boundary(&args_lower, &sub_lower).is_some()
+}
+
+struct ShellSimpleCommand<'a> {
+    name: &'a str,
+    args: Vec<&'a str>,
+    stdout_piped_or_file: bool,
+    stderr_redirected: bool,
+    in_command_subst: bool,
+}
+
+fn matches_shell_command(code: &str, cmd: &str, require_unredirected: bool) -> bool {
+    parse_shell_commands(code).into_iter().any(|parsed| {
+        if parsed.name != cmd {
+            return false;
+        }
+        if !parsed.args.iter().any(|arg| !arg.starts_with('-')) {
+            return false;
+        }
+        if require_unredirected {
+            if parsed.stdout_piped_or_file {
+                return false;
+            }
+            if parsed.in_command_subst && !parsed.stderr_redirected {
+                return false;
+            }
+        }
+        true
+    })
+}
+
+fn matches_shell_disable_option(code: &str, option: &str) -> bool {
+    parse_shell_commands(code).into_iter().any(|parsed| {
+        if parsed.name != "set" {
+            return false;
+        }
+        let end = parsed
+            .args
+            .iter()
+            .position(|&arg| arg == "--")
+            .unwrap_or(parsed.args.len());
+        let opts = &parsed.args[..end];
+        if option.len() == 1 {
+            let Some(flag_byte) = option.as_bytes().first().copied() else {
+                return false;
+            };
+            opts.iter().any(|arg| {
+                let Some(flags) = arg.strip_prefix('+') else {
+                    return false;
+                };
+                !flags.is_empty() && flags != "o" && flags.as_bytes().contains(&flag_byte)
+            })
+        } else {
+            opts.windows(2)
+                .any(|pair| pair[0] == "+o" && pair[1] == option)
+        }
+    })
+}
+
+fn parse_shell_commands(code: &str) -> Vec<ShellSimpleCommand<'_>> {
+    ShellCommandParser::new(code).parse()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NextWordRole {
+    Normal,
+    FunctionName,
+    RedirectTarget,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct CommandIoFlags {
+    stdout_piped_or_file: bool,
+    stderr_redirected: bool,
+    in_command_subst: bool,
+}
+
+struct SavedCommand<'a> {
+    name: Option<&'a str>,
+    args: Vec<&'a str>,
+    io: CommandIoFlags,
+    next_word_role: NextWordRole,
+}
+
+enum ParenFrame<'a> {
+    Subshell,
+    CommandSubst(Option<SavedCommand<'a>>),
+}
+
+struct ShellCommandParser<'a> {
+    code: &'a str,
+    bytes: &'a [u8],
+    commands: Vec<ShellSimpleCommand<'a>>,
+    paren_stack: Vec<ParenFrame<'a>>,
+    cmd_subst_depth: usize,
+    in_backtick: bool,
+    current_name: Option<&'a str>,
+    current_args: Vec<&'a str>,
+    io: CommandIoFlags,
+    next_word_role: NextWordRole,
+}
+
+impl<'a> ShellCommandParser<'a> {
+    fn new(code: &'a str) -> Self {
+        Self {
+            code,
+            bytes: code.as_bytes(),
+            commands: Vec::new(),
+            paren_stack: Vec::new(),
+            cmd_subst_depth: 0,
+            in_backtick: false,
+            current_name: None,
+            current_args: Vec::new(),
+            io: CommandIoFlags::default(),
+            next_word_role: NextWordRole::Normal,
+        }
+    }
+
+    fn save_current(&mut self) -> Option<SavedCommand<'a>> {
+        if self.current_name.is_none()
+            && self.current_args.is_empty()
+            && self.next_word_role == NextWordRole::Normal
+        {
+            return None;
+        }
+        let saved = SavedCommand {
+            name: self.current_name.take(),
+            args: std::mem::take(&mut self.current_args),
+            io: self.io,
+            next_word_role: self.next_word_role,
+        };
+        self.io = CommandIoFlags::default();
+        self.next_word_role = NextWordRole::Normal;
+        Some(saved)
+    }
+
+    fn restore_saved(&mut self, saved: SavedCommand<'a>) {
+        self.current_name = saved.name;
+        self.current_args = saved.args;
+        self.io = saved.io;
+        self.next_word_role = saved.next_word_role;
+    }
+
+    fn flush(&mut self) {
+        if let Some(name) = self.current_name.take() {
+            self.commands.push(ShellSimpleCommand {
+                name,
+                args: std::mem::take(&mut self.current_args),
+                stdout_piped_or_file: self.io.stdout_piped_or_file,
+                stderr_redirected: self.io.stderr_redirected,
+                in_command_subst: self.io.in_command_subst,
+            });
+        } else {
+            self.current_args.clear();
+        }
+        self.io = CommandIoFlags::default();
+        self.next_word_role = NextWordRole::Normal;
+    }
+
+    fn parse(mut self) -> Vec<ShellSimpleCommand<'a>> {
+        let mut i = 0usize;
+        while i < self.bytes.len() {
+            let b = self.bytes[i];
+            if b.is_ascii_whitespace() {
+                i += 1;
+                continue;
+            }
+            if b == b'`' {
+                self.flush();
+                self.in_backtick = !self.in_backtick;
+                i += 1;
+                continue;
+            }
+            if b == b'$' && self.bytes.get(i + 1) == Some(&b'(') {
+                i = self.consume_dollar_paren(i);
+                continue;
+            }
+            if b == b'|' {
+                i = self.consume_pipe_or_or(i);
+                continue;
+            }
+            if let Some((next_i, is_stdout_file, is_stderr, needs_target)) =
+                try_consume_shell_redirect(self.bytes, i)
+            {
+                self.io.stdout_piped_or_file |= is_stdout_file;
+                self.io.stderr_redirected |= is_stderr;
+                if needs_target {
+                    self.next_word_role = NextWordRole::RedirectTarget;
+                }
+                i = next_i;
+                continue;
+            }
+            if matches!(b, b';' | b'&' | b'{' | b'}' | b'(' | b')') {
+                i = self.consume_separator(i, b);
+                continue;
+            }
+
+            i = self.consume_word(i);
+        }
+
+        self.flush();
+        while let Some(frame) = self.paren_stack.pop() {
+            if let ParenFrame::CommandSubst(Some(saved)) = frame {
+                self.restore_saved(saved);
+                self.flush();
+            }
+        }
+        self.commands
+    }
+
+    fn consume_dollar_paren(&mut self, i: usize) -> usize {
+        // Arithmetic expansion `$(( ... ))` counts as a non-flag argument to the current
+        // command rather than splitting it or introducing inner commands.
+        if self.bytes.get(i + 2) == Some(&b'(') {
+            if self.next_word_role == NextWordRole::RedirectTarget {
+                self.next_word_role = NextWordRole::Normal;
+            } else if self.current_name.is_some() {
+                self.current_args.push("$((...))");
+            }
+            return skip_balanced_arithmetic(self.bytes, i + 3);
+        }
+
+        // Command substitution `$( ... )`: preserve any outer command across the expansion
+        // so trailing arguments, pipes, and redirections still bind to the outer command.
+        if self.next_word_role == NextWordRole::RedirectTarget {
+            self.next_word_role = NextWordRole::Normal;
+        } else if self.current_name.is_some() {
+            self.current_args.push("$(...)");
+        }
+        let saved = self.save_current();
+        self.paren_stack.push(ParenFrame::CommandSubst(saved));
+        self.cmd_subst_depth = self.cmd_subst_depth.saturating_add(1);
+        i + 2
+    }
+
+    fn consume_separator(&mut self, i: usize, b: u8) -> usize {
+        self.flush();
+        match b {
+            b'(' => {
+                self.paren_stack.push(ParenFrame::Subshell);
+                i + 1
+            }
+            b')' => {
+                if let Some(ParenFrame::CommandSubst(saved)) = self.paren_stack.pop() {
+                    self.cmd_subst_depth = self.cmd_subst_depth.saturating_sub(1);
+                    if let Some(outer) = saved {
+                        self.restore_saved(outer);
+                    }
+                }
+                i + 1
+            }
+            b'&' if self.bytes.get(i + 1) == Some(&b'&') => i + 2,
+            _ => i + 1,
+        }
+    }
+
+    fn consume_pipe_or_or(&mut self, i: usize) -> usize {
+        if self.bytes.get(i + 1) == Some(&b'|') {
+            self.flush();
+            return i + 2;
+        }
+        self.io.stdout_piped_or_file = true;
+        self.flush();
+        i + if self.bytes.get(i + 1) == Some(&b'&') {
+            2
+        } else {
+            1
+        }
+    }
+
+    fn consume_word(&mut self, start: usize) -> usize {
+        let mut i = scan_shell_word(self.code, start);
+        let word = &self.code[start..i];
+
+        // Handle inline `VAR=$(...)` assignment where scanning stopped at `$(`.
+        if word.ends_with('=')
+            && self.bytes.get(i) == Some(&b'$')
+            && self.bytes.get(i + 1) == Some(&b'(')
+        {
+            return i;
+        }
+
+        if self.next_word_role == NextWordRole::RedirectTarget {
+            self.next_word_role = NextWordRole::Normal;
+            return i;
+        }
+
+        if self.current_name.is_none() {
+            // Skip POSIX function definition headers like `sleep() { ... }`.
+            let after_ws = skip_ascii_whitespace(self.bytes, i);
+            if self.bytes.get(after_ws) == Some(&b'(')
+                && self.bytes.get(after_ws + 1) == Some(&b')')
+            {
+                i = after_ws + 2;
+                return i;
+            }
+            if self.next_word_role == NextWordRole::FunctionName {
+                self.next_word_role = NextWordRole::Normal;
+                return i;
+            }
+            if word == "function" {
+                self.next_word_role = NextWordRole::FunctionName;
+                return i;
+            }
+            if is_shell_command_prefix(word) || is_shell_assignment(word) {
+                return i;
+            }
+            self.current_name = Some(word);
+            self.io.in_command_subst = self.cmd_subst_depth > 0 || self.in_backtick;
+        } else {
+            self.current_args.push(word);
+        }
+
+        i
+    }
+}
+
+fn try_consume_shell_redirect(bytes: &[u8], i: usize) -> Option<(usize, bool, bool, bool)> {
+    // Combined stdout+stderr redirect (`&>` or `&>>`)
+    if bytes[i] == b'&' && bytes.get(i + 1) == Some(&b'>') {
+        let len = if bytes.get(i + 2) == Some(&b'>') {
+            3
+        } else {
+            2
+        };
+        return Some((i + len, true, false, true));
+    }
+
+    let (fd, op_idx) = leading_redirect_fd(bytes, i);
+    match *bytes.get(op_idx)? {
+        b'>' => Some(consume_output_redirect(bytes, fd, op_idx)),
+        b'<' => Some(consume_input_redirect(bytes, op_idx)),
+        _ => None,
+    }
+}
+
+fn leading_redirect_fd(bytes: &[u8], i: usize) -> (Option<u8>, usize) {
+    let at_boundary = i == 0
+        || bytes[i - 1].is_ascii_whitespace()
+        || matches!(bytes[i - 1], b';' | b'|' | b'&' | b'(' | b'{');
+    if at_boundary && bytes[i].is_ascii_digit() && matches!(bytes.get(i + 1), Some(&b'>' | &b'<')) {
+        (Some(bytes[i] - b'0'), i + 1)
+    } else {
+        (None, i)
+    }
+}
+
+fn consume_output_redirect(
+    bytes: &[u8],
+    fd: Option<u8>,
+    op_idx: usize,
+) -> (usize, bool, bool, bool) {
+    let affects_stdout = matches!(fd, None | Some(1));
+    if bytes.get(op_idx + 1) == Some(&b'&') {
+        let target = bytes.get(op_idx + 2).copied();
+        let has_fd_target = target.is_some_and(|c| c.is_ascii_digit() || c == b'-');
+        let end = op_idx + if has_fd_target { 3 } else { 2 };
+        let is_stderr = affects_stdout && target == Some(b'2');
+        return (end, affects_stdout && !is_stderr, is_stderr, !has_fd_target);
+    }
+    let len = if matches!(bytes.get(op_idx + 1), Some(&b'>' | &b'|')) {
+        2
+    } else {
+        1
+    };
+    (op_idx + len, affects_stdout, false, true)
+}
+
+fn consume_input_redirect(bytes: &[u8], op_idx: usize) -> (usize, bool, bool, bool) {
+    match bytes.get(op_idx + 1) {
+        Some(&b'<') => {
+            let len = if matches!(bytes.get(op_idx + 2), Some(&b'<' | &b'-')) {
+                3
+            } else {
+                2
+            };
+            (op_idx + len, false, false, true)
+        }
+        Some(&b'&') => {
+            let has_fd_target = bytes
+                .get(op_idx + 2)
+                .is_some_and(|c| c.is_ascii_digit() || *c == b'-');
+            let len = if has_fd_target { 3 } else { 2 };
+            (op_idx + len, false, false, !has_fd_target)
+        }
+        _ => (op_idx + 1, false, false, true),
+    }
+}
+
+fn scan_shell_word(code: &str, mut i: usize) -> usize {
+    let bytes = code.as_bytes();
+    let mut quote: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = quote {
+            if b == b'\\' && q == b'"' {
+                i = advance_after_backslash(code, i);
+                continue;
+            }
+            if b == q {
+                quote = None;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\\' {
+            i = advance_after_backslash(code, i);
+            continue;
+        }
+        if b == b'\'' || b == b'"' {
+            quote = Some(b);
+            i += 1;
+            continue;
+        }
+        if b == b'$' && bytes.get(i + 1) == Some(&b'(') {
+            break;
+        }
+        if b.is_ascii_whitespace()
+            || matches!(
+                b,
+                b';' | b'|' | b'&' | b'<' | b'>' | b'(' | b')' | b'{' | b'}' | b'`'
+            )
+        {
+            break;
+        }
+        i += 1;
+    }
+    i
+}
+
+fn advance_after_backslash(code: &str, backslash_idx: usize) -> usize {
+    let after = backslash_idx + 1;
+    let next_len = code
+        .get(after..)
+        .and_then(|rest| rest.chars().next())
+        .map_or(0, char::len_utf8);
+    after + next_len
+}
+
+fn skip_balanced_arithmetic(bytes: &[u8], mut i: usize) -> usize {
+    let mut depth = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'(' {
+            depth = depth.saturating_add(1);
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b')' {
+            if depth == 0 {
+                return if bytes.get(i + 1) == Some(&b')') {
+                    i + 2
+                } else {
+                    i + 1
+                };
+            }
+            depth -= 1;
+            i += 1;
+            continue;
+        }
+        i += 1;
+    }
+    i
+}
+
+fn skip_ascii_whitespace(bytes: &[u8], mut i: usize) -> usize {
+    while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+fn is_shell_command_prefix(word: &str) -> bool {
+    matches!(
+        word,
+        "then"
+            | "do"
+            | "else"
+            | "elif"
+            | "fi"
+            | "done"
+            | "in"
+            | "esac"
+            | "!"
+            | "time"
+            | "command"
+            | "builtin"
+            | "exec"
+            | "nohup"
+            | "sudo"
+            | "env"
+    )
+}
+
+fn is_shell_assignment(word: &str) -> bool {
+    let Some((lhs, _)) = word.split_once('=') else {
+        return false;
+    };
+    let ident = lhs.strip_suffix('+').unwrap_or(lhs);
+    let mut bytes = ident.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_') && bytes.all(is_ident_byte)
+}
+
 /// Returns `true` if `candidate_dir` is equal to `base_dir` or nested inside `base_dir`.
 fn is_same_or_descendant(candidate_dir: &Path, base_dir: &Path) -> bool {
     if base_dir.as_os_str().is_empty() {
@@ -985,5 +1616,81 @@ mod tests {
                 .map(|l| l.id),
             Some("cpp")
         );
+        assert_eq!(
+            registry
+                .language_for_path(Path::new("scripts/deploy.sh"))
+                .map(|l| l.id),
+            Some("bash")
+        );
+        assert_eq!(
+            registry
+                .language_for_path(Path::new("scripts/init.zsh"))
+                .map(|l| l.id),
+            Some("bash")
+        );
+    }
+
+    #[test]
+    fn bash_shell_heuristics_handle_positive_negative_and_utf8_edge_cases() {
+        let sc = CommentDirective::leading_subdirective(
+            "shellcheck disable",
+            "#",
+            "shellcheck",
+            "disable=",
+        );
+        assert!(sc.matches("# shellcheck disable=SC2086"));
+        assert!(sc.matches("#shellcheck disable=SC2086,SC2046"));
+        assert!(sc.matches("# SHELLCHECK source=./lib.sh DISABLE=SC1091"));
+        assert!(!sc.matches("# shellcheck source=./lib.sh"));
+        assert!(!sc.matches("# shellcheck shell=bash"));
+        assert!(!sc.matches("# note: avoid shellcheck disable=SC2086"));
+        assert!(!sc.matches("# shellcheck nodisable=SC2086"));
+
+        let sleep = CodePattern::shell_command("sleep", "sleep");
+        assert!(sleep.matches("sleep 5"));
+        assert!(sleep.matches("ENV=1 sleep 0.5"));
+        assert!(sleep.matches("cmd && sleep 2s"));
+        assert!(sleep.matches("if true; then sleep 1; fi"));
+        assert!(sleep.matches("sleep $((1 + 2))"));
+        assert!(sleep.matches("sleep $(get_delay)"));
+        assert!(!sleep.matches("echo \"going to sleep 5\""));
+        assert!(!sleep.matches("my_sleep 5"));
+        assert!(!sleep.matches("sleep_ms=5"));
+        assert!(!sleep.matches("sleep() { return 0; }"));
+        assert!(!sleep.matches("function sleep { return 0; }"));
+        assert!(!sleep.matches("grep sleep file.txt"));
+        assert!(!sleep.matches("sleep --help"));
+        assert!(!sleep.matches("sleep >&out.txt"));
+
+        let set_plus_e = CodePattern::shell_disable_option("set +e", "e");
+        let set_plus_errexit = CodePattern::shell_disable_option("set +o errexit", "errexit");
+        assert!(set_plus_e.matches("set +e"));
+        assert!(set_plus_e.matches("set +eu"));
+        assert!(set_plus_e.matches("set +e -- arg1"));
+        assert!(set_plus_e.matches("cmd && set -u +e"));
+        assert!(set_plus_errexit.matches("set +o errexit"));
+        assert!(!set_plus_e.matches("set -euo pipefail"));
+        assert!(!set_plus_e.matches("set +x"));
+        assert!(!set_plus_e.matches("set +o errexit"));
+        assert!(!set_plus_e.matches("set -- +e"));
+        assert!(!set_plus_errexit.matches("set -o errexit"));
+        assert!(!set_plus_errexit.matches("set -- +o errexit"));
+        assert!(!set_plus_e.matches("echo \"set +e\""));
+
+        let debug_echo = CodePattern::shell_unredirected_command("echo", "echo");
+        assert!(debug_echo.matches("echo \"debug: step 1\""));
+        assert!(debug_echo.matches("echo -e \"val=$x\" >&2"));
+        assert!(debug_echo.matches("echo \"debug\" 1>&2"));
+        assert!(!debug_echo.matches("echo \"$payload\" | jq ."));
+        assert!(!debug_echo.matches("echo \"hi\" $(whoami) | grep root"));
+        assert!(!debug_echo.matches("echo $(date) > out.txt"));
+        assert!(!debug_echo.matches("echo \"k=v\" > config.env"));
+        assert!(!debug_echo.matches("echo \"k=v\" >> config.env"));
+        assert!(!debug_echo.matches("val=$(echo \"$raw\")"));
+        assert!(!debug_echo.matches("val=$( (echo a); echo b )"));
+        assert!(!debug_echo.matches("echo"));
+        assert!(!debug_echo.matches("my_echo \"hi\""));
+        // Multibyte UTF-8 escape must never panic.
+        assert!(debug_echo.matches("echo \\é"));
     }
 }
