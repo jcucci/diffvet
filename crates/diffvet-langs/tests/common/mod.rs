@@ -10,22 +10,55 @@
     feature = "lang-typescript",
     feature = "lang-rust",
     feature = "lang-go",
-    feature = "lang-python"
+    feature = "lang-python",
+    feature = "lang-bash",
+    feature = "lang-json",
+    feature = "lang-yaml",
+    feature = "lang-toml",
+    feature = "lang-hcl",
+    feature = "lang-sql",
+    feature = "lang-html",
+    feature = "lang-css",
 ))]
 use std::path::Path;
 
-#[cfg(feature = "lang-rust")]
+#[cfg(any(
+    feature = "lang-rust",
+    feature = "lang-json",
+    feature = "lang-yaml",
+    feature = "lang-toml",
+    feature = "lang-hcl",
+    feature = "lang-sql",
+    feature = "lang-html",
+    feature = "lang-css",
+))]
 use diffvet_langs::AstAnalysisOptions;
 #[cfg(any(
     feature = "lang-csharp",
     feature = "lang-typescript",
     feature = "lang-rust",
     feature = "lang-go",
-    feature = "lang-python"
+    feature = "lang-python",
+    feature = "lang-bash",
+))]
+use diffvet_langs::CaptureKind;
+#[cfg(any(
+    feature = "lang-csharp",
+    feature = "lang-typescript",
+    feature = "lang-rust",
+    feature = "lang-go",
+    feature = "lang-python",
+    feature = "lang-bash",
+    feature = "lang-json",
+    feature = "lang-yaml",
+    feature = "lang-toml",
+    feature = "lang-hcl",
+    feature = "lang-sql",
+    feature = "lang-html",
+    feature = "lang-css",
 ))]
 use diffvet_langs::{
-    CaptureKind, HighlightKind, HunkAstKind, HunkLineSpan, LanguageRegistry, LanguageSupport,
-    LanguageTier,
+    HighlightKind, HunkAstKind, HunkLineSpan, LanguageRegistry, LanguageSupport, LanguageTier,
 };
 
 /// Declarative conformance specification for a [`LanguageTier::Programming`] language pack.
@@ -34,7 +67,8 @@ use diffvet_langs::{
     feature = "lang-typescript",
     feature = "lang-rust",
     feature = "lang-go",
-    feature = "lang-python"
+    feature = "lang-python",
+    feature = "lang-bash",
 ))]
 #[derive(Debug, Clone, Copy)]
 pub struct ProgrammingPackConformance<'a> {
@@ -59,7 +93,16 @@ pub struct ProgrammingPackConformance<'a> {
 }
 
 /// Declarative conformance specification for a [`LanguageTier::StructuredData`] language pack.
-#[cfg(feature = "lang-rust")]
+#[cfg(any(
+    feature = "lang-rust",
+    feature = "lang-json",
+    feature = "lang-yaml",
+    feature = "lang-toml",
+    feature = "lang-hcl",
+    feature = "lang-sql",
+    feature = "lang-html",
+    feature = "lang-css",
+))]
 #[derive(Debug, Clone, Copy)]
 pub struct StructuredDataPackConformance<'a> {
     /// Expected canonical lowercase pack identifier (e.g., `"json"`, `"yaml"`).
@@ -86,7 +129,8 @@ pub struct StructuredDataPackConformance<'a> {
     feature = "lang-typescript",
     feature = "lang-rust",
     feature = "lang-go",
-    feature = "lang-python"
+    feature = "lang-python",
+    feature = "lang-bash",
 ))]
 #[expect(
     clippy::panic,
@@ -177,7 +221,16 @@ pub fn assert_programming_pack_conformance(
 }
 
 /// Runs the full conformance checklist against a registered [`LanguageTier::StructuredData`] pack.
-#[cfg(feature = "lang-rust")]
+#[cfg(any(
+    feature = "lang-rust",
+    feature = "lang-json",
+    feature = "lang-yaml",
+    feature = "lang-toml",
+    feature = "lang-hcl",
+    feature = "lang-sql",
+    feature = "lang-html",
+    feature = "lang-css",
+))]
 #[expect(
     clippy::panic,
     reason = "Shared integration test conformance helper panics on assertion failures"
@@ -295,7 +348,15 @@ pub fn assert_structured_data_pack_conformance(
     feature = "lang-typescript",
     feature = "lang-rust",
     feature = "lang-go",
-    feature = "lang-python"
+    feature = "lang-python",
+    feature = "lang-bash",
+    feature = "lang-json",
+    feature = "lang-yaml",
+    feature = "lang-toml",
+    feature = "lang-hcl",
+    feature = "lang-sql",
+    feature = "lang-html",
+    feature = "lang-css",
 ))]
 #[expect(
     clippy::expect_used,
@@ -356,7 +417,15 @@ fn assert_routing_conformance(registry: &LanguageRegistry, id: &str) {
     feature = "lang-typescript",
     feature = "lang-rust",
     feature = "lang-go",
-    feature = "lang-python"
+    feature = "lang-python",
+    feature = "lang-bash",
+    feature = "lang-json",
+    feature = "lang-yaml",
+    feature = "lang-toml",
+    feature = "lang-hcl",
+    feature = "lang-sql",
+    feature = "lang-html",
+    feature = "lang-css",
 ))]
 fn assert_highlight_conformance(
     parsed: &diffvet_langs::ParsedFile<'_>,
@@ -400,7 +469,15 @@ fn assert_highlight_conformance(
     feature = "lang-typescript",
     feature = "lang-rust",
     feature = "lang-go",
-    feature = "lang-python"
+    feature = "lang-python",
+    feature = "lang-bash",
+    feature = "lang-json",
+    feature = "lang-yaml",
+    feature = "lang-toml",
+    feature = "lang-hcl",
+    feature = "lang-sql",
+    feature = "lang-html",
+    feature = "lang-css",
 ))]
 #[expect(
     clippy::expect_used,

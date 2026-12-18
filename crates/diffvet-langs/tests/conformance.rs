@@ -604,3 +604,360 @@ func TestCompute(t *testing.T) {
         }
     );
 }
+
+#[cfg(feature = "lang-bash")]
+mod bash_conformance {
+    use std::path::Path;
+
+    use diffvet_langs::{CaptureKind, HighlightKind, LanguageRegistry};
+
+    use crate::common::ProgrammingPackConformance;
+
+    programming_pack_conformance_test!(
+        bash_pack_meets_conformance,
+        ProgrammingPackConformance {
+            id: "bash",
+            sample_path: "scripts/deploy.sh",
+            sample_source: r#"#!/usr/bin/env bash
+# Deploy helper
+export APP_ENV="prod"
+
+deploy_service() {
+  # shellcheck disable=SC2086
+  echo "starting $1" >&2
+  local retries=3
+  if [[ "$retries" -gt 0 ]]; then
+    run_cmd || true
+  fi
+}
+
+test_deploy_service() {
+  assert_equal "prod" "$APP_ENV"
+}
+"#,
+            expected_captures: &[
+                CaptureKind::CatchBlock,
+                CaptureKind::TestFn,
+                CaptureKind::Assertion,
+                CaptureKind::LogCall,
+                CaptureKind::Visibility,
+                CaptureKind::FunctionDef,
+                CaptureKind::Suppression,
+            ],
+            symbol_line: 7,
+            expected_highlights: &[
+                HighlightKind::Comment,
+                HighlightKind::Keyword,
+                HighlightKind::Function,
+                HighlightKind::Type,
+                HighlightKind::String,
+                HighlightKind::Number,
+                HighlightKind::Operator,
+            ],
+            format_before: "deploy() {\n  echo \"ok\" && return 0\n}\n",
+            format_after: "deploy() {\n    echo   \"ok\" &&\n        return   0\n}\n",
+            semantic_after: "deploy() {\n  echo \"fail\" && return 1\n}\n",
+        }
+    );
+
+    #[test]
+    fn sniffs_extensionless_shell_scripts_for_sh_bash_and_zsh() {
+        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let path = Path::new("bin/release-tool");
+        for shebang in [
+            "#!/bin/sh",
+            "#!/usr/bin/env bash",
+            "#!/usr/bin/env -S zsh -e",
+        ] {
+            let src = format!("{shebang}\nrun_job() {{\n  echo \"hi\"\n}}\n");
+            let parsed = registry
+                .parse_for_path(path, &src)
+                .expect("parse should succeed")
+                .expect("shell shebang should resolve");
+            assert_eq!(parsed.language_id(), "bash");
+            assert!(!parsed.has_syntax_errors());
+            assert_eq!(
+                parsed
+                    .enclosing_function(3)
+                    .and_then(|sym| sym.name.as_deref().map(str::to_owned)),
+                Some("run_job".to_owned())
+            );
+        }
+    }
+}
+
+#[cfg(feature = "lang-json")]
+mod json_conformance {
+    use diffvet_langs::{HighlightKind, LanguageRegistry};
+
+    use crate::common::StructuredDataPackConformance;
+
+    structured_data_pack_conformance_test!(
+        json_pack_meets_conformance,
+        LanguageRegistry::with_defaults().expect("default registry"),
+        StructuredDataPackConformance {
+            id: "json",
+            sample_path: "config/settings.jsonc",
+            sample_source: r#"{
+  // App settings
+  "service": {
+    "name": "diffvet",
+    "port": 8080,
+    "enabled": true,
+    "extra": null
+  }
+}
+"#,
+            expected_highlights: &[
+                HighlightKind::Comment,
+                HighlightKind::Keyword,
+                HighlightKind::String,
+                HighlightKind::Number,
+            ],
+            expected_symbol: Some((4, "service")),
+            format_before: r#"{"service":{"name":"diffvet","port":8080,"tags":["a","b"]}}"#,
+            format_after: "{\n  \"service\": {\n    \"name\": \"diffvet\",\n    \"port\": 8080,\n    \"tags\": [\n      \"a\",\n      \"b\"\n    ]\n  }\n}\n",
+            semantic_after: r#"{"service":{"name":"diffvet","port":9090,"tags":["a","b"]}}"#,
+        }
+    );
+}
+
+#[cfg(feature = "lang-yaml")]
+mod yaml_conformance {
+    use diffvet_langs::{HighlightKind, LanguageRegistry};
+
+    use crate::common::StructuredDataPackConformance;
+
+    structured_data_pack_conformance_test!(
+        yaml_pack_meets_conformance,
+        LanguageRegistry::with_defaults().expect("default registry"),
+        StructuredDataPackConformance {
+            id: "yaml",
+            sample_path: ".github/workflows/ci.yml",
+            sample_source: r#"---
+# CI workflow
+defaults: &base
+  retries: 3
+  enabled: true
+jobs:
+  build:
+    name: "Build workspace"
+    config: *base
+"#,
+            expected_highlights: &[
+                HighlightKind::Comment,
+                HighlightKind::Keyword,
+                HighlightKind::String,
+                HighlightKind::Number,
+                HighlightKind::Operator,
+            ],
+            expected_symbol: Some((8, "build")),
+            format_before: "jobs:\n  build:\n    name: \"Build\"\n    retries: 3\n",
+            format_after: "jobs:\n    build:\n        name:   \"Build\"\n        retries:   3\n",
+            semantic_after: "jobs:\n  build:\n    name: \"Test\"\n    retries: 3\n",
+        }
+    );
+}
+
+#[cfg(feature = "lang-toml")]
+mod toml_conformance {
+    use diffvet_langs::{HighlightKind, LanguageRegistry};
+
+    use crate::common::StructuredDataPackConformance;
+
+    structured_data_pack_conformance_test!(
+        toml_pack_meets_conformance,
+        LanguageRegistry::with_defaults().expect("default registry"),
+        StructuredDataPackConformance {
+            id: "toml",
+            sample_path: "Cargo.toml",
+            sample_source: r#"# Package metadata
+[package]
+name = "diffvet"
+edition = "2024"
+publish = true
+workers = 4
+"#,
+            expected_highlights: &[
+                HighlightKind::Comment,
+                HighlightKind::Keyword,
+                HighlightKind::Type,
+                HighlightKind::String,
+                HighlightKind::Number,
+                HighlightKind::Operator,
+            ],
+            expected_symbol: Some((4, "package")),
+            format_before: "[package]\nname=\"diffvet\"\ntags=[\"a\",\"b\"]\n",
+            format_after: "[package]\nname = \"diffvet\"\ntags = [\n  \"a\",\n  \"b\",\n]\n",
+            semantic_after: "[package]\nname=\"other\"\ntags=[\"a\",\"b\"]\n",
+        }
+    );
+}
+
+#[cfg(feature = "lang-hcl")]
+mod hcl_conformance {
+    use diffvet_langs::{HighlightKind, LanguageRegistry};
+
+    use crate::common::StructuredDataPackConformance;
+
+    structured_data_pack_conformance_test!(
+        hcl_pack_meets_conformance,
+        LanguageRegistry::with_defaults().expect("default registry"),
+        StructuredDataPackConformance {
+            id: "hcl",
+            sample_path: "infra/main.tf",
+            sample_source: r#"# Storage bucket
+resource "aws_s3_bucket" "logs" {
+  bucket = lower("APP-LOGS")
+  force_destroy = false
+  retention_days = 30
+}
+"#,
+            expected_highlights: &[
+                HighlightKind::Comment,
+                HighlightKind::Keyword,
+                HighlightKind::Type,
+                HighlightKind::Function,
+                HighlightKind::String,
+                HighlightKind::Number,
+                HighlightKind::Operator,
+            ],
+            expected_symbol: Some((4, "resource")),
+            format_before: "resource \"aws_s3_bucket\" \"logs\" { bucket = \"app-logs\"\n  tags = { env = \"prod\" } }\n",
+            format_after: "resource \"aws_s3_bucket\" \"logs\" {\n  bucket = \"app-logs\"\n  tags = {\n    env = \"prod\"\n  }\n}\n",
+            semantic_after: "resource \"aws_s3_bucket\" \"logs\" { bucket = \"other-logs\"\n  tags = { env = \"prod\" } }\n",
+        }
+    );
+}
+
+#[cfg(feature = "lang-sql")]
+mod sql_conformance {
+    use diffvet_langs::{HighlightKind, LanguageRegistry};
+
+    use crate::common::StructuredDataPackConformance;
+
+    structured_data_pack_conformance_test!(
+        sql_pack_meets_conformance,
+        LanguageRegistry::with_defaults().expect("default registry"),
+        StructuredDataPackConformance {
+            id: "sql",
+            sample_path: "migrations/001_init.sql",
+            sample_source: r"-- Create orders table
+CREATE TABLE orders (
+  id BIGINT PRIMARY KEY,
+  status VARCHAR(32) NOT NULL DEFAULT 'pending',
+  total INTEGER NOT NULL
+);
+
+SELECT COUNT(id) FROM orders WHERE total >= 100 AND status != 'cancelled';
+",
+            expected_highlights: &[
+                HighlightKind::Comment,
+                HighlightKind::Keyword,
+                HighlightKind::Type,
+                HighlightKind::Function,
+                HighlightKind::String,
+                HighlightKind::Number,
+                HighlightKind::Operator,
+            ],
+            expected_symbol: Some((4, "orders")),
+            format_before: "SELECT id, status FROM orders WHERE total >= 100;\n",
+            format_after: "SELECT\n  id,\n  status\nFROM orders\nWHERE\n  total >= 100;\n",
+            semantic_after: "SELECT id, status FROM orders WHERE total >= 200;\n",
+        }
+    );
+}
+
+#[cfg(feature = "lang-html")]
+mod html_conformance {
+    use std::path::Path;
+
+    use diffvet_langs::{HighlightKind, LanguageRegistry};
+
+    use crate::common::StructuredDataPackConformance;
+
+    structured_data_pack_conformance_test!(
+        html_pack_meets_conformance,
+        LanguageRegistry::with_defaults().expect("default registry"),
+        StructuredDataPackConformance {
+            id: "html",
+            sample_path: "web/index.html",
+            sample_source: r#"<!DOCTYPE html>
+<!-- Page shell -->
+<html lang="en">
+  <body>
+    <main class="container">Hello &amp; welcome</main>
+  </body>
+</html>
+"#,
+            expected_highlights: &[
+                HighlightKind::Comment,
+                HighlightKind::Keyword,
+                HighlightKind::Type,
+                HighlightKind::String,
+                HighlightKind::Number,
+                HighlightKind::Operator,
+            ],
+            expected_symbol: Some((5, "main")),
+            format_before: "<div class=\"card\"><p id=\"title\">Hello</p></div>\n",
+            format_after: "<div\n  class=\"card\"\n>\n  <p id=\"title\">\n    Hello\n  </p>\n</div>\n",
+            semantic_after: "<div class=\"card\"><p id=\"title\">Goodbye</p></div>\n",
+        }
+    );
+
+    #[test]
+    fn sniffs_extensionless_html_by_doctype() {
+        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let src = "<!DOCTYPE html>\n<html><body>Hi</body></html>\n";
+        let pack = registry
+            .for_path_and_content(Path::new("templates/landing"), src)
+            .expect("doctype should match html");
+        assert_eq!(pack.id(), "html");
+
+        // Ensure multi-byte UTF-8 prefix never panics in matches_content.
+        let utf8_src = "🎉🚀✨こんにちは\n";
+        assert!(
+            registry
+                .for_path_and_content(Path::new("templates/plain"), utf8_src)
+                .is_none()
+        );
+    }
+}
+
+#[cfg(feature = "lang-css")]
+mod css_conformance {
+    use diffvet_langs::{HighlightKind, LanguageRegistry};
+
+    use crate::common::StructuredDataPackConformance;
+
+    structured_data_pack_conformance_test!(
+        css_pack_meets_conformance,
+        LanguageRegistry::with_defaults().expect("default registry"),
+        StructuredDataPackConformance {
+            id: "css",
+            sample_path: "web/styles.css",
+            sample_source: r#"/* Card styles */
+@media (min-width: 768px) {
+  .card > h1:hover {
+    color: #ff00aa;
+    padding: calc(1rem + 4px);
+    font-family: "Inter", sans-serif;
+  }
+}
+"#,
+            expected_highlights: &[
+                HighlightKind::Comment,
+                HighlightKind::Keyword,
+                HighlightKind::Type,
+                HighlightKind::Function,
+                HighlightKind::String,
+                HighlightKind::Number,
+                HighlightKind::Operator,
+            ],
+            expected_symbol: Some((4, ".card > h1:hover")),
+            format_before: ".card { color: #fff; padding: 8px; }\n",
+            format_after: ".card {\n  color: #fff;\n  padding: 8px;\n}\n",
+            semantic_after: ".card { color: #000; padding: 8px; }\n",
+        }
+    );
+}

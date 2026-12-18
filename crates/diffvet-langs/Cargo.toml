@@ -19,21 +19,51 @@ default = [
     "lang-rust",
     "lang-go",
     "lang-python",
+    "lang-data",
+    "lang-infra",
+]
+lang-data = [
+    "lang-json",
+    "lang-yaml",
+    "lang-toml",
+    "lang-sql",
+    "lang-html",
+    "lang-css",
+]
+lang-infra = [
+    "lang-hcl",
+    "lang-bash",
 ]
 lang-csharp = ["dep:tree-sitter-c-sharp"]
 lang-typescript = ["dep:tree-sitter-typescript"]
 lang-rust = ["dep:tree-sitter-rust"]
 lang-go = ["dep:tree-sitter-go"]
 lang-python = ["dep:tree-sitter-python"]
+lang-json = ["dep:tree-sitter-json"]
+lang-yaml = ["dep:tree-sitter-yaml"]
+lang-toml = ["dep:tree-sitter-toml-ng"]
+lang-hcl = ["dep:tree-sitter-hcl"]
+lang-bash = ["dep:tree-sitter-bash"]
+lang-sql = ["dep:tree-sitter-sequel"]
+lang-html = ["dep:tree-sitter-html"]
+lang-css = ["dep:tree-sitter-css"]
 
 [dependencies]
 thiserror.workspace = true
 tree-sitter.workspace = true
+tree-sitter-bash = { workspace = true, optional = true }
 tree-sitter-c-sharp = { workspace = true, optional = true }
+tree-sitter-css = { workspace = true, optional = true }
 tree-sitter-go = { workspace = true, optional = true }
+tree-sitter-hcl = { workspace = true, optional = true }
+tree-sitter-html = { workspace = true, optional = true }
+tree-sitter-json = { workspace = true, optional = true }
 tree-sitter-python = { workspace = true, optional = true }
 tree-sitter-rust = { workspace = true, optional = true }
+tree-sitter-sequel = { workspace = true, optional = true }
+tree-sitter-toml-ng = { workspace = true, optional = true }
 tree-sitter-typescript = { workspace = true, optional = true }
+tree-sitter-yaml = { workspace = true, optional = true }
 
 [lints]
 workspace = true

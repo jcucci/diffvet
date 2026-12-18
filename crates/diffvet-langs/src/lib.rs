@@ -1,7 +1,9 @@
 //! Modular Tree-sitter language support registry and query packs for `diffvet`.
 //!
 //! Language packs are gated behind Cargo features (`lang-csharp`, `lang-typescript`,
-//! `lang-rust`, `lang-go`, `lang-python`) and enabled by default.
+//! `lang-rust`, `lang-go`, `lang-python`, `lang-json`, `lang-yaml`, `lang-toml`, `lang-hcl`,
+//! `lang-bash`, `lang-sql`, `lang-html`, `lang-css`, plus `lang-data` and `lang-infra`
+//! convenience bundles) and enabled by default.
 
 pub mod analysis;
 pub mod ast;
@@ -48,6 +50,22 @@ pub fn enabled_language_packs() -> Vec<&'static str> {
         "go",
         #[cfg(feature = "lang-python")]
         "python",
+        #[cfg(feature = "lang-json")]
+        "json",
+        #[cfg(feature = "lang-yaml")]
+        "yaml",
+        #[cfg(feature = "lang-toml")]
+        "toml",
+        #[cfg(feature = "lang-hcl")]
+        "hcl",
+        #[cfg(feature = "lang-bash")]
+        "bash",
+        #[cfg(feature = "lang-sql")]
+        "sql",
+        #[cfg(feature = "lang-html")]
+        "html",
+        #[cfg(feature = "lang-css")]
+        "css",
     ]
 }
 

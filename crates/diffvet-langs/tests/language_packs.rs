@@ -2104,3 +2104,483 @@ class Scorer:
     assert!(has_token("3", HighlightKind::Number));
     assert!(has_token("+", HighlightKind::Operator));
 }
+
+#[cfg(feature = "lang-bash")]
+mod bash_tests {
+    use std::path::Path;
+
+    use diffvet_langs::{CaptureKind, HighlightKind, LanguageRegistry, SymbolKind};
+
+    #[test]
+    fn captures_all_semantic_kinds_and_enclosing_symbols_in_bash() {
+        let src = r#"#!/usr/bin/env bash
+# Regular comment
+# shellcheck source=./lib.sh
+export DEPLOY_ENV="staging"
+
+_internal_helper() {
+  local step="init"
+  # shellcheck disable=SC2086
+  echo "running $step"
+  set +e
+  set +o errexit
+  risky_command || true
+  other_command || :
+  trap '' ERR
+}
+
+test_deploy_flow() {
+  assert_equal "staging" "$DEPLOY_ENV"
+}
+"#;
+        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let parsed = registry
+            .parse_for_path(Path::new("scripts/deploy.bash"), src)
+            .expect("parse succeeds")
+            .expect("bash supported");
+
+        assert_eq!(parsed.language_id(), "bash");
+        assert!(!parsed.has_syntax_errors());
+
+        let captures = parsed.semantic_captures();
+        let of_kind = |kind: CaptureKind| -> Vec<&str> {
+            captures
+                .iter()
+                .filter(|c| c.kind == kind)
+                .filter_map(|c| c.text(src))
+                .collect()
+        };
+
+        assert_eq!(of_kind(CaptureKind::FunctionDef).len(), 2);
+        assert_eq!(of_kind(CaptureKind::TestFn).len(), 1);
+        assert_eq!(
+            of_kind(CaptureKind::Assertion),
+            vec![r#"assert_equal "staging" "$DEPLOY_ENV""#]
+        );
+        assert_eq!(
+            of_kind(CaptureKind::LogCall),
+            vec![r#"echo "running $step""#]
+        );
+        assert_eq!(of_kind(CaptureKind::CatchBlock).len(), 3);
+
+        let suppressions = of_kind(CaptureKind::Suppression);
+        assert!(suppressions.contains(&"# shellcheck disable=SC2086"));
+        assert!(suppressions.contains(&"set +e"));
+        assert!(suppressions.contains(&"set +o errexit"));
+        assert!(
+            !suppressions
+                .iter()
+                .any(|s| s.contains("Regular comment") || s.contains("source=./lib.sh")),
+            "plain comments and shellcheck source directives must not be @suppression: {suppressions:?}"
+        );
+
+        let vis = of_kind(CaptureKind::Visibility);
+        assert!(vis.iter().any(|v| v.contains("DEPLOY_ENV")));
+        assert!(vis.contains(&"test_deploy_flow"));
+        assert!(
+            !vis.contains(&"_internal_helper"),
+            "leading-underscore helper should not be captured as public @visibility"
+        );
+
+        let fn_sym = parsed
+            .enclosing_function(9)
+            .expect("line 9 inside _internal_helper");
+        assert_eq!(fn_sym.kind, SymbolKind::Function);
+        assert_eq!(fn_sym.name.as_deref(), Some("_internal_helper"));
+        assert_eq!(parsed.enclosing_symbols(0), Vec::new());
+    }
+
+    #[test]
+    fn highlights_bash_tokens() {
+        let src = r#"#!/usr/bin/env bash
+# Regular comment
+export DEPLOY_ENV="staging"
+
+_internal_helper() {
+  local step="init"
+  echo "running $step" || return 1
+}
+"#;
+        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let spans = registry
+            .highlight_for_path(Path::new("scripts/deploy.bash"), src)
+            .unwrap();
+        let has_token = |needle: &str, kind: HighlightKind| {
+            spans
+                .iter()
+                .any(|s| s.kind == kind && s.slice(src) == Some(needle))
+        };
+        assert!(has_token("# Regular comment", HighlightKind::Comment));
+        assert!(has_token("export", HighlightKind::Keyword));
+        assert!(has_token("local", HighlightKind::Keyword));
+        assert!(has_token("_internal_helper", HighlightKind::Function));
+        assert!(has_token("echo", HighlightKind::Function));
+        assert!(has_token("DEPLOY_ENV", HighlightKind::Type));
+        assert!(has_token("||", HighlightKind::Operator));
+    }
+
+    #[test]
+    fn bash_negative_cases_avoid_false_positive_semantic_captures() {
+        let src = r#"#!/bin/zsh
+set -euo pipefail
+set +o pipefail -o errexit
+# Normal explanation about shellcheck disable=SC2086 in docs
+# shellcheck source=/dev/null
+_private_step() {
+  local count=1
+  if [[ "$count" -eq 1 ]]; then
+    run_worker --retries "$count"
+  fi
+}
+"#;
+        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let parsed = registry
+            .parse_for_path(Path::new("scripts/clean.zsh"), src)
+            .expect("parse succeeds")
+            .expect("zsh supported");
+
+        let captures = parsed.semantic_captures();
+        assert!(captures.iter().all(|c| c.kind != CaptureKind::Suppression));
+        assert!(captures.iter().all(|c| c.kind != CaptureKind::CatchBlock));
+        assert!(captures.iter().all(|c| c.kind != CaptureKind::TestFn));
+        assert!(captures.iter().all(|c| c.kind != CaptureKind::Assertion));
+        assert!(captures.iter().all(|c| c.kind != CaptureKind::LogCall));
+        assert!(captures.iter().all(|c| c.kind != CaptureKind::Visibility));
+    }
+}
+
+#[cfg(feature = "lang-json")]
+#[test]
+fn highlights_json_and_jsonc_tokens() {
+    use diffvet_langs::HighlightKind;
+
+    let src = r#"{
+  // Comment in jsonc
+  "name": "diffvet",
+  "port": 8080,
+  "enabled": true,
+  "extra": null
+}
+"#;
+    let registry = LanguageRegistry::with_defaults().expect("default registry");
+    for path in ["config/app.jsonc", "config/app.json"] {
+        let spans = registry.highlight_for_path(Path::new(path), src).unwrap();
+        let has_token = |needle: &str, kind: HighlightKind| {
+            spans
+                .iter()
+                .any(|s| s.kind == kind && s.slice(src) == Some(needle))
+        };
+        assert!(
+            has_token("// Comment in jsonc", HighlightKind::Comment),
+            "{path}"
+        );
+        assert!(has_token("\"name\"", HighlightKind::Keyword), "{path}");
+        assert!(has_token("\"diffvet\"", HighlightKind::String), "{path}");
+        assert!(has_token("8080", HighlightKind::Number), "{path}");
+        assert!(has_token("true", HighlightKind::Number), "{path}");
+        assert!(has_token("null", HighlightKind::Number), "{path}");
+    }
+}
+
+#[cfg(feature = "lang-yaml")]
+#[test]
+fn highlights_yaml_tokens() {
+    use diffvet_langs::HighlightKind;
+
+    let src = "\
+---
+# Service definition
+service:
+  image: \"nginx:1.27\"
+  replicas: 3
+  healthy: true
+  tag: !custom value
+";
+    let registry = LanguageRegistry::with_defaults().expect("default registry");
+    let spans = registry
+        .highlight_for_path(Path::new("deploy/app.yaml"), src)
+        .unwrap();
+    let has_token = |needle: &str, kind: HighlightKind| {
+        spans
+            .iter()
+            .any(|s| s.kind == kind && s.slice(src) == Some(needle))
+    };
+
+    assert!(has_token("---", HighlightKind::Operator));
+    assert!(has_token("# Service definition", HighlightKind::Comment));
+    assert!(has_token("service", HighlightKind::Keyword));
+    assert!(has_token("image", HighlightKind::Keyword));
+    assert!(has_token("\"nginx:1.27\"", HighlightKind::String));
+    assert!(has_token("3", HighlightKind::Number));
+    assert!(has_token("true", HighlightKind::Number));
+    assert!(has_token("!custom", HighlightKind::Type));
+}
+
+#[cfg(feature = "lang-toml")]
+#[test]
+fn highlights_toml_tokens() {
+    use diffvet_langs::HighlightKind;
+
+    let src = "\
+# Build config
+[workspace.package]
+edition = \"2024\"
+workers = 8
+publish = false
+";
+    let registry = LanguageRegistry::with_defaults().expect("default registry");
+    let spans = registry
+        .highlight_for_path(Path::new("Cargo.toml"), src)
+        .unwrap();
+    let has_token = |needle: &str, kind: HighlightKind| {
+        spans
+            .iter()
+            .any(|s| s.kind == kind && s.slice(src) == Some(needle))
+    };
+
+    assert!(has_token("# Build config", HighlightKind::Comment));
+    assert!(has_token("workspace.package", HighlightKind::Type));
+    assert!(has_token("edition", HighlightKind::Keyword));
+    assert!(has_token("=", HighlightKind::Operator));
+    assert!(has_token("\"2024\"", HighlightKind::String));
+    assert!(has_token("8", HighlightKind::Number));
+    assert!(has_token("false", HighlightKind::Number));
+}
+
+#[cfg(feature = "lang-hcl")]
+#[test]
+fn highlights_hcl_and_terraform_tokens() {
+    use diffvet_langs::HighlightKind;
+
+    let src = r#"# Primary bucket
+resource "aws_s3_bucket" "logs" {
+  bucket = lower("LOGS")
+  count  = 2
+  acl    = null
+}
+"#;
+    let registry = LanguageRegistry::with_defaults().expect("default registry");
+    for path in ["infra/main.tf", "infra/prod.tfvars", "infra/config.hcl"] {
+        let spans = registry.highlight_for_path(Path::new(path), src).unwrap();
+        let has_token = |needle: &str, kind: HighlightKind| {
+            spans
+                .iter()
+                .any(|s| s.kind == kind && s.slice(src) == Some(needle))
+        };
+        assert!(
+            has_token("# Primary bucket", HighlightKind::Comment),
+            "{path}"
+        );
+        assert!(has_token("resource", HighlightKind::Keyword), "{path}");
+        assert!(
+            has_token("\"aws_s3_bucket\"", HighlightKind::Type),
+            "{path}"
+        );
+        assert!(has_token("lower", HighlightKind::Function), "{path}");
+        assert!(has_token("\"LOGS\"", HighlightKind::String), "{path}");
+        assert!(has_token("2", HighlightKind::Number), "{path}");
+        assert!(has_token("null", HighlightKind::Number), "{path}");
+        assert!(has_token("=", HighlightKind::Operator), "{path}");
+    }
+}
+
+#[cfg(feature = "lang-sql")]
+#[test]
+fn highlights_sql_tokens() {
+    use diffvet_langs::HighlightKind;
+
+    let src = "\
+-- Active accounts
+SELECT COUNT(id)
+FROM accounts
+WHERE balance >= 100.5 AND status = 'active' AND deleted_at IS NULL;
+";
+    let registry = LanguageRegistry::with_defaults().expect("default registry");
+    let spans = registry
+        .highlight_for_path(Path::new("queries/accounts.sql"), src)
+        .unwrap();
+    let has_token = |needle: &str, kind: HighlightKind| {
+        spans
+            .iter()
+            .any(|s| s.kind == kind && s.slice(src) == Some(needle))
+    };
+
+    assert!(has_token("-- Active accounts", HighlightKind::Comment));
+    assert!(has_token("SELECT", HighlightKind::Keyword));
+    assert!(has_token("COUNT", HighlightKind::Function));
+    assert!(has_token("accounts", HighlightKind::Type));
+    assert!(has_token("100.5", HighlightKind::Number));
+    assert!(has_token("NULL", HighlightKind::Number));
+    assert!(has_token("'active'", HighlightKind::String));
+    assert!(has_token(">=", HighlightKind::Operator));
+}
+
+#[cfg(feature = "lang-html")]
+#[test]
+fn highlights_html_tokens() {
+    use diffvet_langs::HighlightKind;
+
+    let src = "<!DOCTYPE html>\n<!-- Banner -->\n<a href=\"/docs\">Docs &amp; API</a>\n";
+    let registry = LanguageRegistry::with_defaults().expect("default registry");
+    for path in ["web/index.html", "web/index.htm"] {
+        let spans = registry.highlight_for_path(Path::new(path), src).unwrap();
+        let has_token = |needle: &str, kind: HighlightKind| {
+            spans
+                .iter()
+                .any(|s| s.kind == kind && s.slice(src) == Some(needle))
+        };
+        assert!(
+            has_token("<!DOCTYPE html>", HighlightKind::Keyword),
+            "{path}"
+        );
+        assert!(
+            has_token("<!-- Banner -->", HighlightKind::Comment),
+            "{path}"
+        );
+        assert!(has_token("a", HighlightKind::Type), "{path}");
+        assert!(has_token("href", HighlightKind::Keyword), "{path}");
+        assert!(has_token("=", HighlightKind::Operator), "{path}");
+        assert!(has_token("\"/docs\"", HighlightKind::String), "{path}");
+        assert!(has_token("&amp;", HighlightKind::Number), "{path}");
+    }
+}
+
+#[cfg(feature = "lang-css")]
+#[test]
+fn highlights_css_tokens() {
+    use diffvet_langs::HighlightKind;
+
+    let src = "/* Button */\n@media (min-width: 600px) {\n  .btn:hover { color: #3366ff; width: calc(100% - 2rem); }\n}\n";
+    let registry = LanguageRegistry::with_defaults().expect("default registry");
+    let spans = registry
+        .highlight_for_path(Path::new("web/app.css"), src)
+        .unwrap();
+    let has_token = |needle: &str, kind: HighlightKind| {
+        spans
+            .iter()
+            .any(|s| s.kind == kind && s.slice(src) == Some(needle))
+    };
+
+    assert!(has_token("/* Button */", HighlightKind::Comment));
+    assert!(has_token("@media", HighlightKind::Keyword));
+    assert!(has_token("btn", HighlightKind::Type));
+    assert!(has_token("hover", HighlightKind::Keyword));
+    assert!(has_token("#3366ff", HighlightKind::String));
+    assert!(has_token("calc", HighlightKind::Function));
+    assert!(has_token("600", HighlightKind::Number));
+    assert!(has_token("px", HighlightKind::Type));
+    assert!(has_token("-", HighlightKind::Operator));
+}
+
+#[cfg(all(
+    feature = "lang-json",
+    feature = "lang-yaml",
+    feature = "lang-toml",
+    feature = "lang-hcl",
+    feature = "lang-bash",
+    feature = "lang-sql",
+    feature = "lang-html",
+    feature = "lang-css",
+))]
+const EIGHT_FORMAT_EQUIVALENCE_CASES: &[(&str, &str, &str, &str)] = &[
+    (
+        "config.json",
+        "{\"a\":1,\"b\":\"hello world\"}",
+        "{\n  \"a\": 1,\n  \"b\": \"hello world\"\n}\n",
+        "{\"a\":1,\"b\":\"hello  world\"}",
+    ),
+    (
+        "ci.yaml",
+        "steps:\n  - name: \"build app\"\n    run: cargo test\n",
+        "steps:\n    - name:   \"build app\"\n      run:   cargo test\n",
+        "steps:\n  - name: \"build  app\"\n    run: cargo test\n",
+    ),
+    (
+        "Cargo.toml",
+        "[package]\nname=\"diffvet\"\nversion=\"0.1.0\"\n",
+        "[package]\nname    = \"diffvet\"\nversion = \"0.1.0\"\n",
+        "[package]\nname=\"diffvet \"\nversion=\"0.1.0\"\n",
+    ),
+    (
+        "main.tf",
+        "locals { region = \"us-east-1\"\n  env = \"prod\" }\n",
+        "locals {\n  region = \"us-east-1\"\n  env    = \"prod\"\n}\n",
+        "locals { region = \"us-west-2\"\n  env = \"prod\" }\n",
+    ),
+    (
+        "deploy.sh",
+        "run() {\n  curl -fsSL https://example.com && echo \"done\"\n}\n",
+        "run() {\n    curl   -fsSL   https://example.com &&\n        echo   \"done\"\n}\n",
+        "run() {\n  curl -fsSL https://example.com && echo \"failed\"\n}\n",
+    ),
+    (
+        "query.sql",
+        "/*\n * Active user query\n */\nSELECT id, name FROM users WHERE active = TRUE ORDER BY id;\n",
+        "  /*\n   * Active user query\n   */\nSELECT\n    id,\n    name\nFROM\n    users\nWHERE\n    active = TRUE\nORDER BY id;\n",
+        "/*\n * Active user query\n */\nSELECT id, name FROM users WHERE active = FALSE ORDER BY id;\n",
+    ),
+    (
+        "index.html",
+        "<section class=\"hero\" data-id=\"1\"><h1>Title</h1></section>\n",
+        "<section\n  class=\"hero\"\n  data-id=\"1\"\n>\n  <h1>\n    Title\n  </h1>\n</section>\n",
+        "<section class=\"hero\" data-id=\"2\"><h1>Title</h1></section>\n",
+    ),
+    (
+        "theme.css",
+        ".panel { color: #abcdef; margin: 4px 8px; }\n",
+        ".panel {\n    color: #abcdef;\n    margin: 4px 8px;\n}\n",
+        ".panel { color: #abcde0; margin: 4px 8px; }\n",
+    ),
+];
+
+#[cfg(all(
+    feature = "lang-json",
+    feature = "lang-yaml",
+    feature = "lang-toml",
+    feature = "lang-hcl",
+    feature = "lang-bash",
+    feature = "lang-sql",
+    feature = "lang-html",
+    feature = "lang-css",
+))]
+#[test]
+fn formatting_only_and_semantic_diffs_verified_across_all_eight_new_formats() {
+    use diffvet_langs::{HunkAstKind, HunkLineSpan};
+
+    let registry = LanguageRegistry::with_defaults().expect("default registry");
+    for &(path, before, formatted, semantic) in EIGHT_FORMAT_EQUIVALENCE_CASES {
+        let before_parsed = registry
+            .parse_for_path(Path::new(path), before)
+            .expect("before parse")
+            .expect("supported");
+        let fmt_parsed = registry
+            .parse_for_path(Path::new(path), formatted)
+            .expect("formatted parse")
+            .expect("supported");
+        let sem_parsed = registry
+            .parse_for_path(Path::new(path), semantic)
+            .expect("semantic parse")
+            .expect("supported");
+
+        let before_lines = u32::try_from(before.lines().count().max(1)).unwrap_or(u32::MAX);
+        let fmt_lines = u32::try_from(formatted.lines().count().max(1)).unwrap_or(u32::MAX);
+        let sem_lines = u32::try_from(semantic.lines().count().max(1)).unwrap_or(u32::MAX);
+
+        assert_eq!(
+            before_parsed.classify_hunks_against(
+                &fmt_parsed,
+                &[HunkLineSpan::from_counts(1, before_lines, 1, fmt_lines)]
+            ),
+            vec![HunkAstKind::FormattingOnly],
+            "expected FormattingOnly for `{path}`"
+        );
+        assert_eq!(
+            before_parsed.classify_hunks_against(
+                &sem_parsed,
+                &[HunkLineSpan::from_counts(1, before_lines, 1, sem_lines)]
+            ),
+            vec![HunkAstKind::SemanticChange],
+            "expected SemanticChange for `{path}`"
+        );
+    }
+}

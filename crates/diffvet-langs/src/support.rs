@@ -162,9 +162,10 @@ impl Default for LanguageSemantics {
 /// Modular Tree-sitter language pack definition.
 ///
 /// Each built-in language implements this trait behind a Cargo feature gate
-/// (`lang-csharp`, `lang-typescript`, `lang-rust`, `lang-go`, `lang-python`) and exposes
-/// its file mappings, Tree-sitter grammar(s), declarative `.scm` query pack, and optional
-/// [`LanguageSemantics`] metadata.
+/// (`lang-csharp`, `lang-typescript`, `lang-rust`, `lang-go`, `lang-python`, `lang-json`,
+/// `lang-yaml`, `lang-toml`, `lang-hcl`, `lang-bash`, `lang-sql`, `lang-html`, `lang-css`)
+/// and exposes its file mappings, Tree-sitter grammar(s), declarative `.scm` query pack, and
+/// optional [`LanguageSemantics`] metadata.
 pub trait LanguageSupport: fmt::Debug + Send + Sync {
     /// Stable lowercase identifier for this language pack (e.g., `"csharp"`, `"rust"`).
     fn id(&self) -> &'static str;

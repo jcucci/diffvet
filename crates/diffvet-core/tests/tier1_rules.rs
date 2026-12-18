@@ -1700,3 +1700,104 @@ fn builtin_profiles_cover_cpp_and_vue_svelte_files() {
     );
     assert_eq!(findings_for(&findings, RuleId::LogVerboseDebug).len(), 1);
 }
+
+#[test]
+fn bash_heuristics_flag_shellcheck_disable_set_plus_e_sleep_and_echo_burst_including_shebangs() {
+    let sh_patch = build_file_diff(
+        "scripts/deploy.sh",
+        &[(
+            1,
+            1,
+            "",
+            &[
+                "-logger -t deploy \"starting\"",
+                "+# shellcheck disable=SC2086",
+                "+set +e",
+                "+set +o errexit",
+                "+sleep 5",
+                "+echo \"debug: step 1\"",
+                "+echo \"debug: step 2\" >&2",
+                "+echo \"debug: step 3\"",
+            ],
+        )],
+    );
+
+    let findings = analyze_patch(&sh_patch, &Config::default());
+    assert_eq!(
+        findings_for(&findings, RuleId::LintSuppressionAdded).len(),
+        3,
+        "expected shellcheck disable, set +e, and set +o errexit: {findings:?}"
+    );
+    assert_eq!(findings_for(&findings, RuleId::CodeStubOrSleep).len(), 1);
+    assert_eq!(findings_for(&findings, RuleId::LogVerboseDebug).len(), 1);
+    assert_eq!(findings_for(&findings, RuleId::LogRemovedLogging).len(), 1);
+
+    // Extensionless script resolved via `#!/usr/bin/env bash` shebang receives the same Tier 1 rules.
+    let shebang_patch = build_file_diff(
+        "bin/release",
+        &[(
+            1,
+            1,
+            "",
+            &[
+                " #!/usr/bin/env bash",
+                "+# shellcheck source=./lib.sh disable=SC1091",
+                "+sleep 2",
+            ],
+        )],
+    );
+    let mut files = parse_unified_diff(shebang_patch.as_bytes()).expect("patch parses");
+    files[0].set_contents(
+        Some(b"#!/usr/bin/env bash\n".to_vec()),
+        Some(
+            b"#!/usr/bin/env bash\n# shellcheck source=./lib.sh disable=SC1091\nsleep 2\n".to_vec(),
+        ),
+    );
+    let diff = DiffSet::new("shebang-bash", None, files);
+    let shebang_findings = RuleEngine::with_tier1_defaults().analyze(&diff, &Config::default());
+    assert_eq!(
+        findings_for(&shebang_findings, RuleId::LintSuppressionAdded).len(),
+        1
+    );
+    assert_eq!(
+        findings_for(&shebang_findings, RuleId::CodeStubOrSleep).len(),
+        1
+    );
+}
+
+#[test]
+fn bash_heuristics_avoid_false_positives_on_safe_shell_constructs() {
+    let patch = build_file_diff(
+        "scripts/clean.sh",
+        &[(
+            1,
+            1,
+            "",
+            &[
+                "+#!/usr/bin/env bash",
+                "+set -euo pipefail",
+                "+set -o errexit",
+                "+set +x",
+                "+# shellcheck source=./lib.sh",
+                "+# shellcheck shell=bash",
+                "+# Explain why shellcheck disable=SC2086 is forbidden here",
+                "+sleep_seconds=5",
+                "+sleep() { return 0; }",
+                "+function sleep { return 0; }",
+                "+echo \"going to sleep 5\" | tr a-z A-Z",
+                "+echo \"set +e\" > /tmp/example.txt",
+                "+val=$(echo \"$HOME\")",
+                "+echo \"only one status line\"",
+                "+echo \"only two status lines\"",
+                "+grep sleep README.md",
+            ],
+        )],
+    );
+
+    let findings = analyze_patch(&patch, &Config::default());
+    assert_eq!(
+        findings,
+        Vec::<Finding>::new(),
+        "clean shell script must not produce false positives: {findings:?}"
+    );
+}
