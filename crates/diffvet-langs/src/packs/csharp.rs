@@ -44,6 +44,9 @@ impl LanguageSupport for CSharpLanguage {
             noop_statement_kinds: &["empty_statement"],
             import_node_kinds: &["using_directive"],
             has_cfg_test_modules: false,
+            normalize_optional_braces: true,
+            normalize_redundant_parens: true,
+            ..LanguageSemantics::default()
         }
     }
 }

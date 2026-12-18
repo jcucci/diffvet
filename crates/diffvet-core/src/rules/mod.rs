@@ -705,6 +705,9 @@ fn run_ast_diff(
         duplicate_min_lines,
         duplicate_min_tokens,
     };
+    let equivalence_options = diffvet_langs::DiffEquivalenceOptions {
+        ignore_structured_data_key_order: config.mechanical.ignore_structured_data_key_order,
+    };
     let grouping_options = diffvet_langs::HunkGroupingOptions {
         group_delimiter_hunks: config.mechanical.group_delimiter_hunks,
         collapse_reindented_lines: config.mechanical.collapse_reindented_lines,
@@ -712,6 +715,7 @@ fn run_ast_diff(
             || config.mechanical.collapse_reindented_lines,
     };
     AstDiffRunner::with_options(registry, options)
+        .with_equivalence_options(equivalence_options)
         .with_grouping_options(grouping_options)
         .with_language_overrides(compiled_language_overrides)
         .run(diff)

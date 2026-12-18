@@ -49,6 +49,10 @@ pub enum Command {
 }
 
 /// Arguments for `diffvet review`.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Clap CLI argument struct exposes independent boolean command-line flags"
+)]
 #[derive(Debug, Args, PartialEq, Eq, Default)]
 pub struct ReviewArgs {
     /// Optional git revision range to review (e.g. `origin/main...HEAD`).
@@ -65,9 +69,16 @@ pub struct ReviewArgs {
     /// Allow executing `[[analyzers]]` commands declared in repository `.diffvet.toml` files.
     #[arg(long)]
     pub trust_analyzers: bool,
+    /// Classify comment-only hunks as mechanical noise (smell rules still promote violations to Flagged).
+    #[arg(long)]
+    pub ignore_comments: bool,
 }
 
 /// Arguments for `diffvet check`.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Clap CLI argument struct exposes independent boolean command-line flags"
+)]
 #[derive(Debug, Args, PartialEq, Eq)]
 pub struct CheckArgs {
     /// Optional git revision range to check (e.g. `origin/main...HEAD`).
@@ -93,6 +104,9 @@ pub struct CheckArgs {
     /// Allow executing `[[analyzers]]` commands declared in repository `.diffvet.toml` files.
     #[arg(long)]
     pub trust_analyzers: bool,
+    /// Classify comment-only hunks as mechanical noise (smell rules still promote violations to Flagged).
+    #[arg(long)]
+    pub ignore_comments: bool,
 }
 
 /// Supported output formats for `diffvet check`.
@@ -305,6 +319,7 @@ mod tests {
                 since_last: false,
                 output: None,
                 trust_analyzers: false,
+                ignore_comments: false,
             }
         );
     }
@@ -345,8 +360,15 @@ mod tests {
             Command::Review(ReviewArgs::default())
         );
 
-        let range_cli =
-            Cli::try_parse_from(["diffvet", "review", "main..HEAD", "--output", "stdout"]).unwrap();
+        let range_cli = Cli::try_parse_from([
+            "diffvet",
+            "review",
+            "main..HEAD",
+            "--output",
+            "stdout",
+            "--ignore-comments",
+        ])
+        .unwrap();
 
         assert_eq!(
             range_cli.command,
@@ -356,6 +378,7 @@ mod tests {
                 since_last: false,
                 output: Some("stdout".to_owned()),
                 trust_analyzers: false,
+                ignore_comments: true,
             }))
         );
 
@@ -368,6 +391,7 @@ mod tests {
                 since_last: false,
                 output: None,
                 trust_analyzers: false,
+                ignore_comments: false,
             }))
         );
 
@@ -380,6 +404,7 @@ mod tests {
                 since_last: true,
                 output: None,
                 trust_analyzers: false,
+                ignore_comments: false,
             }))
         );
     }
@@ -418,6 +443,7 @@ mod tests {
                 markdown_out: None,
                 fail_on: Some(SeverityThreshold::Error),
                 trust_analyzers: false,
+                ignore_comments: false,
             }))
         );
 
@@ -433,6 +459,7 @@ mod tests {
                 markdown_out: None,
                 fail_on: None,
                 trust_analyzers: false,
+                ignore_comments: false,
             }))
         );
 
@@ -448,6 +475,7 @@ mod tests {
                 markdown_out: None,
                 fail_on: None,
                 trust_analyzers: false,
+                ignore_comments: false,
             }))
         );
 
@@ -464,6 +492,7 @@ mod tests {
             "--fail-on",
             "warn",
             "--trust-analyzers",
+            "--ignore-comments",
         ])
         .unwrap();
         assert_eq!(
@@ -477,6 +506,7 @@ mod tests {
                 markdown_out: Some(PathBuf::from("out/summary.md")),
                 fail_on: Some(SeverityThreshold::Warn),
                 trust_analyzers: true,
+                ignore_comments: true,
             }))
         );
     }

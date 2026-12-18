@@ -41,6 +41,8 @@ impl LanguageSupport for GoLanguage {
             noop_statement_kinds: &["empty_statement"],
             import_node_kinds: &["import_declaration"],
             has_cfg_test_modules: false,
+            normalize_redundant_parens: true,
+            ..LanguageSemantics::default()
         }
     }
 }

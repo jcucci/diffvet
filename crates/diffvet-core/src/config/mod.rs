@@ -124,6 +124,10 @@ pub struct CliOverrides {
     pub border_style: Option<String>,
     /// Override for `[mechanical].collapse_paired_lockfiles`.
     pub collapse_paired_lockfiles: Option<bool>,
+    /// Override for `[mechanical].collapse_comment_only` (e.g. `--ignore-comments`).
+    pub collapse_comment_only: Option<bool>,
+    /// Override for `[mechanical].ignore_structured_data_key_order`.
+    pub ignore_structured_data_key_order: Option<bool>,
     /// Per-rule severity overrides (`rule_id -> severity`).
     pub rules: BTreeMap<String, String>,
     /// Explicitly trust `[[analyzers]]` commands declared in repository `.diffvet.toml` files.
@@ -444,6 +448,12 @@ fn apply_cli_overrides(config: &mut Config, cli: &CliOverrides) -> Result<(), Co
     if let Some(collapse) = cli.collapse_paired_lockfiles {
         config.mechanical.collapse_paired_lockfiles = collapse;
     }
+    if let Some(collapse_comments) = cli.collapse_comment_only {
+        config.mechanical.collapse_comment_only = collapse_comments;
+    }
+    if let Some(ignore_key_order) = cli.ignore_structured_data_key_order {
+        config.mechanical.ignore_structured_data_key_order = ignore_key_order;
+    }
     if cli.trust_repo_analyzers {
         for analyzer in &mut config.analyzers {
             if !analyzer.trusted {
@@ -746,6 +756,8 @@ generated_globs = [
 collapse_paired_lockfiles = true
 group_delimiter_hunks = true
 collapse_reindented_lines = true
+collapse_comment_only = false
+ignore_structured_data_key_order = false
 
 # AIDLC review gate prompt templates
 [aidlc]

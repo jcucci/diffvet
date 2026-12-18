@@ -143,6 +143,8 @@ request_changes_header = "Repo review header:"
         syntax_highlighting: Some(true),
         border_style: Some("plain".to_owned()),
         collapse_paired_lockfiles: Some(true),
+        collapse_comment_only: Some(true),
+        ignore_structured_data_key_order: Some(true),
         rules: cli_rules,
         trust_repo_analyzers: false,
     };
@@ -165,6 +167,8 @@ request_changes_header = "Repo review header:"
     assert_eq!(cfg.ui.editor_mode, EditorMode::Vim);
     assert!(cfg.ui.syntax_highlighting);
     assert!(cfg.mechanical.collapse_paired_lockfiles);
+    assert!(cfg.mechanical.collapse_comment_only);
+    assert!(cfg.mechanical.ignore_structured_data_key_order);
     assert_eq!(
         cfg.rules.get(RuleId::LogVerboseDebug).severity,
         RuleSeverity::Off

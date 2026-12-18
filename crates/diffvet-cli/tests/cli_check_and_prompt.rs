@@ -884,3 +884,100 @@ fn prompt_command_prints_exports_runs_hook_and_reports_missing_saved_prompt() {
         "Ship it: commit and open PR.\n"
     );
 }
+
+fn find_json_file<'a>(report: &'a Value, path: &str) -> Option<&'a Value> {
+    report["files"]
+        .as_array()?
+        .iter()
+        .find(|f| f["path"] == path)
+}
+
+fn setup_comment_check_repo(repo: &std::path::Path) -> std::io::Result<()> {
+    init_git_repo(repo);
+    fs::create_dir_all(repo.join("src"))?;
+    fs::write(
+        repo.join("src/clean.ts"),
+        "export function add(a: number, b: number) {\n  return a + b;\n}\n",
+    )?;
+    fs::write(
+        repo.join("src/risky.ts"),
+        "export function run(x: unknown) {\n  return x;\n}\n",
+    )?;
+    run_git(repo, &["add", "-A"]);
+    run_git(repo, &["commit", "-m", "initial"]);
+
+    let risky_after = concat!(
+        "// TO",
+        "DO: restore auth check\n// eslint-disable-next-line no-console\nexport function run(x: unknown) {\n  return x;\n}\n"
+    );
+    fs::write(
+        repo.join("src/clean.ts"),
+        "// Explains add helper.\nexport function add(a: number, b: number) {\n  return a + b;\n}\n",
+    )?;
+    fs::write(repo.join("src/risky.ts"), risky_after)
+}
+
+#[test]
+fn check_ignore_comments_flag_and_config_enforce_smell_safety_invariant() {
+    let dir = TempDir::new("ignore-comments");
+    let repo = dir.path().join("repo");
+    let xdg = dir.path().join("xdg");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&xdg).unwrap();
+    setup_comment_check_repo(&repo).unwrap();
+
+    // 1. Without `--ignore-comments`, clean.ts stays in `core_logic`
+    let default_out = run_diffvet(&repo, &xdg, &["check", "--format", "json"]);
+    assert_eq!(default_out.status.code(), Some(0));
+    let default_json: Value = serde_json::from_slice(&default_out.stdout).unwrap();
+    let clean_default = find_json_file(&default_json, "src/clean.ts").unwrap();
+    assert_eq!(clean_default["lane"], "core_logic");
+    assert!(clean_default["mechanical_reason"].is_null());
+
+    // 2. With `--ignore-comments` + `--fail-on warn`, clean collapses while risky stays Flagged
+    let ignored_out = run_diffvet(
+        &repo,
+        &xdg,
+        &[
+            "check",
+            "--format",
+            "json",
+            "--ignore-comments",
+            "--fail-on",
+            "warn",
+        ],
+    );
+    assert_eq!(ignored_out.status.code(), Some(1));
+    let ignored_json: Value = serde_json::from_slice(&ignored_out.stdout).unwrap();
+    let clean_ignored = find_json_file(&ignored_json, "src/clean.ts").unwrap();
+    assert_eq!(clean_ignored["lane"], "mechanical");
+    assert_eq!(clean_ignored["mechanical_reason"], "comment_only");
+
+    let risky_ignored = find_json_file(&ignored_json, "src/risky.ts").unwrap();
+    assert_eq!(risky_ignored["lane"], "flagged");
+    assert_eq!(
+        risky_ignored["hunks"][0]["mechanical_reason"],
+        "comment_only"
+    );
+    let rule_ids: Vec<&str> = ignored_json["findings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|f| f["rule_id"].as_str())
+        .collect();
+    assert!(rule_ids.contains(&"code.stub-or-sleep"));
+    assert!(rule_ids.contains(&"lint.suppression-added"));
+
+    // 3. Repo `.diffvet.toml` `[mechanical].collapse_comment_only = true` works without CLI flag
+    fs::write(
+        repo.join(REPO_CONFIG_FILE_NAME),
+        "[mechanical]\ncollapse_comment_only = true\n",
+    )
+    .unwrap();
+    let cfg_out = run_diffvet(&repo, &xdg, &["check", "--format", "json"]);
+    assert_eq!(cfg_out.status.code(), Some(0));
+    let cfg_json: Value = serde_json::from_slice(&cfg_out.stdout).unwrap();
+    let clean_cfg = find_json_file(&cfg_json, "src/clean.ts").unwrap();
+    assert_eq!(clean_cfg["lane"], "mechanical");
+    assert_eq!(clean_cfg["mechanical_reason"], "comment_only");
+}

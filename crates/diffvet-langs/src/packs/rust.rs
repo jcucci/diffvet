@@ -48,6 +48,8 @@ impl LanguageSupport for RustLanguage {
             noop_statement_kinds: &["empty_statement"],
             import_node_kinds: &["use_declaration"],
             has_cfg_test_modules: true,
+            normalize_redundant_parens: true,
+            ..LanguageSemantics::default()
         }
     }
 }

@@ -114,6 +114,7 @@ fn prepare_review_session(
     options.skip_user_config = skip_user_config;
     options.cli_overrides = CliOverrides {
         output_target: args.output.clone(),
+        collapse_comment_only: args.ignore_comments.then_some(true),
         trust_repo_analyzers: args.trust_analyzers,
         ..CliOverrides::default()
     };
@@ -158,6 +159,7 @@ fn run_check(
     let mut options = ConfigLoadOptions::for_dir(start_dir);
     options.skip_user_config = skip_user_config;
     options.cli_overrides.trust_repo_analyzers = args.trust_analyzers;
+    options.cli_overrides.collapse_comment_only = args.ignore_comments.then_some(true);
     let loaded = Config::load_with_options(&options)?;
 
     let engine = RuleEngine::with_all_defaults();
@@ -385,6 +387,7 @@ mod tests {
                 markdown_out: None,
                 fail_on: None,
                 trust_analyzers: false,
+                ignore_comments: false,
             }),
             &temp_non_git,
             true,
@@ -405,6 +408,7 @@ mod tests {
                 markdown_out: None,
                 fail_on: None,
                 trust_analyzers: false,
+                ignore_comments: false,
             }),
             &temp_non_git,
             true,
@@ -422,6 +426,7 @@ mod tests {
                 since_last: false,
                 output: None,
                 trust_analyzers: false,
+                ignore_comments: false,
             }),
             &temp_non_git,
             true,
@@ -443,6 +448,7 @@ mod tests {
                 since_last: false,
                 output: Some("bogus".to_owned()),
                 trust_analyzers: false,
+                ignore_comments: false,
             }),
             Path::new("."),
             true,
@@ -516,6 +522,7 @@ mod tests {
             since_last: false,
             output: None,
             trust_analyzers: false,
+            ignore_comments: false,
         };
 
         let hist_session = super::prepare_review_session(&args, &repo, true).unwrap();
@@ -546,6 +553,73 @@ mod tests {
             .unwrap()
             .hunks[0];
         assert_ne!(hist_hunk.id, myers_hunk.id);
+
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    fn init_comment_repo(label: &str, before: &str, after: &str) -> std::path::PathBuf {
+        let repo = std::env::temp_dir().join(format!("diffvet-cli-{label}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&repo);
+        std::fs::create_dir_all(&repo).unwrap();
+        let exec = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .status()
+                .unwrap();
+            assert!(status.success(), "git {args:?} failed");
+        };
+        for cmd in [
+            &["init", "-b", "main"][..],
+            &["config", "user.name", "Test"],
+            &["config", "user.email", "test@diffvet.local"],
+            &["config", "commit.gpgsign", "false"],
+        ] {
+            exec(cmd);
+        }
+        std::fs::write(repo.join("calc.rs"), before).unwrap();
+        exec(&["add", "-A"]);
+        exec(&["commit", "-m", "init"]);
+        std::fs::write(repo.join("calc.rs"), after).unwrap();
+        repo
+    }
+
+    #[test]
+    fn prepare_review_session_honors_ignore_comments_flag() {
+        let repo = init_comment_repo(
+            "ignore-comments",
+            "fn add(a: i32, b: i32) -> i32 { a + b }\n",
+            "// Explains addition.\nfn add(a: i32, b: i32) -> i32 { a + b }\n",
+        );
+
+        let default_session =
+            super::prepare_review_session(&ReviewArgs::default(), &repo, true).unwrap();
+        assert!(!default_session.config.mechanical.collapse_comment_only);
+        assert_eq!(
+            default_session
+                .report
+                .file_by_path(Path::new("calc.rs"))
+                .unwrap()
+                .lane,
+            diffvet_core::ReviewLane::CoreLogic
+        );
+
+        let ignore_args = ReviewArgs {
+            ignore_comments: true,
+            ..ReviewArgs::default()
+        };
+        let ignore_session = super::prepare_review_session(&ignore_args, &repo, true).unwrap();
+        assert!(ignore_session.config.mechanical.collapse_comment_only);
+        let file = ignore_session
+            .report
+            .file_by_path(Path::new("calc.rs"))
+            .unwrap();
+        assert_eq!(file.lane, diffvet_core::ReviewLane::Mechanical);
+        assert_eq!(
+            file.mechanical_reason,
+            Some(diffvet_core::MechanicalReason::CommentOnly)
+        );
 
         let _ = std::fs::remove_dir_all(&repo);
     }

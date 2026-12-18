@@ -23,6 +23,7 @@ pub(crate) struct MechanicalClassifier {
     generated_globs: GlobSet,
     version_bump_globs: GlobSet,
     collapse_paired_lockfiles: bool,
+    collapse_comment_only: bool,
 }
 
 /// Precomputed per-file mechanical classification state built once per [`FileDiff`] so
@@ -34,6 +35,7 @@ pub(crate) struct FileMechanicalState {
     /// 1-based after-file line numbers inside a JSON/TOML dependency section (empty when
     /// `after_content_utf8()` is unavailable or the file is not a JSON/TOML version-bump manifest).
     dep_lines_after: Vec<bool>,
+    collapse_comment_only: bool,
 }
 
 impl FileMechanicalState {
@@ -65,8 +67,11 @@ impl FileMechanicalState {
 
         match ast_file.and_then(|af| af.hunk_ast_kind(&hunk.id)) {
             Some(HunkAstKind::FormattingOnly) => Some(MechanicalReason::FormattingOnly),
+            Some(HunkAstKind::CommentOnly) if self.collapse_comment_only => {
+                Some(MechanicalReason::CommentOnly)
+            }
             Some(HunkAstKind::ImportOnly) => Some(MechanicalReason::ImportOnly),
-            Some(HunkAstKind::SemanticChange) | None => None,
+            Some(HunkAstKind::CommentOnly | HunkAstKind::SemanticChange) | None => None,
         }
     }
 }
@@ -79,6 +84,7 @@ impl MechanicalClassifier {
             generated_globs: GlobSet::compile(&config.generated_globs),
             version_bump_globs: GlobSet::compile(&config.version_bump_files),
             collapse_paired_lockfiles: config.collapse_paired_lockfiles,
+            collapse_comment_only: config.collapse_comment_only,
         }
     }
 
@@ -119,6 +125,7 @@ impl MechanicalClassifier {
             file_level,
             version_bump_format,
             dep_lines_after,
+            collapse_comment_only: self.collapse_comment_only,
         }
     }
 }
