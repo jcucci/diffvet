@@ -10,7 +10,7 @@ use crate::ast::{
     extract_catch_blocks_only, extract_function_metrics_only, extract_symbol_visibilities_only,
     extract_test_functions_only,
 };
-use crate::diff::{HunkAstKind, HunkLineSpan, classify_hunks};
+use crate::diff::{DiffEquivalenceOptions, HunkAstKind, HunkLineSpan, classify_hunks};
 use crate::grouping::{
     FileHunkGrouping, GroupingHunkInput, HunkGroupingOptions, analyze_file_hunk_grouping,
 };
@@ -587,13 +587,25 @@ impl<'a> ParsedFile<'a> {
     }
 
     /// Classifies each diff hunk in `hunks` by comparing this parsed file (`before`) against
-    /// `after`, detecting formatting/whitespace-only and import-only edits without
-    /// language-specific branches in downstream crates.
+    /// `after`, detecting formatting/whitespace-only, comment-only, and import-only edits
+    /// without language-specific branches in downstream crates.
     #[must_use]
     pub fn classify_hunks_against(
         &self,
         after: &ParsedFile<'_>,
         hunks: &[HunkLineSpan],
+    ) -> Vec<HunkAstKind> {
+        self.classify_hunks_against_with_options(after, hunks, DiffEquivalenceOptions::default())
+    }
+
+    /// Classifies each diff hunk in `hunks` using explicit [`DiffEquivalenceOptions`] (such as
+    /// opt-in structured-data key-order normalization).
+    #[must_use]
+    pub fn classify_hunks_against_with_options(
+        &self,
+        after: &ParsedFile<'_>,
+        hunks: &[HunkLineSpan],
+        options: DiffEquivalenceOptions,
     ) -> Vec<HunkAstKind> {
         classify_hunks(
             self.source,
@@ -603,6 +615,7 @@ impl<'a> ParsedFile<'a> {
             after.tree.root_node(),
             after.semantics,
             hunks,
+            options,
         )
     }
 

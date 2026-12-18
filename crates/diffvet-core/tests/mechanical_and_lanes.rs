@@ -1130,3 +1130,223 @@ fn review_regressions_unanchored_findings_promote_file_and_hunks() {
         ReviewLane::Flagged
     );
 }
+
+// ===========================================================================
+// 9. Opt-in comment-only classification, safety invariants & key-order config
+// ===========================================================================
+
+#[test]
+fn comment_only_hunks_stay_visible_by_default_and_collapse_when_opted_in() {
+    let diff = DiffSet::new(
+        "comment-only",
+        None,
+        vec![file_diff_from_versions(
+            "src/calc.ts",
+            Some("export function add(a: number, b: number) {\n  return a + b;\n}\n"),
+            "// Adds two numbers cleanly.\nexport function add(a: number, b: number) {\n  return a + b;\n}\n",
+        )],
+    );
+
+    let engine = RuleEngine::with_all_defaults();
+
+    // Default (`collapse_comment_only = false`): visible in CoreLogic
+    let default_report = engine.analyze_report(&diff, &Config::default());
+    let default_file = default_report
+        .file_by_path(Path::new("src/calc.ts"))
+        .expect("calc.ts");
+    assert_eq!(default_file.lane, ReviewLane::CoreLogic);
+    assert_eq!(default_file.mechanical_reason, None);
+    assert_eq!(default_file.hunks[0].lane, ReviewLane::CoreLogic);
+    assert_eq!(default_file.hunks[0].mechanical_reason, None);
+
+    // Opt-in (`collapse_comment_only = true`): collapsed into Mechanical(CommentOnly)
+    let opt_in_cfg = Config::from_toml_str(
+        "[mechanical]\ncollapse_comment_only = true\n",
+        Path::new(".diffvet.toml"),
+    )
+    .expect("valid config");
+    let opt_in_report = engine.analyze_report(&diff, &opt_in_cfg);
+    let opt_in_file = opt_in_report
+        .file_by_path(Path::new("src/calc.ts"))
+        .expect("calc.ts");
+    assert_eq!(opt_in_file.lane, ReviewLane::Mechanical);
+    assert_eq!(
+        opt_in_file.mechanical_reason,
+        Some(MechanicalReason::CommentOnly)
+    );
+    assert_eq!(opt_in_file.hunks[0].lane, ReviewLane::Mechanical);
+    assert_eq!(
+        opt_in_file.hunks[0].mechanical_reason,
+        Some(MechanicalReason::CommentOnly)
+    );
+    assert_eq!(MechanicalReason::CommentOnly.as_str(), "comments only");
+}
+
+fn assert_comment_only_smell_promoted(
+    report: &diffvet_core::AnalysisReport,
+    file: &diffvet_core::FileAnalysis,
+    expected_rule: RuleId,
+    expect_security_touch: bool,
+) {
+    assert_eq!(file.lane, ReviewLane::Flagged);
+    assert!(file.flag_reasons.contains(&FlagReason::SmellFinding));
+    if expect_security_touch {
+        assert!(file.flag_reasons.contains(&FlagReason::SecurityTouch));
+    }
+    assert_eq!(
+        file.hunks[0].mechanical_reason,
+        Some(MechanicalReason::CommentOnly)
+    );
+    assert!(
+        report
+            .findings_for_file(file)
+            .any(|f| f.rule_id == expected_rule),
+        "expected {expected_rule} finding on comment-only hunk in {}",
+        file.path.display()
+    );
+}
+
+#[test]
+fn comment_only_smell_safety_invariant_promotes_suppressions_todos_and_secrets_to_flagged() {
+    let stub_comment = concat!(
+        "// TO",
+        "DO: enforce signature validation before release\nfn check() -> bool {\n    true\n}\n"
+    );
+    let secret_comment = concat!(
+        "# AKIA",
+        "9X4B7M2Q8W5Z3P1N\ndef connect():\n    return True\n"
+    );
+    let diff = DiffSet::new(
+        "comment-smells",
+        None,
+        vec![
+            file_diff_from_versions(
+                "src/clean.ts",
+                Some("export function ok() {\n  return 1;\n}\n"),
+                "// Plain documentation note.\nexport function ok() {\n  return 1;\n}\n",
+            ),
+            file_diff_from_versions(
+                "src/suppress.ts",
+                Some("export function run(x: any) {\n  return x;\n}\n"),
+                "// eslint-disable-next-line @typescript-eslint/no-explicit-any\nexport function run(x: any) {\n  return x;\n}\n",
+            ),
+            file_diff_from_versions(
+                "src/todo.rs",
+                Some("fn check() -> bool {\n    true\n}\n"),
+                stub_comment,
+            ),
+            file_diff_from_versions(
+                "src/secret.py",
+                Some("def connect():\n    return True\n"),
+                secret_comment,
+            ),
+        ],
+    );
+
+    let cfg = Config::from_toml_str(
+        "[mechanical]\ncollapse_comment_only = true\n",
+        Path::new(".diffvet.toml"),
+    )
+    .expect("valid config");
+    let report = RuleEngine::with_all_defaults().analyze_report(&diff, &cfg);
+
+    let clean = report
+        .file_by_path(Path::new("src/clean.ts"))
+        .expect("clean.ts");
+    assert_eq!(clean.lane, ReviewLane::Mechanical);
+    assert_eq!(clean.mechanical_reason, Some(MechanicalReason::CommentOnly));
+
+    assert_comment_only_smell_promoted(
+        &report,
+        report
+            .file_by_path(Path::new("src/suppress.ts"))
+            .expect("suppress.ts"),
+        RuleId::LintSuppressionAdded,
+        false,
+    );
+    assert_comment_only_smell_promoted(
+        &report,
+        report
+            .file_by_path(Path::new("src/todo.rs"))
+            .expect("todo.rs"),
+        RuleId::CodeStubOrSleep,
+        false,
+    );
+    assert_comment_only_smell_promoted(
+        &report,
+        report
+            .file_by_path(Path::new("src/secret.py"))
+            .expect("secret.py"),
+        RuleId::SecEnvOrSecret,
+        true,
+    );
+}
+
+#[test]
+fn expanded_formatting_equivalence_and_opt_in_key_order_work_end_to_end() {
+    let diff = DiffSet::new(
+        "expanded-fmt",
+        None,
+        vec![
+            // Combined TS formatter churn: optional braces + semicolons + quotes + redundant parens
+            file_diff_from_versions(
+                "web/format.ts",
+                Some(
+                    "export function run(ok: boolean, a: number, b: number) {\n  if (ok) return ((a * b) + 1);\n  return 'done';\n}\n",
+                ),
+                "export function run(ok: boolean, a: number, b: number) {\n  if (ok) {\n    return a * b + 1\n  }\n  return \"done\"\n}\n",
+            ),
+            // JSON key reordering
+            file_diff_from_versions(
+                "config/settings.json",
+                Some("{\n  \"z\": 1,\n  \"a\": 2\n}\n"),
+                "{\n  \"a\": 2,\n  \"z\": 1\n}\n",
+            ),
+            // JSON array reordering (always semantic!)
+            file_diff_from_versions(
+                "config/order.json",
+                Some("{\n  \"steps\": [\"first\", \"second\"]\n}\n"),
+                "{\n  \"steps\": [\"second\", \"first\"]\n}\n",
+            ),
+        ],
+    );
+
+    let engine = RuleEngine::with_all_defaults();
+
+    // Default config: TS formatter churn is Mechanical, JSON key reorder is CoreLogic
+    let default_report = engine.analyze_report(&diff, &Config::default());
+    let ts = default_report
+        .file_by_path(Path::new("web/format.ts"))
+        .expect("format.ts");
+    assert_eq!(ts.lane, ReviewLane::Mechanical);
+    assert_eq!(ts.mechanical_reason, Some(MechanicalReason::FormattingOnly));
+
+    let json_keys_default = default_report
+        .file_by_path(Path::new("config/settings.json"))
+        .expect("settings.json");
+    assert_eq!(json_keys_default.lane, ReviewLane::CoreLogic);
+
+    // Opt-in key order config: JSON key reorder becomes Mechanical(FormattingOnly),
+    // while JSON array reorder stays CoreLogic!
+    let key_order_cfg = Config::from_toml_str(
+        "[mechanical]\nignore_structured_data_key_order = true\n",
+        Path::new(".diffvet.toml"),
+    )
+    .expect("valid config");
+    let key_order_report = engine.analyze_report(&diff, &key_order_cfg);
+
+    let json_keys_opt_in = key_order_report
+        .file_by_path(Path::new("config/settings.json"))
+        .expect("settings.json");
+    assert_eq!(json_keys_opt_in.lane, ReviewLane::Mechanical);
+    assert_eq!(
+        json_keys_opt_in.mechanical_reason,
+        Some(MechanicalReason::FormattingOnly)
+    );
+
+    let json_arr_opt_in = key_order_report
+        .file_by_path(Path::new("config/order.json"))
+        .expect("order.json");
+    assert_eq!(json_arr_opt_in.lane, ReviewLane::CoreLogic);
+    assert_eq!(json_arr_opt_in.mechanical_reason, None);
+}

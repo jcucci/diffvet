@@ -104,6 +104,10 @@ pub enum VisibilityModel {
 ///
 /// [`LanguageSemantics::default()`] provides sensible universal defaults so new language
 /// packs automatically unlock Tier 2 AST rules with minimal configuration.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Declarative per-language AST capability and formatting-normalization flags are independent booleans"
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LanguageSemantics {
     /// How symbol visibility is resolved for declarations in this language.
@@ -117,6 +121,29 @@ pub struct LanguageSemantics {
     pub import_node_kinds: &'static [&'static str],
     /// Whether this language supports inline test-only module attributes (e.g., Rust `#[cfg(test)]`).
     pub has_cfg_test_modules: bool,
+    /// Whether single-statement control-flow bodies may add or omit surrounding braces
+    /// (`if (x) return;` <-> `if (x) { return; }`) without changing semantics.
+    pub normalize_optional_braces: bool,
+    /// Whether statement-terminating semicolons (`;`) are optional formatting punctuation
+    /// (e.g., JS/TS Prettier `semi: true` <-> `semi: false`).
+    pub normalize_optional_semicolons: bool,
+    /// Whether plain single-quoted (`'...'`) and double-quoted (`"..."`) string literals
+    /// share identical escape and interpolation semantics (e.g., JS/TS, Python, CSS, HTML).
+    ///
+    /// Must remain `false` for languages where `'` and `"` differ semantically (such as
+    /// char/rune vs string in C#/Rust/Go, literal vs interpolated in Bash, or string vs
+    /// quoted identifier in SQL).
+    pub normalize_string_quotes: bool,
+    /// Whether redundant grouping parentheses (`parenthesized_expression`) that preserve AST
+    /// operator precedence and call/tuple semantics can be canonicalized away.
+    ///
+    /// Must remain `false` for languages where `(...)` introduces runtime behavior (such as
+    /// Bash subshells).
+    pub normalize_redundant_parens: bool,
+    /// Whether object, mapping, or table key reordering is semantically equivalent when opted
+    /// in via [`crate::DiffEquivalenceOptions::ignore_structured_data_key_order`] (e.g., JSON,
+    /// YAML, TOML). Ordered arrays and sequences are never reordered.
+    pub supports_unordered_keys: bool,
 }
 
 impl LanguageSemantics {
@@ -133,6 +160,11 @@ impl LanguageSemantics {
             noop_statement_kinds: &[],
             import_node_kinds: &[],
             has_cfg_test_modules: false,
+            normalize_optional_braces: false,
+            normalize_optional_semicolons: false,
+            normalize_string_quotes: false,
+            normalize_redundant_parens: false,
+            supports_unordered_keys: false,
         }
     }
 }
@@ -155,6 +187,11 @@ impl Default for LanguageSemantics {
                 "use_declaration",
             ],
             has_cfg_test_modules: false,
+            normalize_optional_braces: false,
+            normalize_optional_semicolons: false,
+            normalize_string_quotes: false,
+            normalize_redundant_parens: false,
+            supports_unordered_keys: false,
         }
     }
 }

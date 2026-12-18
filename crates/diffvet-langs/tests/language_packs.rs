@@ -1470,12 +1470,13 @@ pub fn standalone_test_helper() {}
 mod ast_equivalence_tests {
     use std::path::Path;
 
-    use diffvet_langs::{HunkAstKind, HunkLineSpan, LanguageRegistry};
+    use diffvet_langs::{DiffEquivalenceOptions, HunkAstKind, HunkLineSpan, LanguageRegistry};
 
-    fn try_classify_whole(
+    fn try_classify_whole_with_options(
         path: &str,
         before: &str,
         after: &str,
+        options: DiffEquivalenceOptions,
     ) -> Result<HunkAstKind, &'static str> {
         let registry = LanguageRegistry::shared_defaults().map_err(|_| "shared defaults")?;
         let before_parsed = registry
@@ -1489,7 +1490,25 @@ mod ast_equivalence_tests {
         let before_lines = u32::try_from(before.lines().count()).unwrap_or(0);
         let after_lines = u32::try_from(after.lines().count()).unwrap_or(0);
         let span = HunkLineSpan::from_counts(1, before_lines, 1, after_lines);
-        Ok(before_parsed.classify_hunks_against(&after_parsed, &[span])[0])
+        Ok(before_parsed.classify_hunks_against_with_options(&after_parsed, &[span], options)[0])
+    }
+
+    fn try_classify_whole(
+        path: &str,
+        before: &str,
+        after: &str,
+    ) -> Result<HunkAstKind, &'static str> {
+        try_classify_whole_with_options(path, before, after, DiffEquivalenceOptions::default())
+    }
+
+    fn assert_cases(cases: &[(&str, &str, &str, HunkAstKind)]) {
+        for &(path, before, after, expected) in cases {
+            assert_eq!(
+                try_classify_whole(path, before, after),
+                Ok(expected),
+                "unexpected AST classification for {path}"
+            );
+        }
     }
 
     #[test]
@@ -1777,6 +1796,781 @@ public struct Point
             .expect("Point struct");
         assert_eq!(point.header_span.start_line, 8);
         assert_eq!(point.header_span.end_line, 8);
+    }
+
+    #[test]
+    fn normalizes_optional_braces_and_allman_kr_while_guarding_semantics() {
+        // C# single-statement optional braces (if / else / for / while) and Allman <-> K&R
+        assert_eq!(
+            try_classify_whole(
+                "src/Calc.cs",
+                "public class C {\n    public int Run(bool x) {\n        if (x) return 1;\n        else return 2;\n    }\n}\n",
+                "public class C\n{\n    public int Run(bool x)\n    {\n        if (x)\n        {\n            return 1;\n        }\n        else\n        {\n            return 2;\n        }\n    }\n}\n",
+            )
+            .expect("cs optional braces"),
+            HunkAstKind::FormattingOnly
+        );
+        assert_eq!(
+            try_classify_whole(
+                "src/Loop.cs",
+                "public class C { void Go(int n) { for (int i = 0; i < n; i++) Step(i); while (n > 0) n--; } }\n",
+                "public class C {\n    void Go(int n) {\n        for (int i = 0; i < n; i++) {\n            Step(i);\n        }\n        while (n > 0)\n        {\n            n--;\n        }\n    }\n}\n",
+            )
+            .expect("cs loop braces"),
+            HunkAstKind::FormattingOnly
+        );
+
+        // TypeScript single-statement optional braces (if / else if / else / for / while)
+        assert_eq!(
+            try_classify_whole(
+                "src/flow.ts",
+                "export function run(a: boolean, b: boolean) {\n  if (a) return 1;\n  else if (b) return 2;\n  else return 3;\n}\n",
+                "export function run(a: boolean, b: boolean) {\n  if (a) {\n    return 1;\n  } else if (b) {\n    return 2;\n  } else {\n    return 3;\n  }\n}\n",
+            )
+            .expect("ts optional braces"),
+            HunkAstKind::FormattingOnly
+        );
+        assert_eq!(
+            try_classify_whole(
+                "src/loop.ts",
+                "export function walk(xs: number[]) { for (const x of xs) work(x); while (ok()) step(); }\n",
+                "export function walk(xs: number[]) {\n  for (const x of xs) {\n    work(x);\n  }\n  while (ok()) {\n    step();\n  }\n}\n",
+            )
+            .expect("ts loop braces"),
+            HunkAstKind::FormattingOnly
+        );
+    }
+
+    #[test]
+    fn guards_dangling_else_multi_stmt_arrow_and_rust_blocks() {
+        // Negative: dangling else changes which `if` owns the `else` branch (C# and TS)
+        assert_eq!(
+            try_classify_whole(
+                "src/Dangling.cs",
+                "public class C { void F(bool a, bool b) { if (a) { if (b) X(); } else Y(); } }\n",
+                "public class C { void F(bool a, bool b) { if (a) if (b) X(); else Y(); } }\n",
+            )
+            .expect("cs dangling else"),
+            HunkAstKind::SemanticChange
+        );
+        assert_eq!(
+            try_classify_whole(
+                "src/dangling.ts",
+                "export function f(a: boolean, b: boolean) { if (a) { if (b) x(); } else y(); }\n",
+                "export function f(a: boolean, b: boolean) { if (a) if (b) x(); else y(); }\n",
+            )
+            .expect("ts dangling else"),
+            HunkAstKind::SemanticChange
+        );
+
+        // Negative: second statement escaping braces changes control flow
+        assert_eq!(
+            try_classify_whole(
+                "src/escape.ts",
+                "export function f(a: boolean) { if (a) { x(); y(); } }\n",
+                "export function f(a: boolean) { if (a) x(); y(); }\n",
+            )
+            .expect("ts multi-stmt"),
+            HunkAstKind::SemanticChange
+        );
+
+        // Negative: TS arrow expression vs block body changes return value
+        assert_eq!(
+            try_classify_whole(
+                "src/arrow.ts",
+                "export const f = (x: number) => x;\n",
+                "export const f = (x: number) => { x; };\n",
+            )
+            .expect("ts arrow"),
+            HunkAstKind::SemanticChange
+        );
+
+        // Negative: empty block vs empty statement
+        assert_eq!(
+            try_classify_whole(
+                "src/empty.ts",
+                "export function f(x: boolean) { if (x) {} }\n",
+                "export function f(x: boolean) { if (x); }\n",
+            )
+            .expect("ts empty block"),
+            HunkAstKind::SemanticChange
+        );
+
+        // Negative: Rust block expressions are NOT unwrapped (drop scope semantics)
+        assert_eq!(
+            try_classify_whole(
+                "src/drop.rs",
+                "fn f(x: i32) -> i32 { x }\n",
+                "fn f(x: i32) -> i32 { { x } }\n",
+            )
+            .expect("rust block"),
+            HunkAstKind::SemanticChange
+        );
+    }
+
+    #[test]
+    fn normalizes_optional_semicolons_in_js_ts_without_breaking_asi_or_rust() {
+        // Positive: Prettier `semi: true` <-> `semi: false` in TS and JS
+        assert_eq!(
+            try_classify_whole(
+                "src/app.ts",
+                "import { helper } from './helper';\n\ninterface User {\n  id: number;\n  name: string;\n}\n\nexport function greet(u: User): string {\n  const msg = helper(u.name);\n  return msg;\n}\n",
+                "import { helper } from './helper'\n\ninterface User {\n  id: number\n  name: string\n}\n\nexport function greet(u: User): string {\n  const msg = helper(u.name)\n  return msg\n}\n",
+            )
+            .expect("ts semicolons"),
+            HunkAstKind::FormattingOnly
+        );
+        assert_eq!(
+            try_classify_whole(
+                "src/util.js",
+                "const a = 1;\nconst b = 2;\nexport default a + b;\n",
+                "const a = 1\nconst b = 2\nexport default a + b\n",
+            )
+            .expect("js semicolons"),
+            HunkAstKind::FormattingOnly
+        );
+
+        // Negative: JS ASI hazard merging statement with `[1]` subscript
+        assert_eq!(
+            try_classify_whole(
+                "src/asi.js",
+                "const a = f;\n[1].forEach(g);\n",
+                "const a = f\n[1].forEach(g)\n",
+            )
+            .expect("js asi hazard"),
+            HunkAstKind::SemanticChange
+        );
+
+        // Negative: empty loop body `;` changes loop semantics
+        assert_eq!(
+            try_classify_whole(
+                "src/loop.ts",
+                "export function f() { while (cond()); next(); }\n",
+                "export function f() { while (cond()) next(); }\n",
+            )
+            .expect("ts empty stmt"),
+            HunkAstKind::SemanticChange
+        );
+
+        // Negative: Rust semicolon turns expression return into unit `()`
+        assert_eq!(
+            try_classify_whole(
+                "src/ret.rs",
+                "fn f() -> i32 { 1 }\n",
+                "fn f() -> i32 { 1; }\n",
+            )
+            .expect("rust semicolon"),
+            HunkAstKind::SemanticChange
+        );
+    }
+
+    #[test]
+    fn normalizes_equivalent_string_quotes_and_preserves_interpolated_raw_and_char_semantics() {
+        assert_cases(&[
+            (
+                "src/str.ts",
+                "export const a = 'hello';\nexport const b = 'it\\'s \"ok\"';\nexport const c = 'a\\\\\"';\nexport const d = '';\n",
+                "export const a = \"hello\";\nexport const b = \"it's \\\"ok\\\"\";\nexport const c = \"a\\\\\\\"\";\nexport const d = \"\";\n",
+                HunkAstKind::FormattingOnly,
+            ),
+            (
+                "app/str.py",
+                "a = 'hello'\nb = 'it\\'s \"ok\"'\nc = ''\n",
+                "a = \"hello\"\nb = \"it's \\\"ok\\\"\"\nc = \"\"\n",
+                HunkAstKind::FormattingOnly,
+            ),
+            (
+                "web/site.css",
+                ".a { content: 'hello'; }\n",
+                ".a { content: \"hello\"; }\n",
+                HunkAstKind::FormattingOnly,
+            ),
+            (
+                "web/index.html",
+                "<div class='box' data-id=\"42\"></div>\n",
+                "<div class=\"box\" data-id='42'></div>\n",
+                HunkAstKind::FormattingOnly,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn preserves_interpolated_raw_char_and_semantic_quote_differences() {
+        // Negative: TS template string vs plain string
+        assert_eq!(
+            try_classify_whole(
+                "src/tmpl.ts",
+                "export const s = `hello`;\n",
+                "export const s = \"hello\";\n",
+            )
+            .expect("ts template"),
+            HunkAstKind::SemanticChange
+        );
+        assert_eq!(
+            try_classify_whole(
+                "src/interp.ts",
+                "export const s = `${name}`;\n",
+                "export const s = \"${name}\";\n",
+            )
+            .expect("ts interp"),
+            HunkAstKind::SemanticChange
+        );
+
+        // Negative: Python f-string, raw string, byte string, triple-quoted string
+        assert_eq!(
+            try_classify_whole("app/f.py", "s = f\"{x}\"\n", "s = \"{x}\"\n").expect("py fstring"),
+            HunkAstKind::SemanticChange
+        );
+        assert_eq!(
+            try_classify_whole("app/r.py", "s = r\"\\n\"\n", "s = \"\\n\"\n").expect("py raw"),
+            HunkAstKind::SemanticChange
+        );
+        assert_eq!(
+            try_classify_whole("app/b.py", "s = b\"abc\"\n", "s = \"abc\"\n").expect("py bytes"),
+            HunkAstKind::SemanticChange
+        );
+        assert_eq!(
+            try_classify_whole("app/t.py", "s = \"\"\"abc\"\"\"\n", "s = \"abc\"\n")
+                .expect("py triple"),
+            HunkAstKind::SemanticChange
+        );
+
+        // Negative: Bash single vs double quotes (interpolation & escape semantics differ)
+        assert_eq!(
+            try_classify_whole("scripts/run.sh", "echo '$HOME'\n", "echo \"$HOME\"\n")
+                .expect("bash quotes"),
+            HunkAstKind::SemanticChange
+        );
+    }
+
+    #[test]
+    fn preserves_char_rune_sql_yaml_and_toml_quote_semantics() {
+        // Negative: C# / Rust / Go char/rune vs string
+        assert_eq!(
+            try_classify_whole(
+                "src/C.cs",
+                "class C { object x = 'a'; }\n",
+                "class C { object x = \"a\"; }\n",
+            )
+            .expect("cs char vs str"),
+            HunkAstKind::SemanticChange
+        );
+        assert_eq!(
+            try_classify_whole(
+                "src/c.rs",
+                "fn f() { let _ = 'a'; }\n",
+                "fn f() { let _ = \"a\"; }\n",
+            )
+            .expect("rust char vs str"),
+            HunkAstKind::SemanticChange
+        );
+        assert_eq!(
+            try_classify_whole(
+                "pkg/c.go",
+                "package p\nvar x any = 'a'\n",
+                "package p\nvar x any = \"a\"\n",
+            )
+            .expect("go rune vs str"),
+            HunkAstKind::SemanticChange
+        );
+
+        // Negative: SQL string literal vs quoted identifier
+        assert_eq!(
+            try_classify_whole(
+                "db/q.sql",
+                "SELECT 'name' FROM users;\n",
+                "SELECT \"name\" FROM users;\n",
+            )
+            .expect("sql quotes"),
+            HunkAstKind::SemanticChange
+        );
+
+        // Negative: YAML & TOML single-quoted literal vs double-quoted escape string
+        assert_eq!(
+            try_classify_whole("cfg.yaml", "msg: '\\n'\n", "msg: \"\\n\"\n").expect("yaml quotes"),
+            HunkAstKind::SemanticChange
+        );
+        assert_eq!(
+            try_classify_whole("cfg.toml", "msg = '\\n'\n", "msg = \"\\n\"\n")
+                .expect("toml quotes"),
+            HunkAstKind::SemanticChange
+        );
+    }
+
+    #[test]
+    fn normalizes_redundant_parens_while_preserving_precedence_and_call_semantics() {
+        // Positive across Rust, TS, C#, Go, Python
+        assert_eq!(
+            try_classify_whole(
+                "src/math.rs",
+                "fn f(a: i32, b: i32, c: i32) -> i32 { return ((a * b) + c); }\n",
+                "fn f(a: i32, b: i32, c: i32) -> i32 { return a * b + c; }\n",
+            )
+            .expect("rust parens"),
+            HunkAstKind::FormattingOnly
+        );
+        assert_eq!(
+            try_classify_whole(
+                "src/math.ts",
+                "export const v = ((a * b) + c);\n",
+                "export const v = a * b + c;\n",
+            )
+            .expect("ts parens"),
+            HunkAstKind::FormattingOnly
+        );
+        assert_eq!(
+            try_classify_whole(
+                "src/Math.cs",
+                "public class M { int F(int a, int b, int c) { return ((a * b) + c); } }\n",
+                "public class M { int F(int a, int b, int c) { return a * b + c; } }\n",
+            )
+            .expect("cs parens"),
+            HunkAstKind::FormattingOnly
+        );
+        assert_eq!(
+            try_classify_whole(
+                "pkg/math.go",
+                "package p\nfunc F(a, b, c int) int { return ((a * b) + c) }\n",
+                "package p\nfunc F(a, b, c int) int { return a * b + c }\n",
+            )
+            .expect("go parens"),
+            HunkAstKind::FormattingOnly
+        );
+        assert_eq!(
+            try_classify_whole(
+                "app/math.py",
+                "def f(a, b, c):\n    return ((a * b) + c)\n",
+                "def f(a, b, c):\n    return a * b + c\n",
+            )
+            .expect("py parens"),
+            HunkAstKind::FormattingOnly
+        );
+    }
+
+    #[test]
+    fn preserves_precedence_associativity_callee_and_subshell_parens() {
+        // Negative: operator precedence changes MUST remain SemanticChange
+        assert_eq!(
+            try_classify_whole(
+                "src/prec.rs",
+                "fn f(a: i32, b: i32, c: i32) -> i32 { (a + b) * c }\n",
+                "fn f(a: i32, b: i32, c: i32) -> i32 { a + b * c }\n",
+            )
+            .expect("rust prec"),
+            HunkAstKind::SemanticChange
+        );
+        assert_eq!(
+            try_classify_whole(
+                "src/prec.ts",
+                "export const v = (a + b) * c;\n",
+                "export const v = a + b * c;\n",
+            )
+            .expect("ts prec"),
+            HunkAstKind::SemanticChange
+        );
+        assert_eq!(
+            try_classify_whole(
+                "app/prec.py",
+                "def f(a, b, c):\n    return (a + b) * c\n",
+                "def f(a, b, c):\n    return a + b * c\n",
+            )
+            .expect("py prec"),
+            HunkAstKind::SemanticChange
+        );
+
+        // Negative: associativity & unary precedence changes
+        assert_eq!(
+            try_classify_whole(
+                "src/assoc.ts",
+                "export const v = (a - b) - c;\n",
+                "export const v = a - (b - c);\n",
+            )
+            .expect("ts assoc"),
+            HunkAstKind::SemanticChange
+        );
+        assert_eq!(
+            try_classify_whole(
+                "src/unary.ts",
+                "export const v = -(a + b);\n",
+                "export const v = -a + b;\n",
+            )
+            .expect("ts unary"),
+            HunkAstKind::SemanticChange
+        );
+
+        // Negative: Rust field closure invocation `(s.cb)(1)` vs method call `s.cb(1)`
+        assert_eq!(
+            try_classify_whole(
+                "src/call.rs",
+                "fn run(s: S) { (s.cb)(1); }\n",
+                "fn run(s: S) { s.cb(1); }\n",
+            )
+            .expect("rust callee parens"),
+            HunkAstKind::SemanticChange
+        );
+
+        // Negative: JS/TS comma sequence expression `foo((a, b))` vs `foo(a, b)`
+        assert_eq!(
+            try_classify_whole("src/seq.ts", "foo((a, b));\n", "foo(a, b);\n")
+                .expect("ts sequence"),
+            HunkAstKind::SemanticChange
+        );
+
+        // Negative: Bash subshell `(echo hi)` vs `echo hi`
+        assert_eq!(
+            try_classify_whole("scripts/sub.sh", "(echo hi)\n", "echo hi\n")
+                .expect("bash subshell"),
+            HunkAstKind::SemanticChange
+        );
+    }
+
+    #[test]
+    fn opt_in_structured_data_key_reordering_handles_json_yaml_toml_and_preserves_arrays() {
+        let opt_in = DiffEquivalenceOptions {
+            ignore_structured_data_key_order: true,
+        };
+        let default_opts = DiffEquivalenceOptions::default();
+
+        // JSON: SemanticChange by default, FormattingOnly when opted in
+        let json_before =
+            "{\n  \"z\": 1,\n  \"a\": {\n    \"y\": true,\n    \"x\": false\n  }\n}\n";
+        let json_after = "{\n  \"a\": {\n    \"x\": false,\n    \"y\": true\n  },\n  \"z\": 1\n}\n";
+        assert_eq!(
+            try_classify_whole_with_options("cfg.json", json_before, json_after, default_opts)
+                .expect("json default"),
+            HunkAstKind::SemanticChange
+        );
+        assert_eq!(
+            try_classify_whole_with_options("cfg.json", json_before, json_after, opt_in)
+                .expect("json opt-in"),
+            HunkAstKind::FormattingOnly
+        );
+        // JSON arrays remain strictly ordered even when opted in
+        assert_eq!(
+            try_classify_whole_with_options(
+                "arr.json",
+                "{\"items\": [1, 2]}\n",
+                "{\"items\": [2, 1]}\n",
+                opt_in,
+            )
+            .expect("json array"),
+            HunkAstKind::SemanticChange
+        );
+        // JSON value edit while reordering keys stays SemanticChange
+        assert_eq!(
+            try_classify_whole_with_options(
+                "val.json",
+                "{\"b\": 2, \"a\": 1}\n",
+                "{\"a\": 1, \"b\": 99}\n",
+                opt_in,
+            )
+            .expect("json value edit"),
+            HunkAstKind::SemanticChange
+        );
+
+        // JSON per-hunk mixed file: hunk 0 reorders keys, hunk 1 edits a value
+        let registry = LanguageRegistry::shared_defaults().expect("shared defaults");
+        let mixed_before = "{\n  \"first\": {\n    \"b\": 2,\n    \"a\": 1\n  },\n  \"keep\": 0,\n  \"second\": {\n    \"v\": 1\n  }\n}\n";
+        let mixed_after = "{\n  \"first\": {\n    \"a\": 1,\n    \"b\": 2\n  },\n  \"keep\": 0,\n  \"second\": {\n    \"v\": 2\n  }\n}\n";
+        let before_p = registry
+            .parse_for_path(Path::new("mixed.json"), mixed_before)
+            .unwrap()
+            .unwrap();
+        let after_p = registry
+            .parse_for_path(Path::new("mixed.json"), mixed_after)
+            .unwrap()
+            .unwrap();
+        let hunks = [
+            HunkLineSpan::from_counts(2, 4, 2, 4),
+            HunkLineSpan::from_counts(7, 3, 7, 3),
+        ];
+        assert_eq!(
+            before_p.classify_hunks_against_with_options(&after_p, &hunks, opt_in),
+            vec![HunkAstKind::FormattingOnly, HunkAstKind::SemanticChange]
+        );
+    }
+
+    #[test]
+    fn opt_in_structured_data_key_reordering_handles_yaml_and_toml_safely() {
+        let opt_in = DiffEquivalenceOptions {
+            ignore_structured_data_key_order: true,
+        };
+        let default_opts = DiffEquivalenceOptions::default();
+
+        // YAML: SemanticChange by default, FormattingOnly when opted in
+        let yaml_before = "z: 1\na:\n  y: true\n  x: false\n";
+        let yaml_after = "a:\n  x: false\n  y: true\nz: 1\n";
+        assert_eq!(
+            try_classify_whole_with_options("cfg.yaml", yaml_before, yaml_after, default_opts)
+                .expect("yaml default"),
+            HunkAstKind::SemanticChange
+        );
+        assert_eq!(
+            try_classify_whole_with_options("cfg.yaml", yaml_before, yaml_after, opt_in)
+                .expect("yaml opt-in"),
+            HunkAstKind::FormattingOnly
+        );
+        // YAML sequences remain strictly ordered
+        assert_eq!(
+            try_classify_whole_with_options(
+                "seq.yaml",
+                "items:\n  - a\n  - b\n",
+                "items:\n  - b\n  - a\n",
+                opt_in,
+            )
+            .expect("yaml seq"),
+            HunkAstKind::SemanticChange
+        );
+        // YAML mappings with merge keys (`<<`) stay order-sensitive
+        assert_eq!(
+            try_classify_whole_with_options(
+                "merge.yaml",
+                "base: &base\n  a: 1\nchild:\n  <<: *base\n  a: 2\n",
+                "base: &base\n  a: 1\nchild:\n  a: 2\n  <<: *base\n",
+                opt_in,
+            )
+            .expect("yaml merge key"),
+            HunkAstKind::SemanticChange
+        );
+
+        // TOML: SemanticChange by default, FormattingOnly when opted in
+        let toml_before = "b = 2\na = 1\n\n[beta]\ny = 2\nx = 1\n\n[alpha]\nk = { d = 4, c = 3 }\n";
+        let toml_after = "a = 1\nb = 2\n\n[alpha]\nk = { c = 3, d = 4 }\n\n[beta]\nx = 1\ny = 2\n";
+        assert_eq!(
+            try_classify_whole_with_options("cfg.toml", toml_before, toml_after, default_opts)
+                .expect("toml default"),
+            HunkAstKind::SemanticChange
+        );
+        assert_eq!(
+            try_classify_whole_with_options("cfg.toml", toml_before, toml_after, opt_in)
+                .expect("toml opt-in"),
+            HunkAstKind::FormattingOnly
+        );
+        // TOML arrays and `[[table_array]]` remain strictly ordered
+        assert_eq!(
+            try_classify_whole_with_options(
+                "arr.toml",
+                "items = [1, 2]\n",
+                "items = [2, 1]\n",
+                opt_in,
+            )
+            .expect("toml array"),
+            HunkAstKind::SemanticChange
+        );
+        assert_eq!(
+            try_classify_whole_with_options(
+                "aot.toml",
+                "[[items]]\nname = \"a\"\n\n[[items]]\nname = \"b\"\n",
+                "[[items]]\nname = \"b\"\n\n[[items]]\nname = \"a\"\n",
+                opt_in,
+            )
+            .expect("toml table array"),
+            HunkAstKind::SemanticChange
+        );
+    }
+
+    #[test]
+    fn unordered_map_guards_handle_equivalent_duplicate_keys_deep_nesting_and_entry_comments() {
+        let opt_in = DiffEquivalenceOptions {
+            ignore_structured_data_key_order: true,
+        };
+
+        // YAML duplicate key with mixed bare/quoted encodings MUST stay order-sensitive
+        assert_eq!(
+            try_classify_whole_with_options(
+                "dup.yaml",
+                "a: 1\n\"a\": 2\n",
+                "\"a\": 2\na: 1\n",
+                opt_in,
+            )
+            .expect("yaml quoted dup"),
+            HunkAstKind::SemanticChange
+        );
+
+        // TOML duplicate dotted key with different whitespace MUST stay order-sensitive
+        assert_eq!(
+            try_classify_whole_with_options(
+                "dup.toml",
+                "a.b = 1\na . b = 2\n",
+                "a . b = 2\na.b = 1\n",
+                opt_in,
+            )
+            .expect("toml dotted dup"),
+            HunkAstKind::SemanticChange
+        );
+
+        // Deeply nested JSON (> MAX_UNORDERED_MAP_DEPTH) completes safely without stack overflow
+        let depth = 90usize;
+        let mut deep_before = String::new();
+        let mut deep_after = String::new();
+        for _ in 0..depth {
+            deep_before.push_str("{\"z\":1,\"a\":");
+            deep_after.push_str("{\"a\":");
+        }
+        deep_before.push('0');
+        deep_after.push('0');
+        for _ in 0..depth {
+            deep_before.push('}');
+            deep_after.push_str(",\"z\":1}");
+        }
+        deep_before.push('\n');
+        deep_after.push('\n');
+        let deep_kind =
+            try_classify_whole_with_options("deep.json", &deep_before, &deep_after, opt_in)
+                .expect("deep json must not overflow stack");
+        // Beyond MAX_UNORDERED_MAP_DEPTH falls back safely to ordered comparison (SemanticChange)
+        assert_eq!(deep_kind, HunkAstKind::SemanticChange);
+
+        // Editing a comment inside a reordered YAML mapping entry stays CommentOnly (sort order stable)
+        assert_eq!(
+            try_classify_whole_with_options(
+                "commented.yaml",
+                "b:\n  # old note\n  v: 2\na: 1\n",
+                "a: 1\nb:\n  # new note\n  v: 2\n",
+                opt_in,
+            )
+            .expect("yaml comment inside reordered entry"),
+            HunkAstKind::CommentOnly
+        );
+    }
+
+    #[test]
+    fn classifies_comment_only_hunks_accurately_across_languages() {
+        assert_cases(&[
+            (
+                "src/doc.rs",
+                "fn add(a: i32, b: i32) -> i32 {\n    a + b\n}\n",
+                "/// Adds two integers.\nfn add(a: i32, b: i32) -> i32 {\n    // compute sum\n    a + b\n}\n",
+                HunkAstKind::CommentOnly,
+            ),
+            (
+                "src/doc.ts",
+                "// old note\nexport const x = 1;\n",
+                "// updated note\nexport const x = 1;\n",
+                HunkAstKind::CommentOnly,
+            ),
+            (
+                "app/doc.py",
+                "# remove me\ndef f():\n    return 1\n",
+                "def f():\n    return 1\n",
+                HunkAstKind::CommentOnly,
+            ),
+            (
+                "src/Doc.cs",
+                "public class A { public int X => 1; }\n",
+                "/// <summary>Doc</summary>\npublic class A { public int X => 1; }\n",
+                HunkAstKind::CommentOnly,
+            ),
+            (
+                "pkg/doc.go",
+                "package p\nfunc F() int { return 1 }\n",
+                "package p\n// F returns one.\nfunc F() int { return 1 }\n",
+                HunkAstKind::CommentOnly,
+            ),
+            (
+                "cfg.yaml",
+                "port: 8080\n",
+                "# HTTP listen port\nport: 8080\n",
+                HunkAstKind::CommentOnly,
+            ),
+        ]);
+    }
+
+    #[test]
+    fn distinguishes_comment_reindent_mixed_edits_and_python_docstrings() {
+        // Re-indenting an unchanged comment is FormattingOnly (not CommentOnly)
+        assert_eq!(
+            try_classify_whole(
+                "src/indent.rs",
+                "fn f() {\n  // keep\n  let x = 1;\n}\n",
+                "fn f() {\n    // keep\n    let x = 1;\n}\n",
+            )
+            .expect("comment reindent"),
+            HunkAstKind::FormattingOnly
+        );
+
+        // Editing both a comment and code in the same hunk -> SemanticChange
+        assert_eq!(
+            try_classify_whole(
+                "src/both.rs",
+                "// old\nfn f() -> i32 { 1 }\n",
+                "// new\nfn f() -> i32 { 2 }\n",
+            )
+            .expect("comment plus code"),
+            HunkAstKind::SemanticChange
+        );
+
+        // Python runtime docstring change is a string expression, NOT a comment
+        assert_eq!(
+            try_classify_whole(
+                "app/docstring.py",
+                "def f():\n    \"\"\"Old.\"\"\"\n    return 1\n",
+                "def f():\n    \"\"\"New.\"\"\"\n    return 1\n",
+            )
+            .expect("python docstring"),
+            HunkAstKind::SemanticChange
+        );
+    }
+
+    #[test]
+    fn distinguishes_per_hunk_import_formatting_comment_and_logic_in_same_file() {
+        // Mixed 4-hunk file: ImportOnly + FormattingOnly + CommentOnly + SemanticChange
+        let before = "\
+use std::io;
+
+fn fmt_me(a: i32, b: i32) -> i32 {
+    helper((a * b) + 1)
+}
+
+fn doc_me() -> i32 {
+    42
+}
+
+fn logic(x: i32) -> i32 {
+    x + 1
+}
+";
+        let after = "\
+use std::fs;
+use std::io;
+
+fn fmt_me(a: i32, b: i32) -> i32 {
+    helper(a * b + 1)
+}
+
+/// Returns the answer.
+fn doc_me() -> i32 {
+    42
+}
+
+fn logic(x: i32) -> i32 {
+    x + 2
+}
+";
+        let registry = LanguageRegistry::shared_defaults().expect("shared defaults");
+        let before_p = registry
+            .parse_for_path(Path::new("src/four.rs"), before)
+            .unwrap()
+            .unwrap();
+        let after_p = registry
+            .parse_for_path(Path::new("src/four.rs"), after)
+            .unwrap()
+            .unwrap();
+        let hunks = [
+            HunkLineSpan::from_counts(1, 2, 1, 3),
+            HunkLineSpan::from_counts(3, 3, 4, 3),
+            HunkLineSpan::from_counts(7, 3, 8, 4),
+            HunkLineSpan::from_counts(11, 3, 13, 3),
+        ];
+        assert_eq!(
+            before_p.classify_hunks_against(&after_p, &hunks),
+            vec![
+                HunkAstKind::ImportOnly,
+                HunkAstKind::FormattingOnly,
+                HunkAstKind::CommentOnly,
+                HunkAstKind::SemanticChange,
+            ]
+        );
     }
 }
 

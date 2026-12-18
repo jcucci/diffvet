@@ -3,7 +3,7 @@
 use tree_sitter::Language;
 
 use crate::queries::QueryPack;
-use crate::support::{LanguageSupport, LanguageTier};
+use crate::support::{LanguageSemantics, LanguageSupport, LanguageTier};
 
 const HIGHLIGHTS_QUERY: &str = include_str!("../../queries/json/highlights.scm");
 const SYMBOLS_QUERY: &str = include_str!("../../queries/json/symbols.scm");
@@ -35,5 +35,12 @@ impl LanguageSupport for JsonLanguage {
 
     fn queries(&self) -> QueryPack {
         QueryPack::structured_data(HIGHLIGHTS_QUERY).with_symbols(SYMBOLS_QUERY)
+    }
+
+    fn semantics(&self) -> LanguageSemantics {
+        LanguageSemantics {
+            supports_unordered_keys: true,
+            ..LanguageSemantics::structured_data()
+        }
     }
 }

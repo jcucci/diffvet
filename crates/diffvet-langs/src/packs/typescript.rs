@@ -77,6 +77,11 @@ impl LanguageSupport for TypeScriptLanguage {
             noop_statement_kinds: &["empty_statement"],
             import_node_kinds: &["import_statement", "import_alias"],
             has_cfg_test_modules: false,
+            normalize_optional_braces: true,
+            normalize_optional_semicolons: true,
+            normalize_string_quotes: true,
+            normalize_redundant_parens: true,
+            ..LanguageSemantics::default()
         }
     }
 }

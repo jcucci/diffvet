@@ -8,9 +8,9 @@
 use std::path::{Path, PathBuf};
 
 use diffvet_langs::{
-    AstAnalysisOptions, FileAstAnalysis, FileHunkGrouping, GroupingDiffLine, GroupingHunkInput,
-    GroupingLineKind, HunkAstKind, HunkGroupingOptions, HunkLineSpan, LangError, LanguageRegistry,
-    TextSpan,
+    AstAnalysisOptions, DiffEquivalenceOptions, FileAstAnalysis, FileHunkGrouping,
+    GroupingDiffLine, GroupingHunkInput, GroupingLineKind, HunkAstKind, HunkGroupingOptions,
+    HunkLineSpan, LangError, LanguageRegistry, ParsedFile, TextSpan,
 };
 
 use crate::config::CompiledLanguageOverrides;
@@ -452,11 +452,19 @@ impl AstDiffSet {
     }
 }
 
+#[derive(Default)]
+struct BeforeSideAnalysis {
+    analysis: Option<FileAstAnalysis>,
+    hunk_ast_kinds: Vec<(HunkId, HunkAstKind)>,
+    hunk_grouping: FileHunkGrouping,
+}
+
 /// Reusable before/after Tree-sitter AST diff runner backed by a [`LanguageRegistry`].
 #[derive(Debug, Clone, Copy)]
 pub struct AstDiffRunner<'a> {
     registry: &'a LanguageRegistry,
     options: AstAnalysisOptions,
+    equivalence_options: DiffEquivalenceOptions,
     grouping_options: HunkGroupingOptions,
     language_overrides: Option<&'a CompiledLanguageOverrides>,
 }
@@ -468,6 +476,7 @@ impl<'a> AstDiffRunner<'a> {
         Self {
             registry,
             options: AstAnalysisOptions::default(),
+            equivalence_options: DiffEquivalenceOptions::default(),
             grouping_options: HunkGroupingOptions::default(),
             language_overrides: None,
         }
@@ -480,6 +489,9 @@ impl<'a> AstDiffRunner<'a> {
         Self {
             registry,
             options,
+            equivalence_options: DiffEquivalenceOptions {
+                ignore_structured_data_key_order: false,
+            },
             grouping_options: HunkGroupingOptions {
                 group_delimiter_hunks: true,
                 collapse_reindented_lines: true,
@@ -487,6 +499,17 @@ impl<'a> AstDiffRunner<'a> {
             },
             language_overrides: None,
         }
+    }
+
+    /// Overrides the [`DiffEquivalenceOptions`] controlling opt-in AST equivalence
+    /// normalizations (such as structured-data key-order equivalence).
+    #[must_use]
+    pub const fn with_equivalence_options(
+        mut self,
+        equivalence_options: DiffEquivalenceOptions,
+    ) -> Self {
+        self.equivalence_options = equivalence_options;
+        self
     }
 
     /// Overrides the [`HunkGroupingOptions`] controlling AST slider refinement, re-indented
@@ -564,77 +587,12 @@ impl<'a> AstDiffRunner<'a> {
             return Err(AstSkipReason::SyntaxErrors);
         }
 
-        let (before, hunk_ast_kinds, hunk_grouping) = if file.status == FileStatus::Added {
-            (None, Vec::new(), FileHunkGrouping::default())
+        let before_side = if file.status == FileStatus::Added {
+            BeforeSideAnalysis::default()
         } else if let Some(before_source) = file.before_content_utf8() {
-            let before_path = file.old_path.as_deref().unwrap_or(file.path.as_path());
-            let before_override = self
-                .language_overrides
-                .and_then(|overrides| overrides.resolve(before_path));
-            let before_parsed = match self.parse_side(before_path, before_override, before_source) {
-                Ok(parsed) => {
-                    if parsed.has_syntax_errors() {
-                        return Err(AstSkipReason::SyntaxErrors);
-                    }
-                    Some(parsed)
-                }
-                Err(AstSkipReason::UnsupportedLanguage) => {
-                    // Handles both renames from an unsupported extension and existing
-                    // extensionless scripts that newly gained a `#!` shebang on the after-side.
-                    match self.registry.parse_with_id_for_path(
-                        after_parsed.language_id(),
-                        before_path,
-                        before_source,
-                    ) {
-                        Ok(parsed) if !parsed.has_syntax_errors() => Some(parsed),
-                        _ => None,
-                    }
-                }
-                Err(reason) => return Err(reason),
-            };
-
-            if let Some(before_parsed) = before_parsed {
-                let hunk_spans: Vec<HunkLineSpan> = file
-                    .hunks
-                    .iter()
-                    .map(|hunk| {
-                        HunkLineSpan::from_counts(
-                            hunk.old_start,
-                            hunk.old_count,
-                            hunk.new_start,
-                            hunk.new_count,
-                        )
-                    })
-                    .collect();
-                let kinds = before_parsed.classify_hunks_against(&after_parsed, &hunk_spans);
-                let hunk_ast_kinds = file
-                    .hunks
-                    .iter()
-                    .zip(kinds)
-                    .map(|(hunk, kind)| (hunk.id.clone(), kind))
-                    .collect();
-
-                let hunk_grouping = compute_file_hunk_grouping(
-                    &before_parsed,
-                    &after_parsed,
-                    file,
-                    &hunk_spans,
-                    self.grouping_options,
-                );
-
-                // Before-trees do not need block fingerprints (duplicates are compared against
-                // after-tree blocks across the diff and modified files).
-                let before_analysis = before_parsed.analyze(AstAnalysisOptions {
-                    collect_fingerprints: false,
-                    ..self.options
-                });
-
-                (Some(before_analysis), hunk_ast_kinds, hunk_grouping)
-            } else {
-                (None, Vec::new(), FileHunkGrouping::default())
-            }
+            self.analyze_before_side(file, before_source, &after_parsed)?
         } else {
-            (None, Vec::new(), FileHunkGrouping::default())
+            BeforeSideAnalysis::default()
         };
 
         let language_id = after_parsed.language_id();
@@ -646,12 +604,106 @@ impl<'a> AstDiffRunner<'a> {
             path: file.path.clone(),
             status: file.status,
             language_id,
-            before,
+            before: before_side.analysis,
             after,
             hunks,
+            hunk_ast_kinds: before_side.hunk_ast_kinds,
+            hunk_grouping: before_side.hunk_grouping,
+        })
+    }
+
+    fn analyze_before_side(
+        &self,
+        file: &FileDiff,
+        before_source: &str,
+        after_parsed: &ParsedFile<'_>,
+    ) -> Result<BeforeSideAnalysis, AstSkipReason> {
+        let Some(before_parsed) =
+            self.parse_before_side(file, before_source, after_parsed.language_id())?
+        else {
+            return Ok(BeforeSideAnalysis::default());
+        };
+
+        let hunk_spans: Vec<HunkLineSpan> = file
+            .hunks
+            .iter()
+            .map(|hunk| {
+                HunkLineSpan::from_counts(
+                    hunk.old_start,
+                    hunk.old_count,
+                    hunk.new_start,
+                    hunk.new_count,
+                )
+            })
+            .collect();
+        let kinds = before_parsed.classify_hunks_against_with_options(
+            after_parsed,
+            &hunk_spans,
+            self.equivalence_options,
+        );
+        let hunk_ast_kinds = file
+            .hunks
+            .iter()
+            .zip(kinds)
+            .map(|(hunk, kind)| (hunk.id.clone(), kind))
+            .collect();
+
+        let hunk_grouping = compute_file_hunk_grouping(
+            &before_parsed,
+            after_parsed,
+            file,
+            &hunk_spans,
+            self.grouping_options,
+        );
+
+        // Before-trees do not need block fingerprints (duplicates are compared against
+        // after-tree blocks across the diff and modified files).
+        let before_analysis = before_parsed.analyze(AstAnalysisOptions {
+            collect_fingerprints: false,
+            ..self.options
+        });
+
+        Ok(BeforeSideAnalysis {
+            analysis: Some(before_analysis),
             hunk_ast_kinds,
             hunk_grouping,
         })
+    }
+
+    fn parse_before_side<'src>(
+        &self,
+        file: &FileDiff,
+        before_source: &'src str,
+        after_language_id: &str,
+    ) -> Result<Option<ParsedFile<'src>>, AstSkipReason>
+    where
+        'a: 'src,
+    {
+        let before_path = file.old_path.as_deref().unwrap_or(file.path.as_path());
+        let before_override = self
+            .language_overrides
+            .and_then(|overrides| overrides.resolve(before_path));
+        match self.parse_side(before_path, before_override, before_source) {
+            Ok(parsed) => {
+                if parsed.has_syntax_errors() {
+                    return Err(AstSkipReason::SyntaxErrors);
+                }
+                Ok(Some(parsed))
+            }
+            Err(AstSkipReason::UnsupportedLanguage) => {
+                // Handles both renames from an unsupported extension and existing
+                // extensionless scripts that newly gained a `#!` shebang on the after-side.
+                match self.registry.parse_with_id_for_path(
+                    after_language_id,
+                    before_path,
+                    before_source,
+                ) {
+                    Ok(parsed) if !parsed.has_syntax_errors() => Ok(Some(parsed)),
+                    _ => Ok(None),
+                }
+            }
+            Err(reason) => Err(reason),
+        }
     }
 
     fn parse_side<'src>(

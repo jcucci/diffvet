@@ -27,7 +27,7 @@ pub use custom_query::{
     CUSTOM_RULE_CAPTURE_NAME, CompiledCustomQuery, CustomQueryMatch,
     DEFAULT_CUSTOM_QUERY_MATCH_LIMIT, MAX_CUSTOM_QUERY_MATCHES_PER_FILE, compile_custom_query,
 };
-pub use diff::{HunkAstKind, HunkLineSpan};
+pub use diff::{DiffEquivalenceOptions, HunkAstKind, HunkLineSpan};
 pub use error::{LangError, Result};
 pub use grouping::{
     FileHunkGrouping, GroupingDiffLine, GroupingHunkInput, GroupingLineKind, HunkGroup,

@@ -46,6 +46,7 @@ impl LanguageSupport for BashLanguage {
             noop_statement_kinds: &[],
             import_node_kinds: &[],
             has_cfg_test_modules: false,
+            ..LanguageSemantics::default()
         }
     }
 }

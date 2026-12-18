@@ -49,6 +49,9 @@ impl LanguageSupport for PythonLanguage {
                 "future_import_statement",
             ],
             has_cfg_test_modules: false,
+            normalize_string_quotes: true,
+            normalize_redundant_parens: true,
+            ..LanguageSemantics::default()
         }
     }
 }

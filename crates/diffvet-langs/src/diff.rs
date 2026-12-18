@@ -1,10 +1,14 @@
-//! Language-agnostic before/after Tree-sitter AST equivalence and import-only classification.
+//! Language-agnostic before/after Tree-sitter AST equivalence, comment-only, and import-only
+//! hunk classification.
 //!
-//! Operates purely on parsed Tree-sitter trees and [`LanguageSemantics`] so every built-in
-//! and custom [`crate::LanguageSupport`] pack automatically gets formatting-only and
-//! import-only hunk classification without language-specific branches in downstream crates.
+//! Operates purely on parsed Tree-sitter trees, [`LanguageSemantics`], and
+//! [`DiffEquivalenceOptions`] so every built-in and custom [`crate::LanguageSupport`] pack
+//! automatically gets formatting-only, comment-only, and import-only hunk classification
+//! without language-specific branches in downstream crates.
 
 use std::borrow::Cow;
+use std::cmp::Ordering;
+use std::collections::HashSet;
 
 use tree_sitter::Node;
 
@@ -56,12 +60,24 @@ impl HunkLineSpan {
     }
 }
 
+/// Optional AST equivalence settings controlling opt-in canonicalizations during hunk
+/// classification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct DiffEquivalenceOptions {
+    /// When `true`, object/mapping/table key reordering is normalized as formatting-only in
+    /// structured-data languages declaring [`LanguageSemantics::supports_unordered_keys`]
+    /// (such as JSON, YAML, and TOML). Ordered arrays and sequences remain order-sensitive.
+    pub ignore_structured_data_key_order: bool,
+}
+
 /// Semantic AST classification of a diff hunk comparing before and after Tree-sitter parse trees.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HunkAstKind {
-    /// Zero semantic AST difference (only whitespace, indentation, line wrapping, or optional
-    /// trailing commas changed).
+    /// Zero semantic AST difference (whitespace, indentation, line wrapping, trailing commas,
+    /// or language-safe formatter transformations such as optional braces/semicolons/quotes/parens).
     FormattingOnly,
+    /// Only comments changed (plus optional formatting); non-comment AST is semantically identical.
+    CommentOnly,
     /// Only non-exported import/using/use declarations (plus optional formatting) changed.
     ImportOnly,
     /// Substantive semantic AST change.
@@ -76,6 +92,7 @@ struct CanonicalToken<'a> {
     kind: &'static str,
     text: Cow<'a, str>,
     is_import: bool,
+    is_comment: bool,
 }
 
 impl CanonicalToken<'_> {
@@ -83,6 +100,13 @@ impl CanonicalToken<'_> {
         self.ancestor_hash == other.ancestor_hash
             && self.kind == other.kind
             && self.text == other.text
+    }
+
+    fn semantic_cmp(&self, other: &Self) -> Ordering {
+        self.ancestor_hash
+            .cmp(&other.ancestor_hash)
+            .then_with(|| self.kind.cmp(other.kind))
+            .then_with(|| self.text.as_ref().cmp(other.text.as_ref()))
     }
 
     const fn overlaps_range(&self, start: u32, end: u32) -> bool {
@@ -97,21 +121,34 @@ impl CanonicalToken<'_> {
 struct IndexedTokens<'a> {
     tokens: Vec<CanonicalToken<'a>>,
     /// Running prefix maximum of `token.end_line`, enabling `O(log N)` lower-bound search
-    /// for line ranges while handling arbitrary multi-line leaf tokens.
+    /// for line ranges while handling arbitrary multi-line and reordered tokens.
     prefix_max_end_line: Vec<u32>,
+    /// Running suffix minimum of `token.start_line`, enabling `O(log N)` upper-bound search
+    /// even when unordered structured-data map entries are canonically sorted.
+    suffix_min_start_line: Vec<u32>,
 }
 
 impl<'a> IndexedTokens<'a> {
     fn from_tokens(tokens: Vec<CanonicalToken<'a>>) -> Self {
-        let mut prefix_max_end_line = Vec::with_capacity(tokens.len());
+        let len = tokens.len();
+        let mut prefix_max_end_line = Vec::with_capacity(len);
         let mut max_end = 0u32;
         for tok in &tokens {
             max_end = max_end.max(tok.end_line);
             prefix_max_end_line.push(max_end);
         }
+
+        let mut suffix_min_start_line = vec![u32::MAX; len];
+        let mut min_start = u32::MAX;
+        for idx in (0..len).rev() {
+            min_start = min_start.min(tokens[idx].start_line);
+            suffix_min_start_line[idx] = min_start;
+        }
+
         Self {
             tokens,
             prefix_max_end_line,
+            suffix_min_start_line,
         }
     }
 
@@ -125,14 +162,18 @@ impl<'a> IndexedTokens<'a> {
                 let first = self
                     .prefix_max_end_line
                     .partition_point(|&max_end| max_end < start);
-                let limit = self.tokens.partition_point(|tok| tok.start_line <= end);
+                let limit = self
+                    .suffix_min_start_line
+                    .partition_point(|&min_start| min_start <= end);
                 (first, limit.max(first))
             }
             None if anchor > 0 => {
                 let first = self
                     .prefix_max_end_line
                     .partition_point(|&max_end| max_end <= anchor);
-                let limit = self.tokens.partition_point(|tok| tok.start_line <= anchor);
+                let limit = self
+                    .suffix_min_start_line
+                    .partition_point(|&min_start| min_start <= anchor);
                 (first, limit.max(first))
             }
             None => (0, 0),
@@ -149,6 +190,10 @@ impl<'a> IndexedTokens<'a> {
 
 /// Classifies each hunk in `hunks` by comparing canonical AST token streams extracted once
 /// from `before_root` and `after_root`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Internal AST diff entrypoint receives before/after roots, sources, semantics, hunks, and options directly"
+)]
 #[must_use]
 pub(crate) fn classify_hunks(
     before_source: &str,
@@ -158,13 +203,15 @@ pub(crate) fn classify_hunks(
     after_root: Node<'_>,
     after_semantics: LanguageSemantics,
     hunks: &[HunkLineSpan],
+    options: DiffEquivalenceOptions,
 ) -> Vec<HunkAstKind> {
     if hunks.is_empty() {
         return Vec::new();
     }
 
-    let before_tokens = extract_canonical_tokens(before_root, before_source, before_semantics);
-    let after_tokens = extract_canonical_tokens(after_root, after_source, after_semantics);
+    let before_tokens =
+        extract_canonical_tokens(before_root, before_source, before_semantics, options);
+    let after_tokens = extract_canonical_tokens(after_root, after_source, after_semantics, options);
 
     // Whole-file fast path: if the entire before and after ASTs are semantically identical,
     // every hunk in the file is guaranteed formatting-only.
@@ -186,43 +233,42 @@ fn classify_single_hunk(
     after_tokens: &IndexedTokens<'_>,
     hunk: HunkLineSpan,
 ) -> HunkAstKind {
-    let mut before_iter = before_tokens.iter_for_side(hunk.old_lines, hunk.old_anchor);
-    let mut after_iter = after_tokens.iter_for_side(hunk.new_lines, hunk.new_anchor);
+    let before_side: Vec<&CanonicalToken<'_>> = before_tokens
+        .iter_for_side(hunk.old_lines, hunk.old_anchor)
+        .collect();
+    let after_side: Vec<&CanonicalToken<'_>> = after_tokens
+        .iter_for_side(hunk.new_lines, hunk.new_anchor)
+        .collect();
 
-    let all_equal = loop {
-        match (before_iter.next(), after_iter.next()) {
-            (Some(a), Some(b)) if a.semantic_eq(b) => {}
-            (None, None) => break true,
-            _ => break false,
-        }
-    };
-    if all_equal {
+    if before_side.len() == after_side.len()
+        && before_side
+            .iter()
+            .zip(after_side.iter())
+            .all(|(x, y)| x.semantic_eq(y))
+    {
         return HunkAstKind::FormattingOnly;
     }
 
-    let has_import_tokens = before_tokens
-        .iter_for_side(hunk.old_lines, hunk.old_anchor)
-        .any(|t| t.is_import)
-        || after_tokens
-            .iter_for_side(hunk.new_lines, hunk.new_anchor)
-            .any(|t| t.is_import);
-    if has_import_tokens {
-        let mut before_non_import = before_tokens
-            .iter_for_side(hunk.old_lines, hunk.old_anchor)
-            .filter(|t| !t.is_import);
-        let mut after_non_import = after_tokens
-            .iter_for_side(hunk.new_lines, hunk.new_anchor)
-            .filter(|t| !t.is_import);
-        let non_import_equal = loop {
-            match (before_non_import.next(), after_non_import.next()) {
-                (Some(a), Some(b)) if a.semantic_eq(b) => {}
-                (None, None) => break true,
-                _ => break false,
-            }
-        };
-        if non_import_equal {
-            return HunkAstKind::ImportOnly;
-        }
+    let has_comment_tokens =
+        before_side.iter().any(|t| t.is_comment) || after_side.iter().any(|t| t.is_comment);
+    if has_comment_tokens
+        && token_iters_semantic_eq(
+            before_side.iter().copied().filter(|t| !t.is_comment),
+            after_side.iter().copied().filter(|t| !t.is_comment),
+        )
+    {
+        return HunkAstKind::CommentOnly;
+    }
+
+    let has_import_tokens =
+        before_side.iter().any(|t| t.is_import) || after_side.iter().any(|t| t.is_import);
+    if has_import_tokens
+        && token_iters_semantic_eq(
+            before_side.iter().copied().filter(|t| !t.is_import),
+            after_side.iter().copied().filter(|t| !t.is_import),
+        )
+    {
+        return HunkAstKind::ImportOnly;
     }
 
     HunkAstKind::SemanticChange
@@ -230,6 +276,19 @@ fn classify_single_hunk(
 
 fn token_slices_semantic_eq(a: &[CanonicalToken<'_>], b: &[CanonicalToken<'_>]) -> bool {
     a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.semantic_eq(y))
+}
+
+fn token_iters_semantic_eq<'a>(
+    mut a: impl Iterator<Item = &'a CanonicalToken<'a>>,
+    mut b: impl Iterator<Item = &'a CanonicalToken<'a>>,
+) -> bool {
+    loop {
+        match (a.next(), b.next()) {
+            (Some(x), Some(y)) if x.semantic_eq(y) => {}
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
 }
 
 enum ExtractStep<'tree> {
@@ -247,15 +306,42 @@ enum ExtractStep<'tree> {
     },
 }
 
+/// Maximum nesting depth for recursive unordered-map key sorting before falling back to
+/// ordered iterative traversal, preventing call-stack overflow on pathologically nested inputs.
+const MAX_UNORDERED_MAP_DEPTH: usize = 64;
+
+#[derive(Clone, Copy)]
+struct ExtractContext<'a> {
+    source: &'a str,
+    semantics: LanguageSemantics,
+    options: DiffEquivalenceOptions,
+}
+
 fn extract_canonical_tokens<'a>(
     root: Node<'_>,
     source: &'a str,
     semantics: LanguageSemantics,
+    options: DiffEquivalenceOptions,
 ) -> Vec<CanonicalToken<'a>> {
+    let ctx = ExtractContext {
+        source,
+        semantics,
+        options,
+    };
     let mut tokens = Vec::new();
-    let mut ancestor_hashes: Vec<u128> = vec![FNV_OFFSET_BASIS];
-    let mut import_depth: usize = 0;
+    let mut ancestor_hashes = vec![FNV_OFFSET_BASIS];
+    extract_subtree_tokens(root, ctx, &mut ancestor_hashes, 0, 0, &mut tokens);
+    tokens
+}
 
+fn extract_subtree_tokens<'a>(
+    root: Node<'_>,
+    ctx: ExtractContext<'a>,
+    ancestor_hashes: &mut Vec<u128>,
+    mut import_depth: usize,
+    map_depth: usize,
+    tokens: &mut Vec<CanonicalToken<'a>>,
+) {
     let mut stack = vec![ExtractStep::Enter(root)];
     while let Some(step) = stack.pop() {
         match step {
@@ -277,7 +363,7 @@ fn extract_canonical_tokens<'a>(
                 end_line,
                 kind,
             } => {
-                let raw = source.get(start_byte..end_byte).unwrap_or("");
+                let raw = ctx.source.get(start_byte..end_byte).unwrap_or("");
                 let ancestor_hash = *ancestor_hashes.last().unwrap_or(&FNV_OFFSET_BASIS);
                 tokens.push(CanonicalToken {
                     start_line,
@@ -286,86 +372,867 @@ fn extract_canonical_tokens<'a>(
                     kind,
                     text: Cow::Borrowed(raw),
                     is_import: import_depth > 0,
+                    is_comment: false,
                 });
             }
-            ExtractStep::Enter(node) => {
-                let kind = node.kind();
+            ExtractStep::Enter(node) => enter_ast_node(
+                node,
+                ctx,
+                &mut stack,
+                ancestor_hashes,
+                &mut import_depth,
+                map_depth,
+                tokens,
+            ),
+        }
+    }
+}
 
-                // Skip line-continuation layout markers (e.g., Python `\` line continuations).
-                if kind == "line_continuation" {
-                    continue;
-                }
+fn enter_ast_node<'tree, 'a>(
+    node: Node<'tree>,
+    ctx: ExtractContext<'a>,
+    stack: &mut Vec<ExtractStep<'tree>>,
+    ancestor_hashes: &mut Vec<u128>,
+    import_depth: &mut usize,
+    map_depth: usize,
+    tokens: &mut Vec<CanonicalToken<'a>>,
+) {
+    let kind = node.kind();
+    if kind == "line_continuation" {
+        return;
+    }
 
-                // Treat every comment node as a single normalized leaf so re-indentation is
-                // formatting-only while adding, removing, or editing comments stays semantic.
-                if is_comment_node(node) {
-                    let raw = source.get(node.start_byte()..node.end_byte()).unwrap_or("");
-                    let normalized = normalize_comment_text(raw);
-                    let span = TextSpan::from_node_in_source(node, source);
-                    let ancestor_hash = *ancestor_hashes.last().unwrap_or(&FNV_OFFSET_BASIS);
-                    tokens.push(CanonicalToken {
-                        start_line: span.start_line,
-                        end_line: span.end_line,
-                        ancestor_hash,
-                        kind: "comment",
-                        text: normalized,
-                        is_import: false,
-                    });
-                    continue;
-                }
+    let ancestor_hash = *ancestor_hashes.last().unwrap_or(&FNV_OFFSET_BASIS);
+    if try_emit_atomic_node(node, ctx, ancestor_hash, *import_depth > 0, tokens) {
+        return;
+    }
 
-                let child_count = node.child_count();
-                if child_count == 0 {
-                    let raw = source.get(node.start_byte()..node.end_byte()).unwrap_or("");
+    if try_unwrap_transparent_container(node, ctx.semantics, stack) {
+        return;
+    }
 
-                    // Skip pure-whitespace unnamed layout tokens emitted by external scanners
-                    // (e.g., implicit newlines/terminators). Structural nesting changes (such as
-                    // Python block indentation changes) are already captured by `ancestor_hash`.
-                    if !node.is_named() && raw.trim().is_empty() {
-                        continue;
-                    }
+    if ctx.options.ignore_structured_data_key_order
+        && ctx.semantics.supports_unordered_keys
+        && map_depth < MAX_UNORDERED_MAP_DEPTH
+    {
+        if let Some(spec) = unordered_map_spec(node, ctx.source) {
+            extract_unordered_map_node(
+                node,
+                ctx,
+                ancestor_hashes,
+                *import_depth,
+                map_depth,
+                spec,
+                tokens,
+            );
+            return;
+        }
+    }
 
-                    // Normalize optional formatting-only trailing commas in non-tuple containers
-                    // (e.g., `foo(a, b)` reformatted to `foo(\n  a,\n  b,\n)`).
-                    if !node.is_named() && raw == "," && is_optional_trailing_comma(node) {
-                        continue;
-                    }
+    let child_count = node.child_count();
+    if child_count == 0 {
+        emit_leaf_token(node, ctx, ancestor_hash, *import_depth > 0, tokens);
+        return;
+    }
 
-                    let span = TextSpan::from_node_in_source(node, source);
-                    let ancestor_hash = *ancestor_hashes.last().unwrap_or(&FNV_OFFSET_BASIS);
-                    tokens.push(CanonicalToken {
-                        start_line: span.start_line,
-                        end_line: span.end_line,
-                        ancestor_hash,
-                        kind,
-                        text: Cow::Borrowed(raw),
-                        is_import: import_depth > 0,
-                    });
-                    continue;
-                }
+    let entered_import = is_plain_import_node(node, ctx.semantics);
+    if entered_import {
+        *import_depth = import_depth.saturating_add(1);
+    }
 
-                let entered_import = is_plain_import_node(node, semantics);
-                if entered_import {
-                    import_depth = import_depth.saturating_add(1);
-                }
+    let pushed_ancestor = node.is_named();
+    if pushed_ancestor {
+        ancestor_hashes.push(extend_hash(ancestor_hash, kind));
+    }
 
-                let pushed_ancestor = node.is_named();
-                if pushed_ancestor {
-                    let parent_hash = *ancestor_hashes.last().unwrap_or(&FNV_OFFSET_BASIS);
-                    ancestor_hashes.push(extend_hash(parent_hash, kind));
-                }
+    stack.push(ExtractStep::Exit {
+        popped_ancestor: pushed_ancestor,
+        exited_import: entered_import,
+    });
 
-                stack.push(ExtractStep::Exit {
-                    popped_ancestor: pushed_ancestor,
-                    exited_import: entered_import,
-                });
+    push_children_with_gaps(stack, node, ctx.source, kind, child_count);
+}
 
-                push_children_with_gaps(&mut stack, node, source, kind, child_count);
+fn try_unwrap_transparent_container<'tree>(
+    node: Node<'tree>,
+    semantics: LanguageSemantics,
+    stack: &mut Vec<ExtractStep<'tree>>,
+) -> bool {
+    if semantics.normalize_optional_braces && is_unwrappable_single_stmt_block(node) {
+        push_children_skipping_outer_delimiters(stack, node, "{", "}");
+        return true;
+    }
+    if semantics.normalize_redundant_parens && is_unwrappable_parens(node) {
+        push_children_skipping_outer_delimiters(stack, node, "(", ")");
+        return true;
+    }
+    false
+}
+
+/// Emits a single canonical token for comment nodes and quote-normalized plain string literals.
+/// Returns `true` when `node` was fully handled and should not be descended into.
+fn try_emit_atomic_node<'a>(
+    node: Node<'_>,
+    ctx: ExtractContext<'a>,
+    ancestor_hash: u128,
+    is_import: bool,
+    tokens: &mut Vec<CanonicalToken<'a>>,
+) -> bool {
+    if is_comment_node(node) {
+        let raw = ctx
+            .source
+            .get(node.start_byte()..node.end_byte())
+            .unwrap_or("");
+        let span = TextSpan::from_node_in_source(node, ctx.source);
+        tokens.push(CanonicalToken {
+            start_line: span.start_line,
+            end_line: span.end_line,
+            ancestor_hash,
+            kind: "comment",
+            text: normalize_comment_text(raw),
+            is_import: false,
+            is_comment: true,
+        });
+        return true;
+    }
+
+    if ctx.semantics.normalize_string_quotes {
+        if let Some(normalized) = try_normalize_string_node(node, ctx.source) {
+            let span = TextSpan::from_node_in_source(node, ctx.source);
+            tokens.push(CanonicalToken {
+                start_line: span.start_line,
+                end_line: span.end_line,
+                ancestor_hash,
+                kind: node.kind(),
+                text: normalized,
+                is_import,
+                is_comment: false,
+            });
+            return true;
+        }
+    }
+
+    false
+}
+
+/// Emits a canonical token for a leaf AST node, skipping pure-whitespace layout tokens, optional
+/// trailing commas, and (when enabled by `semantics`) optional statement-terminating semicolons.
+fn emit_leaf_token<'a>(
+    node: Node<'_>,
+    ctx: ExtractContext<'a>,
+    ancestor_hash: u128,
+    is_import: bool,
+    tokens: &mut Vec<CanonicalToken<'a>>,
+) {
+    let raw = ctx
+        .source
+        .get(node.start_byte()..node.end_byte())
+        .unwrap_or("");
+
+    // Skip pure-whitespace unnamed layout tokens emitted by external scanners (e.g., implicit
+    // newlines/terminators). Structural nesting changes are already captured by `ancestor_hash`.
+    if !node.is_named() && raw.trim().is_empty() {
+        return;
+    }
+
+    // Normalize optional formatting-only trailing commas in non-tuple containers.
+    if !node.is_named() && raw == "," && is_optional_trailing_comma(node) {
+        return;
+    }
+
+    // Normalize optional statement-terminating semicolons (e.g., JS/TS Prettier `semi: false`)
+    // without affecting `empty_statement` or `for`-header separators.
+    if ctx.semantics.normalize_optional_semicolons
+        && !node.is_named()
+        && raw == ";"
+        && is_optional_statement_semicolon(node)
+    {
+        return;
+    }
+
+    let span = TextSpan::from_node_in_source(node, ctx.source);
+    tokens.push(CanonicalToken {
+        start_line: span.start_line,
+        end_line: span.end_line,
+        ancestor_hash,
+        kind: node.kind(),
+        text: Cow::Borrowed(raw),
+        is_import,
+        is_comment: false,
+    });
+}
+
+/// Pushes a composite node's children onto `stack` in reverse traversal order, omitting its
+/// leading `open` and trailing `close` unnamed delimiter tokens.
+fn push_children_skipping_outer_delimiters<'tree>(
+    stack: &mut Vec<ExtractStep<'tree>>,
+    node: Node<'tree>,
+    open: &str,
+    close: &str,
+) {
+    let count = u32::try_from(node.child_count()).unwrap_or(u32::MAX);
+    if count == 0 {
+        return;
+    }
+    let last_idx = count - 1;
+    let mut children = Vec::with_capacity(node.child_count());
+    for idx in 0..count {
+        let Some(child) = node.child(idx) else {
+            continue;
+        };
+        if idx == 0 && !child.is_named() && child.kind() == open {
+            continue;
+        }
+        if idx == last_idx && !child.is_named() && child.kind() == close {
+            continue;
+        }
+        children.push(ExtractStep::Enter(child));
+    }
+    for step in children.into_iter().rev() {
+        stack.push(step);
+    }
+}
+
+/// Returns the single named non-comment child of `node` when `node` is wrapped by unnamed
+/// `open` and `close` delimiter tokens and contains no other non-comment children.
+fn single_delimited_named_child<'tree>(
+    node: Node<'tree>,
+    open: &str,
+    close: &str,
+) -> Option<Node<'tree>> {
+    let count = u32::try_from(node.child_count()).unwrap_or(0);
+    if count < 3 {
+        return None;
+    }
+    let first_matches = node
+        .child(0)
+        .is_some_and(|c| !c.is_named() && c.kind() == open);
+    let last_matches = node
+        .child(count - 1)
+        .is_some_and(|c| !c.is_named() && c.kind() == close);
+    if !first_matches || !last_matches {
+        return None;
+    }
+
+    let mut single: Option<Node<'tree>> = None;
+    for idx in 1..(count - 1) {
+        let Some(child) = node.child(idx) else {
+            continue;
+        };
+        if child.is_extra() || is_comment_node(child) {
+            continue;
+        }
+        if !child.is_named() || single.is_some() {
+            return None;
+        }
+        single = Some(child);
+    }
+    single
+}
+
+/// Returns `true` when `node` is a single-statement `{ stmt }` control-flow block whose braces
+/// can be safely unwrapped without changing scoping or dangling-else semantics.
+fn is_unwrappable_single_stmt_block(node: Node<'_>) -> bool {
+    if !matches!(node.kind(), "block" | "statement_block") {
+        return false;
+    }
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    if !is_optional_brace_parent(parent.kind()) {
+        return false;
+    }
+    let Some(stmt) = single_delimited_named_child(node, "{", "}") else {
+        return false;
+    };
+
+    // Never unwrap declarations or nested blocks where `{ ... }` creates lexical scope or
+    // changes statement grammar (e.g., `let`/`const`/`using var` declarations, empty `;`).
+    if matches!(
+        stmt.kind(),
+        "block"
+            | "statement_block"
+            | "empty_statement"
+            | "lexical_declaration"
+            | "variable_declaration"
+            | "local_declaration_statement"
+            | "local_function_statement"
+            | "function_declaration"
+            | "class_declaration"
+            | "labeled_statement"
+    ) {
+        return false;
+    }
+
+    // Dangling-else guard: never unwrap `if (a) { if (b) x(); } else y();` where the braces
+    // bind `else` to the outer `if` rather than the inner `if`.
+    !(stmt.kind() == "if_statement"
+        && parent.kind() == "if_statement"
+        && if_has_else_branch(parent)
+        && !is_else_branch_child(parent, node))
+}
+
+fn is_optional_brace_parent(kind: &str) -> bool {
+    matches!(
+        kind,
+        "if_statement"
+            | "else_clause"
+            | "for_statement"
+            | "for_in_statement"
+            | "foreach_statement"
+            | "for_each_statement"
+            | "while_statement"
+            | "do_statement"
+            | "with_statement"
+            | "fixed_statement"
+            | "lock_statement"
+            | "using_statement"
+    )
+}
+
+fn if_has_else_branch(if_node: Node<'_>) -> bool {
+    if if_node.child_by_field_name("alternative").is_some() {
+        return true;
+    }
+    let count = u32::try_from(if_node.child_count()).unwrap_or(0);
+    for idx in 0..count {
+        if let Some(child) = if_node.child(idx) {
+            if child.kind() == "else_clause" || (!child.is_named() && child.kind() == "else") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_else_branch_child(if_node: Node<'_>, child: Node<'_>) -> bool {
+    if if_node
+        .child_by_field_name("alternative")
+        .is_some_and(|alt| alt.id() == child.id())
+    {
+        return true;
+    }
+    let mut prev = child.prev_sibling();
+    while let Some(sib) = prev {
+        if sib.is_extra() || is_comment_node(sib) {
+            prev = sib.prev_sibling();
+            continue;
+        }
+        return !sib.is_named() && sib.kind() == "else";
+    }
+    false
+}
+
+/// Returns `true` when `node` is a `parenthesized_expression` wrapping a single inner expression
+/// whose parentheses do not change call/tuple/sequence semantics.
+///
+/// Operator precedence and associativity remain preserved automatically because Tree-sitter
+/// encodes them in the nesting of surrounding expression nodes (`ancestor_hash`).
+fn is_unwrappable_parens(node: Node<'_>) -> bool {
+    if node.kind() != "parenthesized_expression" {
+        return false;
+    }
+    let Some(inner_expr) = single_delimited_named_child(node, "(", ")") else {
+        return false;
+    };
+
+    // Never unwrap comma/sequence or tuple expressions (e.g. `foo((a, b))` vs `foo(a, b)`).
+    if matches!(
+        inner_expr.kind(),
+        "sequence_expression" | "comma_expression" | "tuple" | "tuple_expression"
+    ) {
+        return false;
+    }
+
+    // Never unwrap callee parens in call/invocation/new expressions:
+    // - Rust `(self.cb)(arg)` invokes a field closure vs `self.cb(arg)` calling a method.
+    // - Go `(*T)(x)` is a type conversion requiring parentheses around `*T`.
+    // - JS/TS `new (a())()` differs from `new a()()`.
+    if let Some(parent) = node.parent() {
+        if matches!(
+            parent.kind(),
+            "call_expression" | "invocation_expression" | "new_expression"
+        ) && is_call_callee(parent, node)
+        {
+            return false;
+        }
+    }
+
+    true
+}
+
+fn is_call_callee(call_node: Node<'_>, candidate: Node<'_>) -> bool {
+    if call_node
+        .child_by_field_name("function")
+        .is_some_and(|f| f.id() == candidate.id())
+        || call_node
+            .child_by_field_name("constructor")
+            .is_some_and(|c| c.id() == candidate.id())
+    {
+        return true;
+    }
+    let count = u32::try_from(call_node.child_count()).unwrap_or(0);
+    for idx in 0..count {
+        if let Some(child) = call_node.child(idx) {
+            if child.is_named() && !child.is_extra() && !is_comment_node(child) {
+                return child.id() == candidate.id();
+            }
+        }
+    }
+    false
+}
+
+/// Returns `true` when `node` is an optional statement-terminating `;` token (e.g., JS/TS
+/// Prettier `semi: true` <-> `semi: false`), excluding empty statements and `for` separators.
+fn is_optional_statement_semicolon(node: Node<'_>) -> bool {
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+
+    if matches!(parent.kind(), "empty_statement" | "for_statement") {
+        return false;
+    }
+
+    // Inside TypeScript `object_type` / `interface_body` / `class_body`, `;` separates
+    // member signatures/fields and is optional when newline-separated.
+    if matches!(
+        parent.kind(),
+        "object_type" | "interface_body" | "class_body"
+    ) {
+        return has_preceding_named_sibling(node);
+    }
+
+    // Outside `object_type`, only trailing statement-terminating semicolons are optional.
+    let mut next = node.next_sibling();
+    while let Some(sib) = next {
+        if sib.is_extra() || is_comment_node(sib) {
+            next = sib.next_sibling();
+            continue;
+        }
+        return false;
+    }
+
+    has_preceding_named_sibling(node)
+}
+
+fn has_preceding_named_sibling(node: Node<'_>) -> bool {
+    let mut prev = node.prev_sibling();
+    while let Some(sib) = prev {
+        if sib.is_named() && !sib.is_extra() && !is_comment_node(sib) {
+            return true;
+        }
+        prev = sib.prev_sibling();
+    }
+    false
+}
+
+/// Attempts to canonicalize a plain single- or double-quoted string literal node into an
+/// equivalent quote-neutral string value.
+///
+/// Returns `None` for interpolated strings, template strings, raw/prefixed strings, triple-quoted
+/// strings, or any node whose quote style carries semantic meaning.
+fn try_normalize_string_node<'a>(node: Node<'_>, source: &'a str) -> Option<Cow<'a, str>> {
+    let kind = node.kind();
+    let html_verbatim = match kind {
+        "string" | "string_value" => false,
+        "quoted_attribute_value" => true,
+        _ => return None,
+    };
+
+    // Never normalize strings that contain interpolation/substitution AST children.
+    let count = u32::try_from(node.child_count()).unwrap_or(0);
+    for idx in 0..count {
+        if let Some(child) = node.child(idx) {
+            if matches!(
+                child.kind(),
+                "interpolation" | "template_substitution" | "expansion" | "command_substitution"
+            ) {
+                return None;
             }
         }
     }
 
-    tokens
+    let raw = source.get(node.start_byte()..node.end_byte())?;
+    if raw.len() < 2 {
+        return None;
+    }
+
+    // Reject triple-quoted strings (e.g., Python `'''...'''` / `"""..."""`) so multiline
+    // docstrings and block literals keep exact delimiter identity.
+    if raw.starts_with("'''") || raw.starts_with("\"\"\"") {
+        return None;
+    }
+
+    let bytes = raw.as_bytes();
+    let first = bytes[0];
+    let last = bytes[bytes.len() - 1];
+    if !((first == b'\'' && last == b'\'') || (first == b'"' && last == b'"')) {
+        // Also rejects any prefixed string literals such as Python `r'...'`, `f'...'`, `b'...'`.
+        return None;
+    }
+
+    let inner = &raw[1..raw.len() - 1];
+    if html_verbatim {
+        return Some(Cow::Borrowed(inner));
+    }
+
+    Some(canonicalize_c_style_string_inner(inner))
+}
+
+/// Canonicalizes quote-specific escapes (`\'` -> `'`, `\"` -> `"`) inside a plain single- or
+/// double-quoted string while preserving all other escape sequences (`\n`, `\t`, `\\`, `\u...`)
+/// verbatim.
+fn canonicalize_c_style_string_inner(inner: &str) -> Cow<'_, str> {
+    if !inner.contains('\\') {
+        return Cow::Borrowed(inner);
+    }
+
+    let mut out = String::with_capacity(inner.len());
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            match chars.next() {
+                Some('\'') => out.push('\''),
+                Some('"') => out.push('"'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    Cow::Owned(out)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct UnorderedMapSpec {
+    entry_kind: &'static str,
+    secondary_entry_kind: Option<&'static str>,
+    skip_comma_separators: bool,
+    reject_yaml_merge_key: bool,
+    toml_dotted_keys: bool,
+}
+
+fn unordered_map_spec(node: Node<'_>, source: &str) -> Option<UnorderedMapSpec> {
+    let spec = match node.kind() {
+        "object" => UnorderedMapSpec {
+            entry_kind: "pair",
+            secondary_entry_kind: None,
+            skip_comma_separators: true,
+            reject_yaml_merge_key: false,
+            toml_dotted_keys: false,
+        },
+        "inline_table" => UnorderedMapSpec {
+            entry_kind: "pair",
+            secondary_entry_kind: None,
+            skip_comma_separators: true,
+            reject_yaml_merge_key: false,
+            toml_dotted_keys: true,
+        },
+        "block_mapping" => UnorderedMapSpec {
+            entry_kind: "block_mapping_pair",
+            secondary_entry_kind: None,
+            skip_comma_separators: false,
+            reject_yaml_merge_key: true,
+            toml_dotted_keys: false,
+        },
+        "flow_mapping" => UnorderedMapSpec {
+            entry_kind: "flow_pair",
+            secondary_entry_kind: None,
+            skip_comma_separators: true,
+            reject_yaml_merge_key: true,
+            toml_dotted_keys: false,
+        },
+        "table" | "table_array_element" => UnorderedMapSpec {
+            entry_kind: "pair",
+            secondary_entry_kind: None,
+            skip_comma_separators: false,
+            reject_yaml_merge_key: false,
+            toml_dotted_keys: true,
+        },
+        "document" => {
+            // TOML root documents can reorder top-level pairs among themselves and top-level
+            // `[table]` sections among themselves, provided no ordered `[[table_array_element]]`
+            // sections are present (array-of-tables order is semantically significant).
+            let count = u32::try_from(node.child_count()).unwrap_or(0);
+            let mut has_table_array = false;
+            let mut has_toml_entries = false;
+            for idx in 0..count {
+                if let Some(child) = node.child(idx) {
+                    match child.kind() {
+                        "table_array_element" => has_table_array = true,
+                        "pair" | "table" => has_toml_entries = true,
+                        _ => {}
+                    }
+                }
+            }
+            if !has_toml_entries {
+                return None;
+            }
+            UnorderedMapSpec {
+                entry_kind: "pair",
+                secondary_entry_kind: (!has_table_array).then_some("table"),
+                skip_comma_separators: false,
+                reject_yaml_merge_key: false,
+                toml_dotted_keys: true,
+            }
+        }
+        _ => return None,
+    };
+
+    // Never reorder a map container that has duplicate keys or a YAML merge key (`<<`), where
+    // source ordering determines override precedence.
+    if !map_keys_are_safely_reorderable(node, source, spec) {
+        return None;
+    }
+
+    Some(spec)
+}
+
+fn map_keys_are_safely_reorderable(node: Node<'_>, source: &str, spec: UnorderedMapSpec) -> bool {
+    let count = u32::try_from(node.child_count()).unwrap_or(0);
+    let mut primary_keys: HashSet<String> = HashSet::new();
+    let mut secondary_keys: HashSet<String> = HashSet::new();
+
+    for idx in 0..count {
+        let Some(child) = node.child(idx) else {
+            continue;
+        };
+        let is_primary = child.kind() == spec.entry_kind;
+        let is_secondary = spec.secondary_entry_kind.is_some_and(|k| child.kind() == k);
+        if !is_primary && !is_secondary {
+            continue;
+        }
+        let Some(raw_key) = extract_map_entry_raw_key(child, source) else {
+            return false;
+        };
+        if spec.reject_yaml_merge_key && raw_key == "<<" {
+            return false;
+        }
+        let canonical_key = canonicalize_map_key_for_uniqueness(
+            raw_key,
+            spec.toml_dotted_keys,
+            spec.reject_yaml_merge_key,
+        );
+        let target_set = if is_primary {
+            &mut primary_keys
+        } else {
+            &mut secondary_keys
+        };
+        if !target_set.insert(canonical_key) {
+            return false;
+        }
+    }
+
+    primary_keys.len() > 1 || secondary_keys.len() > 1
+}
+
+fn extract_map_entry_raw_key<'a>(entry: Node<'_>, source: &'a str) -> Option<&'a str> {
+    let key_node = entry.child_by_field_name("key").or_else(|| {
+        let count = u32::try_from(entry.child_count()).unwrap_or(0);
+        (0..count)
+            .filter_map(|i| entry.child(i))
+            .find(|c| c.is_named() && !c.is_extra() && !is_comment_node(*c))
+    })?;
+    let trimmed = source
+        .get(key_node.start_byte()..key_node.end_byte())?
+        .trim();
+    (!trimmed.is_empty()).then_some(trimmed)
+}
+
+/// Normalizes a map/table key for duplicate-key detection so equivalent encodings (such as YAML
+/// `a` vs `"a"` / `'a'`, or TOML `a.b` vs `a . b` / `"a"."b"`) collide reliably in the
+/// uniqueness set instead of masking last-key-wins semantics.
+fn canonicalize_map_key_for_uniqueness(
+    raw: &str,
+    toml_dotted_keys: bool,
+    yaml_single_quote_escape: bool,
+) -> String {
+    if !toml_dotted_keys {
+        return unquote_map_key_segment(raw, yaml_single_quote_escape);
+    }
+
+    let mut segments = Vec::new();
+    let mut seg_start = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut escaped = false;
+    let bytes = raw.as_bytes();
+
+    for (idx, &byte) in bytes.iter().enumerate() {
+        if let Some(q) = quote {
+            if escaped {
+                escaped = false;
+                continue;
+            }
+            if q == b'"' && byte == b'\\' {
+                escaped = true;
+            } else if byte == q {
+                quote = None;
+            }
+            continue;
+        }
+        match byte {
+            b'"' | b'\'' => quote = Some(byte),
+            b'.' => {
+                segments.push(unquote_map_key_segment(&raw[seg_start..idx], false));
+                seg_start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    segments.push(unquote_map_key_segment(&raw[seg_start..], false));
+    segments.join("\0")
+}
+
+fn unquote_map_key_segment(segment: &str, yaml_single_quote_escape: bool) -> String {
+    let trimmed = segment.trim();
+    let bytes = trimmed.as_bytes();
+    if bytes.len() >= 2 && bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"' {
+        return canonicalize_c_style_string_inner(&trimmed[1..trimmed.len() - 1]).into_owned();
+    }
+    if bytes.len() >= 2 && bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\'' {
+        let inner = &trimmed[1..trimmed.len() - 1];
+        if yaml_single_quote_escape {
+            return inner.replace("''", "'");
+        }
+        return inner.to_owned();
+    }
+    trimmed.to_owned()
+}
+
+fn extract_sorted_map_entries<'a>(
+    node: Node<'_>,
+    ctx: ExtractContext<'a>,
+    ancestor_hashes: &mut Vec<u128>,
+    import_depth: usize,
+    next_map_depth: usize,
+    entry_kind: &'static str,
+) -> Vec<Vec<CanonicalToken<'a>>> {
+    let count = u32::try_from(node.child_count()).unwrap_or(0);
+    let mut entries = Vec::new();
+    for idx in 0..count {
+        let Some(child) = node.child(idx) else {
+            continue;
+        };
+        if child.kind() == entry_kind {
+            let mut entry_tokens = Vec::new();
+            extract_subtree_tokens(
+                child,
+                ctx,
+                ancestor_hashes,
+                import_depth,
+                next_map_depth,
+                &mut entry_tokens,
+            );
+            entries.push(entry_tokens);
+        }
+    }
+    entries.sort_by(|a, b| cmp_token_slices_semantic(a, b));
+    entries
+}
+
+fn extract_unordered_map_node<'a>(
+    node: Node<'_>,
+    ctx: ExtractContext<'a>,
+    ancestor_hashes: &mut Vec<u128>,
+    import_depth: usize,
+    map_depth: usize,
+    spec: UnorderedMapSpec,
+    tokens: &mut Vec<CanonicalToken<'a>>,
+) {
+    let pushed_ancestor = node.is_named();
+    if pushed_ancestor {
+        let parent_hash = *ancestor_hashes.last().unwrap_or(&FNV_OFFSET_BASIS);
+        ancestor_hashes.push(extend_hash(parent_hash, node.kind()));
+    }
+
+    let next_map_depth = map_depth.saturating_add(1);
+    let mut primary_iter = extract_sorted_map_entries(
+        node,
+        ctx,
+        ancestor_hashes,
+        import_depth,
+        next_map_depth,
+        spec.entry_kind,
+    )
+    .into_iter();
+    let mut secondary_iter = spec
+        .secondary_entry_kind
+        .map(|kind| {
+            extract_sorted_map_entries(
+                node,
+                ctx,
+                ancestor_hashes,
+                import_depth,
+                next_map_depth,
+                kind,
+            )
+        })
+        .unwrap_or_default()
+        .into_iter();
+
+    let count = u32::try_from(node.child_count()).unwrap_or(0);
+    for idx in 0..count {
+        let Some(child) = node.child(idx) else {
+            continue;
+        };
+        if spec.skip_comma_separators && !child.is_named() && child.kind() == "," {
+            continue;
+        }
+        if child.kind() == spec.entry_kind {
+            if let Some(mut entry_tokens) = primary_iter.next() {
+                tokens.append(&mut entry_tokens);
+            }
+        } else if spec.secondary_entry_kind.is_some_and(|k| child.kind() == k) {
+            if let Some(mut entry_tokens) = secondary_iter.next() {
+                tokens.append(&mut entry_tokens);
+            }
+        } else {
+            extract_subtree_tokens(
+                child,
+                ctx,
+                ancestor_hashes,
+                import_depth,
+                next_map_depth,
+                tokens,
+            );
+        }
+    }
+
+    if pushed_ancestor {
+        let _ = ancestor_hashes.pop();
+    }
+}
+
+fn cmp_token_slices_semantic(a: &[CanonicalToken<'_>], b: &[CanonicalToken<'_>]) -> Ordering {
+    // Compare non-comment tokens first so comment-only edits inside an entry cannot alter
+    // canonical entry ordering and misclassify a CommentOnly hunk as SemanticChange.
+    let mut a_code = a.iter().filter(|t| !t.is_comment);
+    let mut b_code = b.iter().filter(|t| !t.is_comment);
+    loop {
+        match (a_code.next(), b_code.next()) {
+            (Some(x), Some(y)) => {
+                let ord = x.semantic_cmp(y);
+                if ord != Ordering::Equal {
+                    return ord;
+                }
+            }
+            (Some(_), None) => return Ordering::Greater,
+            (None, Some(_)) => return Ordering::Less,
+            (None, None) => break,
+        }
+    }
+
+    for (x, y) in a.iter().zip(b.iter()) {
+        let ord = x.semantic_cmp(y);
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
 }
 
 /// Pushes a composite node's children onto `stack` in reverse traversal order, interleaving
@@ -549,16 +1416,7 @@ fn is_optional_trailing_comma(node: Node<'_>) -> bool {
     }
 
     // Must have at least one preceding named sibling (avoid empty `,)` syntax oddities).
-    let mut has_prev_named = false;
-    let mut prev = node.prev_sibling();
-    while let Some(sib) = prev {
-        if sib.is_named() && !sib.is_extra() && !is_comment_node(sib) {
-            has_prev_named = true;
-            break;
-        }
-        prev = sib.prev_sibling();
-    }
-    if !has_prev_named {
+    if !has_preceding_named_sibling(node) {
         return false;
     }
 
@@ -578,7 +1436,13 @@ fn is_optional_trailing_comma(node: Node<'_>) -> bool {
 fn is_comment_node(node: Node<'_>) -> bool {
     matches!(
         node.kind(),
-        "comment" | "line_comment" | "block_comment" | "doc_comment" | "marginalia" | "js_comment"
+        "comment"
+            | "line_comment"
+            | "block_comment"
+            | "doc_comment"
+            | "marginalia"
+            | "js_comment"
+            | "html_comment"
     )
 }
 
