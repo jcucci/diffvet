@@ -247,6 +247,10 @@ impl fmt::Display for BorderStyle {
 }
 
 /// Resolved `[ui]` configuration section.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "TOML `[ui]` section exposes independent boolean TUI display toggles"
+)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct UiConfig {
     /// Inline comment editor mode (`vim` or `standard`).
@@ -267,6 +271,8 @@ pub struct UiConfig {
     pub diff_layout: DiffLayout,
     /// Minimum terminal width (in columns) for `[ui].diff_layout = "auto"` to enable side-by-side view.
     pub side_by_side_min_width: u16,
+    /// Whether to pin a 1-line sticky enclosing-symbol breadcrumb at the top of the diff pane.
+    pub sticky_breadcrumb: bool,
 }
 
 impl Default for UiConfig {
@@ -281,6 +287,7 @@ impl Default for UiConfig {
             sidebar_width: None,
             diff_layout: DiffLayout::Unified,
             side_by_side_min_width: DEFAULT_SIDE_BY_SIDE_MIN_WIDTH,
+            sticky_breadcrumb: true,
         }
     }
 }
@@ -340,6 +347,9 @@ impl UiConfig {
             }
             self.side_by_side_min_width = min_width;
         }
+        if let Some(sticky_breadcrumb) = raw.sticky_breadcrumb {
+            self.sticky_breadcrumb = sticky_breadcrumb;
+        }
         Ok(())
     }
 }
@@ -357,6 +367,7 @@ pub(crate) struct RawUiConfig {
     pub(crate) sidebar_width: Option<u16>,
     pub(crate) diff_layout: Option<String>,
     pub(crate) side_by_side_min_width: Option<u16>,
+    pub(crate) sticky_breadcrumb: Option<bool>,
 }
 
 #[cfg(test)]
@@ -429,5 +440,20 @@ mod tests {
             Path::new("ui.toml"),
         );
         assert!(too_narrow.is_err());
+    }
+
+    #[test]
+    fn sticky_breadcrumb_defaults_true_and_parses_override() {
+        assert!(UiConfig::default().sticky_breadcrumb);
+
+        let disabled =
+            Config::from_toml_str("[ui]\nsticky_breadcrumb = false\n", Path::new("ui.toml"))
+                .unwrap();
+        assert!(!disabled.ui.sticky_breadcrumb);
+
+        let enabled =
+            Config::from_toml_str("[ui]\nsticky_breadcrumb = true\n", Path::new("ui.toml"))
+                .unwrap();
+        assert!(enabled.ui.sticky_breadcrumb);
     }
 }

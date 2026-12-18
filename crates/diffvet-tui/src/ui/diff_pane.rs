@@ -25,6 +25,7 @@ use crate::highlight::{
 use crate::intraline::FileIntralineDiff;
 use crate::search::SearchMatchSide;
 use crate::state::{AppState, DiffRow, FocusPane, HunkReviewState, SmellTriageState};
+use crate::symbols::{BreadcrumbPartRole, ResolvedSymbolChain, format_breadcrumb_segments};
 use crate::theme::ResolvedTheme;
 use crate::ui::side_by_side::{
     SplitLayoutMetrics, render_split_dimmed_context_line, render_split_line,
@@ -77,10 +78,6 @@ impl GutterMetrics {
 /// Renders the diff pane for the currently selected file into `area`.
 pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     let focused = state.focus() == FocusPane::Diff;
-    let inner_height_est = usize::from(area.height.saturating_sub(2));
-    if inner_height_est > 0 {
-        state.diff_view_mut().set_viewport_height(inner_height_est);
-    }
     let inner_width_est = usize::from(area.width.saturating_sub(2));
     state.sync_diff_layout_for_pane_width(inner_width_est);
 
@@ -110,6 +107,8 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     let inner_width = usize::from(inner.width);
 
     if state.selected_file_analysis().is_none() || state.diff_view().rows.is_empty() {
+        state.diff_view_mut().set_viewport_height(inner_height);
+        let theme = state.theme();
         let empty_msg = if state.report().files.is_empty() {
             " Working tree is clean — no diff hunks to review."
         } else {
@@ -120,6 +119,9 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         frame.render_widget(empty, inner);
         return;
     }
+
+    let (sticky_breadcrumb, rows_height) =
+        sync_viewport_and_breadcrumb(state, inner_width, inner_height);
 
     let gutter = GutterMetrics::for_file(
         state.line_number_mode(),
@@ -146,6 +148,8 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     let scroll_x = state.diff_view().horizontal_scroll;
     let theme = state.theme();
 
+    let rows_area = render_optional_breadcrumb(frame, inner, sticky_breadcrumb.as_ref(), theme);
+
     let ctx = RowRenderCtx {
         cursor,
         scroll_x,
@@ -153,13 +157,13 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         split_layout,
         inner_width,
     };
-    let mut rendered_lines = Vec::with_capacity(inner_height);
+    let mut rendered_lines = Vec::with_capacity(rows_height);
     for (offset, row) in state
         .diff_view()
         .rows
         .iter()
         .skip(scroll)
-        .take(inner_height)
+        .take(rows_height)
         .enumerate()
     {
         let row_idx = scroll + offset;
@@ -168,8 +172,97 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
 
     frame.render_widget(
         Paragraph::new(rendered_lines).style(theme.base_style()),
-        inner,
+        rows_area,
     );
+}
+
+fn sync_viewport_and_breadcrumb(
+    state: &mut AppState,
+    inner_width: usize,
+    inner_height: usize,
+) -> (Option<ResolvedSymbolChain>, usize) {
+    let mut sticky_breadcrumb = state.active_sticky_breadcrumb(inner_width, inner_height);
+    let mut rows_height = if sticky_breadcrumb.is_some() {
+        inner_height.saturating_sub(1).max(1)
+    } else {
+        inner_height
+    };
+    let prev_scroll = state.diff_view().scroll_offset;
+    state.diff_view_mut().set_viewport_height(rows_height);
+    if state.diff_view().scroll_offset != prev_scroll {
+        sticky_breadcrumb = state.active_sticky_breadcrumb(inner_width, inner_height);
+        let next_height = if sticky_breadcrumb.is_some() {
+            inner_height.saturating_sub(1).max(1)
+        } else {
+            inner_height
+        };
+        if next_height != rows_height {
+            rows_height = next_height;
+            state.diff_view_mut().set_viewport_height(rows_height);
+        }
+    }
+    (sticky_breadcrumb, rows_height)
+}
+
+fn render_optional_breadcrumb(
+    frame: &mut Frame<'_>,
+    inner: Rect,
+    chain: Option<&ResolvedSymbolChain>,
+    theme: &ResolvedTheme,
+) -> Rect {
+    let Some(chain) = chain else {
+        return inner;
+    };
+    let breadcrumb_area = Rect::new(inner.x, inner.y, inner.width, 1);
+    let breadcrumb_line = render_sticky_breadcrumb(chain, usize::from(inner.width), theme);
+    frame.render_widget(
+        Paragraph::new(breadcrumb_line).style(theme.base_style()),
+        breadcrumb_area,
+    );
+    Rect::new(
+        inner.x,
+        inner.y.saturating_add(1),
+        inner.width,
+        inner.height.saturating_sub(1),
+    )
+}
+
+fn render_sticky_breadcrumb(
+    chain: &ResolvedSymbolChain,
+    inner_width: usize,
+    theme: &ResolvedTheme,
+) -> Line<'static> {
+    let prefix = " ↳ ";
+    let prefix_w = display_width(prefix);
+    let content_budget = inner_width.saturating_sub(prefix_w);
+    let parts = format_breadcrumb_segments(&chain.segments, content_budget);
+
+    let sep_style = theme.breadcrumb_separator_style();
+    let mut spans = Vec::with_capacity(parts.len() + 2);
+    spans.push(Span::styled(prefix, sep_style));
+    let mut used = prefix_w;
+
+    for part in parts {
+        used = used.saturating_add(display_width(&part.text));
+        let style = match part.role {
+            BreadcrumbPartRole::Separator => sep_style,
+            BreadcrumbPartRole::Symbol { kind, is_innermost } => {
+                theme.breadcrumb_symbol_style(kind, is_innermost)
+            }
+        };
+        spans.push(Span::styled(part.text, style));
+    }
+
+    if let Some(bg) = theme.breadcrumb_bar_bg() {
+        if used < inner_width {
+            spans.push(Span::styled(
+                " ".repeat(inner_width - used),
+                Style::default().bg(bg),
+            ));
+        }
+    }
+
+    Line::from(spans)
 }
 
 fn search_overlay_for_row<'a>(

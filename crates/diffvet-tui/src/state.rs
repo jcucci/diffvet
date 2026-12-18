@@ -28,6 +28,12 @@ use crate::highlight::{FileHighlights, build_file_highlights_with_compiled_overr
 use crate::intraline::{FileIntralineDiff, build_file_intraline_diff};
 use crate::keymap::{DispatchOutcome, KeyDispatcher, Keymap, key_event_to_stroke};
 use crate::search::{SearchDirection, SearchInputEvent, SearchMatch, SearchMatchSide, SearchState};
+use crate::symbols::{
+    FileSymbols, MIN_BREADCRUMB_PANE_HEIGHT, MIN_BREADCRUMB_PANE_WIDTH, ModifiedSymbolTarget,
+    ResolvedSymbolChain, build_file_symbols_with_compiled_overrides,
+    collect_modified_symbol_targets, find_cursor_symbol_target_index, resolve_row_symbol_chain,
+    should_show_sticky_breadcrumb,
+};
 use crate::theme::ResolvedTheme;
 use crate::ui::char_display_width;
 use crate::verdict::{GateVerdictState, SessionSummary, VerdictSubmission};
@@ -388,6 +394,8 @@ pub struct DiffViewState {
     /// Set of hunk indices rendered in two-column side-by-side split mode (excluding hunks
     /// auto-collapsed to a single full-width column because they are purely added or removed).
     split_hunks: HashSet<usize>,
+    /// Lazily populated cache of modified enclosing-symbol jump targets (`]m` / `[m`) for `rows`.
+    modified_symbol_targets: Option<Vec<ModifiedSymbolTarget>>,
 }
 
 impl Default for DiffViewState {
@@ -406,6 +414,7 @@ impl Default for DiffViewState {
             max_new_line_no: 0,
             is_side_by_side: false,
             split_hunks: HashSet::new(),
+            modified_symbol_targets: None,
         }
     }
 }
@@ -557,6 +566,7 @@ impl DiffViewState {
             max_new_line_no,
             is_side_by_side: side_by_side,
             split_hunks,
+            modified_symbol_targets: None,
         }
     }
 
@@ -933,6 +943,7 @@ pub struct AppState {
     compiled_language_overrides: CompiledLanguageOverrides,
     highlight_cache: HashMap<usize, FileHighlights>,
     intraline_cache: HashMap<usize, FileIntralineDiff>,
+    symbol_cache: HashMap<usize, FileSymbols>,
     selected_file_idx: Option<usize>,
     sidebar_rows: Vec<SidebarRow>,
     sidebar_label_specs: Vec<crate::ui::sidebar::FileLabelSpec>,
@@ -1021,6 +1032,7 @@ impl AppState {
             compiled_language_overrides,
             highlight_cache: HashMap::new(),
             intraline_cache: HashMap::new(),
+            symbol_cache: HashMap::new(),
             selected_file_idx: None,
             sidebar_rows,
             sidebar_label_specs,
@@ -1404,6 +1416,40 @@ impl AppState {
         }
         let analysis = self.selected_file_analysis()?;
         self.intraline_cache.get(&analysis.file_index)
+    }
+
+    /// Returns cached enclosing Tree-sitter symbol chains for the currently selected file.
+    #[must_use]
+    pub fn selected_file_symbols(&self) -> Option<&FileSymbols> {
+        let analysis = self.selected_file_analysis()?;
+        self.symbol_cache.get(&analysis.file_index)
+    }
+
+    /// Returns the sticky enclosing-symbol breadcrumb chain to pin at the top of the diff pane
+    /// for a viewport of `inner_width` × `inner_height`, or `None` when disabled, unsupported,
+    /// outside any named symbol, too narrow/short, or when every enclosing symbol header is
+    /// already visible in the viewport.
+    #[must_use]
+    pub fn active_sticky_breadcrumb(
+        &self,
+        inner_width: usize,
+        inner_height: usize,
+    ) -> Option<ResolvedSymbolChain> {
+        if !self.config.ui.sticky_breadcrumb
+            || inner_width < MIN_BREADCRUMB_PANE_WIDTH
+            || inner_height < MIN_BREADCRUMB_PANE_HEIGHT
+        {
+            return None;
+        }
+        let symbols = self.selected_file_symbols()?;
+        let chain = resolve_row_symbol_chain(&self.diff_view.rows, self.diff_view.cursor, symbols)?;
+        should_show_sticky_breadcrumb(
+            &self.diff_view.rows,
+            self.diff_view.scroll_offset,
+            inner_height,
+            &chain,
+        )
+        .then_some(chain)
     }
 
     /// Returns the active modal overlay state.
@@ -2593,6 +2639,8 @@ impl AppState {
             | KeyAction::ScrollLineEnd => self.apply_scroll_motion(action, repeat),
             KeyAction::NextHunk
             | KeyAction::PrevHunk
+            | KeyAction::NextSymbol
+            | KeyAction::PrevSymbol
             | KeyAction::NextFile
             | KeyAction::PrevFile
             | KeyAction::SearchNext
@@ -2662,6 +2710,8 @@ impl AppState {
             }
             KeyAction::NextHunk | KeyAction::SearchNext => self.jump_next_hunk_n(repeat),
             KeyAction::PrevHunk | KeyAction::SearchPrev => self.jump_prev_hunk_n(repeat),
+            KeyAction::NextSymbol => self.jump_symbol(true, repeat),
+            KeyAction::PrevSymbol => self.jump_symbol(false, repeat),
             _ => {}
         }
     }
@@ -2825,7 +2875,23 @@ impl AppState {
             .refresh_for_rows(&self.diff_view.rows, self.diff_view.cursor);
         self.ensure_highlights_for_file(file_index);
         self.ensure_intraline_for_file(file_index);
+        self.ensure_symbols_for_file(file_index);
         self.ensure_sidebar_selection_visible();
+    }
+
+    fn ensure_symbols_for_file(&mut self, file_index: usize) {
+        if self.symbol_cache.contains_key(&file_index) {
+            return;
+        }
+        let Some(file_diff) = self.diff.files.get(file_index) else {
+            return;
+        };
+        let symbols = build_file_symbols_with_compiled_overrides(
+            file_diff,
+            &self.expanded_contexts,
+            &self.compiled_language_overrides,
+        );
+        self.symbol_cache.insert(file_index, symbols);
     }
 
     fn ensure_highlights_for_file(&mut self, file_index: usize) {
@@ -3487,6 +3553,8 @@ impl AppState {
                 self.expanded_contexts.insert(hunk_id, exp);
                 self.highlight_cache.remove(&file_index);
                 self.ensure_highlights_for_file(file_index);
+                self.symbol_cache.remove(&file_index);
+                self.ensure_symbols_for_file(file_index);
                 self.rebuild_current_diff_view_preserving_cursor();
                 self.status_message = Some(format!("Expanded context: {label}"));
             }
@@ -3756,6 +3824,74 @@ impl AppState {
                 break;
             }
         }
+    }
+
+    fn jump_symbol(&mut self, forward: bool, count: usize) {
+        let Some(file_index) = self.selected_file_analysis().map(|f| f.file_index) else {
+            self.status_message = Some("No modified symbols in this file".to_owned());
+            return;
+        };
+        let Some(symbols) = self.symbol_cache.get(&file_index) else {
+            self.status_message = Some("No modified symbols in this file".to_owned());
+            return;
+        };
+        let targets = self
+            .diff_view
+            .modified_symbol_targets
+            .get_or_insert_with(|| collect_modified_symbol_targets(&self.diff_view.rows, symbols));
+        if targets.is_empty() {
+            self.status_message = Some("No modified symbols in this file".to_owned());
+            return;
+        }
+
+        let steps = count.max(1);
+        let cursor = self.diff_view.cursor;
+        let current_target =
+            find_cursor_symbol_target_index(&self.diff_view.rows, cursor, symbols, targets);
+
+        let dest_idx = if forward {
+            if let Some(cur_idx) = current_target {
+                if cur_idx + 1 >= targets.len() {
+                    self.status_message = Some("Already at last modified symbol".to_owned());
+                    return;
+                }
+                cur_idx.saturating_add(steps).min(targets.len() - 1)
+            } else {
+                let Some(first_after) = targets.iter().position(|t| t.row_index > cursor) else {
+                    self.status_message = Some("No next modified symbol in this file".to_owned());
+                    return;
+                };
+                first_after
+                    .saturating_add(steps.saturating_sub(1))
+                    .min(targets.len() - 1)
+            }
+        } else if let Some(cur_idx) = current_target {
+            if cur_idx == 0 {
+                if cursor > targets[0].row_index {
+                    0
+                } else {
+                    self.status_message = Some("Already at first modified symbol".to_owned());
+                    return;
+                }
+            } else {
+                cur_idx.saturating_sub(steps)
+            }
+        } else {
+            let Some(last_before) = targets.iter().rposition(|t| t.row_index < cursor) else {
+                self.status_message = Some("No previous modified symbol in this file".to_owned());
+                return;
+            };
+            last_before.saturating_sub(steps.saturating_sub(1))
+        };
+
+        let target_row = targets[dest_idx].row_index;
+        let target_count = targets.len();
+        let target_label = targets[dest_idx].chain.display_path();
+        self.diff_view.jump_to_row(target_row);
+        self.status_message = Some(format!(
+            "Symbol {}/{target_count}: {target_label}",
+            dest_idx + 1,
+        ));
     }
 
     fn jump_next_hunk(&mut self) -> bool {
@@ -4075,6 +4211,8 @@ const fn action_allows_repeat(action: KeyAction) -> bool {
         | KeyAction::PageUp
         | KeyAction::NextHunk
         | KeyAction::PrevHunk
+        | KeyAction::NextSymbol
+        | KeyAction::PrevSymbol
         | KeyAction::NextFile
         | KeyAction::PrevFile
         | KeyAction::SearchNext
