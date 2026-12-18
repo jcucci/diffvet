@@ -276,7 +276,7 @@ fn resolve_highlight_pack<'a>(
     } else {
         registry.for_path(path)
     }?;
-    pack.queries().highlights.is_some().then_some(pack)
+    (pack.queries().highlights.is_some() || !pack.sub_languages().is_empty()).then_some(pack)
 }
 
 fn first_hunk_line_for_side(file_diff: &FileDiff, is_before: bool) -> Option<&str> {

@@ -4,6 +4,7 @@
 use std::fmt;
 use std::path::Path;
 
+use crate::embedded::SubLanguageSpec;
 use crate::queries::QueryPack;
 
 /// Capability tier for a registered Tree-sitter language pack.
@@ -280,5 +281,18 @@ pub trait LanguageSupport: fmt::Debug + Send + Sync {
             LanguageTier::Programming => LanguageSemantics::default(),
             LanguageTier::StructuredData => LanguageSemantics::structured_data(),
         }
+    }
+
+    /// Returns declarative embedded sub-language injection specifications for this pack.
+    ///
+    /// Packs that embed other languages inside host AST nodes or syntactic sections (such as
+    /// HTML `<script>`/`<style>`, Vue/Svelte SFC sections, Razor `@code` blocks, or Markdown
+    /// fenced code blocks) override this method so [`crate::LanguageRegistry`] parses bounded
+    /// sub-language ranges and merges their highlights, AST diff equivalence, symbols, and
+    /// Tier 2 semantic analysis into [`crate::ParsedFile`].
+    ///
+    /// Defaults to an empty slice so existing single-language packs need zero boilerplate.
+    fn sub_languages(&self) -> &'static [SubLanguageSpec] {
+        &[]
     }
 }
