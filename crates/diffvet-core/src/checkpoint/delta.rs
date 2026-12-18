@@ -9,7 +9,7 @@ use crate::checkpoint::{
     Checkpoint, CheckpointResolution, CheckpointStore, CommentResolution, FindingResolution,
     ResolutionStatus, ResolutionSummary,
 };
-use crate::config::{Config, FindingRuleId, RuleId};
+use crate::config::{Config, DiffAlgorithm, FindingRuleId, RuleId};
 use crate::diff::git::{
     UntrackedFileContent, diff_tree_against_working_tree, empty_tree_hash, read_untracked_file,
     resolve_head_sha, resolve_repo_root, verify_tree_object,
@@ -30,6 +30,7 @@ pub struct CheckpointDelta {
     repo_dir: PathBuf,
     checkpoint_id: Option<String>,
     checkpoints_dir: Option<PathBuf>,
+    algorithm: Option<DiffAlgorithm>,
 }
 
 impl CheckpointDelta {
@@ -40,6 +41,7 @@ impl CheckpointDelta {
             repo_dir: repo_dir.into(),
             checkpoint_id: None,
             checkpoints_dir: None,
+            algorithm: None,
         }
     }
 
@@ -58,6 +60,7 @@ impl CheckpointDelta {
             repo_dir: repo_dir.into(),
             checkpoint_id: Some(checkpoint_id.into()),
             checkpoints_dir: None,
+            algorithm: None,
         }
     }
 
@@ -66,6 +69,22 @@ impl CheckpointDelta {
     pub fn with_store_dir(mut self, dir: impl Into<PathBuf>) -> Self {
         self.checkpoints_dir = Some(dir.into());
         self
+    }
+
+    /// Overrides the git diff algorithm used when computing this checkpoint delta.
+    #[must_use]
+    pub const fn with_algorithm(mut self, algorithm: DiffAlgorithm) -> Self {
+        self.algorithm = Some(algorithm);
+        self
+    }
+
+    /// Returns the configured git diff algorithm (defaulting to [`DiffAlgorithm::Histogram`]).
+    #[must_use]
+    pub const fn algorithm(&self) -> DiffAlgorithm {
+        match self.algorithm {
+            Some(algorithm) => algorithm,
+            None => DiffAlgorithm::Histogram,
+        }
     }
 
     /// Returns the configured repository directory path.
@@ -89,6 +108,13 @@ impl CheckpointDelta {
     /// [`Error::CheckpointStorage`], [`Error::GitCommandFailed`], [`Error::PatchParse`],
     /// or [`Error::Io`] on failure.
     pub fn load_with_checkpoint(&self) -> Result<(Checkpoint, DiffSet)> {
+        self.load_with_checkpoint_and_algorithm(self.algorithm())
+    }
+
+    fn load_with_checkpoint_and_algorithm(
+        &self,
+        algorithm: DiffAlgorithm,
+    ) -> Result<(Checkpoint, DiffSet)> {
         let store = self.resolve_store()?;
         let checkpoint = match &self.checkpoint_id {
             Some(id) => store.load(id)?,
@@ -104,7 +130,7 @@ impl CheckpointDelta {
         }
 
         let label = format!("since checkpoint {}", checkpoint.id);
-        let diff = load_diff_from_tree(repo_root, &checkpoint.tree_sha, label)?;
+        let diff = load_diff_from_tree(repo_root, &checkpoint.tree_sha, label, algorithm)?;
         Ok((checkpoint, diff))
     }
 
@@ -125,6 +151,9 @@ impl CheckpointDelta {
     /// Loads the baseline [`Checkpoint`], computes the delta [`DiffSet`], and evaluates
     /// [`CheckpointResolution`] using a caller-provided [`RuleEngine`].
     ///
+    /// Uses an explicit [`Self::with_algorithm`] override when set, falling back to
+    /// `config.diff.algorithm` for both the delta diff and the resolution baseline.
+    ///
     /// # Errors
     /// Propagates any error from [`Self::load_with_checkpoint`] or [`evaluate_checkpoint_resolution`].
     pub fn load_with_resolution_with_engine(
@@ -132,10 +161,18 @@ impl CheckpointDelta {
         config: &Config,
         engine: &RuleEngine,
     ) -> Result<(Checkpoint, DiffSet, CheckpointResolution)> {
-        let (checkpoint, diff) = self.load_with_checkpoint()?;
+        let effective_algorithm = self.algorithm.unwrap_or(config.diff.algorithm);
+        let (checkpoint, diff) = self.load_with_checkpoint_and_algorithm(effective_algorithm)?;
         let repo_root = diff.repo_root.as_deref().unwrap_or(self.repo_dir.as_path());
-        let resolution =
-            evaluate_checkpoint_resolution(repo_root, &checkpoint, &diff, config, engine)?;
+        let resolution = evaluate_checkpoint_resolution_with_algorithm(
+            repo_root,
+            &checkpoint,
+            &diff,
+            config,
+            engine,
+            None,
+            effective_algorithm,
+        )?;
         Ok((checkpoint, diff, resolution))
     }
 
@@ -186,10 +223,32 @@ pub fn evaluate_checkpoint_resolution_with_delta_findings(
     engine: &RuleEngine,
     precomputed_delta_findings: Option<&[Finding]>,
 ) -> Result<CheckpointResolution> {
+    evaluate_checkpoint_resolution_with_algorithm(
+        repo_root,
+        checkpoint,
+        delta_diff,
+        config,
+        engine,
+        precomputed_delta_findings,
+        config.diff.algorithm,
+    )
+}
+
+fn evaluate_checkpoint_resolution_with_algorithm(
+    repo_root: &Path,
+    checkpoint: &Checkpoint,
+    delta_diff: &DiffSet,
+    config: &Config,
+    engine: &RuleEngine,
+    precomputed_delta_findings: Option<&[Finding]>,
+    algorithm: DiffAlgorithm,
+) -> Result<CheckpointResolution> {
     let baseline_diff = if checkpoint.kept_findings.is_empty() || delta_diff.is_empty() {
         None
     } else {
-        Some(load_resolution_baseline_diff(repo_root, checkpoint)?)
+        Some(load_resolution_baseline_diff(
+            repo_root, checkpoint, algorithm,
+        )?)
     };
 
     let baseline_findings = baseline_diff
@@ -262,10 +321,14 @@ pub fn evaluate_checkpoint_resolution_with_delta_findings(
 /// tree (or the empty tree for originally unborn repositories) against the current working tree
 /// so stateful Tier 1 and Tier 2 AST rules (such as `test.assertion-drop`) still evaluate against
 /// the original Round-1 baseline.
-fn load_resolution_baseline_diff(repo_root: &Path, checkpoint: &Checkpoint) -> Result<DiffSet> {
+fn load_resolution_baseline_diff(
+    repo_root: &Path,
+    checkpoint: &Checkpoint,
+    algorithm: DiffAlgorithm,
+) -> Result<DiffSet> {
     let current_head = resolve_head_sha(repo_root)?;
     if current_head == checkpoint.head_sha {
-        return WorkingTree::new(repo_root).load();
+        return WorkingTree::new(repo_root).with_algorithm(algorithm).load();
     }
 
     if let Some(base_head) = &checkpoint.head_sha {
@@ -275,18 +338,29 @@ fn load_resolution_baseline_diff(repo_root: &Path, checkpoint: &Checkpoint) -> R
                 repo_root,
                 &base_tree_ref,
                 format!("{base_head}..working-tree"),
+                algorithm,
             )
         } else {
-            WorkingTree::new(repo_root).load()
+            WorkingTree::new(repo_root).with_algorithm(algorithm).load()
         }
     } else {
         let empty_tree = empty_tree_hash(repo_root)?;
-        load_diff_from_tree(repo_root, &empty_tree, "unborn..working-tree".to_owned())
+        load_diff_from_tree(
+            repo_root,
+            &empty_tree,
+            "unborn..working-tree".to_owned(),
+            algorithm,
+        )
     }
 }
 
-fn load_diff_from_tree(repo_root: &Path, tree_ref: &str, label: String) -> Result<DiffSet> {
-    let raw = diff_tree_against_working_tree(repo_root, tree_ref)?;
+fn load_diff_from_tree(
+    repo_root: &Path,
+    tree_ref: &str,
+    label: String,
+    algorithm: DiffAlgorithm,
+) -> Result<DiffSet> {
+    let raw = diff_tree_against_working_tree(repo_root, tree_ref, algorithm)?;
     let mut files = parse_unified_diff(&raw.patch_bytes)?;
     populate_contents(
         repo_root,

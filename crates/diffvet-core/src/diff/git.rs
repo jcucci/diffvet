@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::config::DiffAlgorithm;
 use crate::diff::parser::{BINARY_CHECK_BYTES, is_binary_bytes};
 use crate::{Error, Result};
 
@@ -49,8 +50,22 @@ const GIT_DIFF_FLAGS: &[&str] = &[
     "--no-textconv",
     "--src-prefix=a/",
     "--dst-prefix=b/",
+    "--indent-heuristic",
     "-M",
 ];
+
+/// Builds the complete `git` argument list for deterministic diff ingestion.
+fn build_git_diff_args<'a>(algorithm: DiffAlgorithm, extra_args: &[&'a str]) -> Vec<&'a str> {
+    let mut args = Vec::with_capacity(
+        GIT_DIFF_CONFIG_ARGS.len() + 1 + GIT_DIFF_FLAGS.len() + 1 + extra_args.len(),
+    );
+    args.extend_from_slice(GIT_DIFF_CONFIG_ARGS);
+    args.push("diff");
+    args.extend_from_slice(GIT_DIFF_FLAGS);
+    args.push(algorithm.as_git_flag());
+    args.extend_from_slice(extra_args);
+    args
+}
 
 /// Resolves the canonical repository root containing `dir`.
 pub(crate) fn resolve_repo_root(dir: &Path) -> Result<PathBuf> {
@@ -278,6 +293,7 @@ pub(crate) struct TreeDeltaRaw {
 pub(crate) fn diff_tree_against_working_tree(
     repo_root: &Path,
     tree_sha: &str,
+    algorithm: DiffAlgorithm,
 ) -> Result<TreeDeltaRaw> {
     let temp_index = TempIndexGuard::new("delta")?;
 
@@ -292,13 +308,7 @@ pub(crate) fn diff_tree_against_working_tree(
         });
     }
 
-    let mut diff_args: Vec<&str> =
-        Vec::with_capacity(GIT_DIFF_CONFIG_ARGS.len() + 1 + GIT_DIFF_FLAGS.len() + 2);
-    diff_args.extend_from_slice(GIT_DIFF_CONFIG_ARGS);
-    diff_args.push("diff");
-    diff_args.extend_from_slice(GIT_DIFF_FLAGS);
-    diff_args.push(tree_sha);
-    diff_args.push("--");
+    let diff_args = build_git_diff_args(algorithm, &[tree_sha, "--"]);
 
     let diff_output = run_git_with_index(repo_root, temp_index.path(), &diff_args)?;
     if !diff_output.status.success() {
@@ -381,14 +391,12 @@ fn parse_nul_paths(bytes: &[u8]) -> Vec<PathBuf> {
 }
 
 /// Runs `git diff` with deterministic formatting flags and extra caller arguments.
-pub(crate) fn run_git_diff(repo_root: &Path, extra_args: &[&str]) -> Result<Vec<u8>> {
-    let mut args: Vec<&str> = Vec::with_capacity(
-        GIT_DIFF_CONFIG_ARGS.len() + 1 + GIT_DIFF_FLAGS.len() + extra_args.len(),
-    );
-    args.extend_from_slice(GIT_DIFF_CONFIG_ARGS);
-    args.push("diff");
-    args.extend_from_slice(GIT_DIFF_FLAGS);
-    args.extend_from_slice(extra_args);
+pub(crate) fn run_git_diff(
+    repo_root: &Path,
+    algorithm: DiffAlgorithm,
+    extra_args: &[&str],
+) -> Result<Vec<u8>> {
+    let args = build_git_diff_args(algorithm, extra_args);
 
     let output = run_git_raw(repo_root, &args)?;
     if !output.status.success() {
@@ -834,4 +842,29 @@ fn path_to_raw_bytes(path: &Path) -> Vec<u8> {
 #[cfg(not(unix))]
 fn path_to_raw_bytes(path: &Path) -> Vec<u8> {
     path.to_string_lossy().into_owned().into_bytes()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_git_diff_args;
+    use crate::config::DiffAlgorithm;
+
+    #[test]
+    fn default_diff_args_use_histogram_and_indent_heuristic() {
+        let args = build_git_diff_args(DiffAlgorithm::default(), &["HEAD", "--"]);
+        assert!(args.contains(&"--indent-heuristic"));
+        assert!(args.contains(&"--diff-algorithm=histogram"));
+        assert!(args.ends_with(&["--diff-algorithm=histogram", "HEAD", "--"]));
+    }
+
+    #[test]
+    fn diff_args_honor_explicit_algorithm_override() {
+        let patience = build_git_diff_args(DiffAlgorithm::Patience, &["--cached", "--"]);
+        assert!(patience.contains(&"--indent-heuristic"));
+        assert!(patience.contains(&"--diff-algorithm=patience"));
+
+        let myers = build_git_diff_args(DiffAlgorithm::Myers, &["main...HEAD", "--"]);
+        assert!(myers.contains(&"--indent-heuristic"));
+        assert!(myers.contains(&"--diff-algorithm=myers"));
+    }
 }

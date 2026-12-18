@@ -11,8 +11,9 @@ use std::process::ExitCode;
 use clap::Parser;
 use diffvet_core::{
     Checkpoint, CheckpointDelta, CheckpointStore, CliOverrides, CommitRange, Config,
-    ConfigLoadOptions, DeliveryOptions, DiffSet, DiffSource, OutputTarget, PromptStore, RuleEngine,
-    Staged, WorkingTree, deliver_prompt, evaluate_checkpoint_resolution_with_delta_findings,
+    ConfigLoadOptions, DeliveryOptions, DiffAlgorithm, DiffSet, DiffSource, OutputTarget,
+    PromptStore, RuleEngine, Staged, WorkingTree, deliver_prompt,
+    evaluate_checkpoint_resolution_with_delta_findings,
 };
 
 use crate::cli::{CheckArgs, CheckpointAction, Cli, Command, PromptArgs, ReviewArgs};
@@ -119,8 +120,11 @@ fn prepare_review_session(
     let loaded = Config::load_with_options(&options)?;
 
     let engine = RuleEngine::with_all_defaults();
+    let algorithm = loaded.config.diff.algorithm;
     let (diff, report, checkpoint_resolution) = if args.since_last {
-        let (checkpoint, delta_diff) = CheckpointDelta::latest(start_dir).load_with_checkpoint()?;
+        let (checkpoint, delta_diff) = CheckpointDelta::latest(start_dir)
+            .with_algorithm(algorithm)
+            .load_with_checkpoint()?;
         let report = engine.analyze_report(&delta_diff, &loaded.config);
         let repo_root = delta_diff.repo_root.as_deref().unwrap_or(start_dir);
         let resolution = evaluate_checkpoint_resolution_with_delta_findings(
@@ -133,7 +137,7 @@ fn prepare_review_session(
         )?;
         (delta_diff, report, Some(resolution))
     } else {
-        let diff = load_diff_source(args.staged, args.range.as_deref(), start_dir)?;
+        let diff = load_diff_source(args.staged, args.range.as_deref(), start_dir, algorithm)?;
         let report = engine.analyze_report(&diff, &loaded.config);
         (diff, report, None)
     };
@@ -157,8 +161,11 @@ fn run_check(
     let loaded = Config::load_with_options(&options)?;
 
     let engine = RuleEngine::with_all_defaults();
+    let algorithm = loaded.config.diff.algorithm;
     let (analysis, resolution) = if args.since_last {
-        let (checkpoint, delta_diff) = CheckpointDelta::latest(start_dir).load_with_checkpoint()?;
+        let (checkpoint, delta_diff) = CheckpointDelta::latest(start_dir)
+            .with_algorithm(algorithm)
+            .load_with_checkpoint()?;
         let analysis = engine.analyze_report(&delta_diff, &loaded.config);
         let repo_root = delta_diff.repo_root.as_deref().unwrap_or(start_dir);
         let res = evaluate_checkpoint_resolution_with_delta_findings(
@@ -171,7 +178,7 @@ fn run_check(
         )?;
         (analysis, Some(res))
     } else {
-        let diff = load_diff_source(args.staged, args.range.as_deref(), start_dir)?;
+        let diff = load_diff_source(args.staged, args.range.as_deref(), start_dir, algorithm)?;
         (engine.analyze_report(&diff, &loaded.config), None)
     };
 
@@ -218,13 +225,16 @@ fn load_diff_source(
     staged: bool,
     range: Option<&str>,
     start_dir: &Path,
+    algorithm: DiffAlgorithm,
 ) -> diffvet_core::Result<DiffSet> {
     if staged {
-        Staged::new(start_dir).load()
+        Staged::new(start_dir).with_algorithm(algorithm).load()
     } else if let Some(range) = range {
-        CommitRange::new(start_dir, range).load()
+        CommitRange::new(start_dir, range)
+            .with_algorithm(algorithm)
+            .load()
     } else {
-        WorkingTree::new(start_dir).load()
+        WorkingTree::new(start_dir).with_algorithm(algorithm).load()
     }
 }
 
@@ -459,5 +469,84 @@ mod tests {
             diffvet_core::Error::Config(diffvet_core::ConfigError::InvalidValue { .. })
         ));
         assert!(prompt_err.to_string().contains("output.default_target"));
+    }
+
+    #[test]
+    fn prepare_review_session_honors_diff_algorithm_from_repo_config() {
+        let repo =
+            std::env::temp_dir().join(format!("diffvet-cli-diff-alg-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&repo);
+        std::fs::create_dir_all(&repo).unwrap();
+
+        let run_git = |args: &[&str]| {
+            let output = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&repo)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["config", "user.name", "Test"]);
+        run_git(&["config", "user.email", "test@diffvet.local"]);
+        run_git(&["config", "commit.gpgsign", "false"]);
+
+        std::fs::write(
+            repo.join("dispatch.rs"),
+            "fn a() {\n    if x {\n        if y {\n            if z {\n                ok();\n            }\n        }\n    }\n    err();\n}\n\nfn keep() {\n    stay();\n}\n",
+        )
+        .unwrap();
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-m", "init"]);
+
+        std::fs::write(
+            repo.join("dispatch.rs"),
+            "fn keep() {\n    stay();\n}\n\nfn b() {\n    if p {\n        if q {\n            if r {\n                done();\n            }\n        }\n    }\n    fail();\n}\n",
+        )
+        .unwrap();
+
+        let args = ReviewArgs {
+            range: None,
+            staged: false,
+            since_last: false,
+            output: None,
+            trust_analyzers: false,
+        };
+
+        let hist_session = super::prepare_review_session(&args, &repo, true).unwrap();
+        assert_eq!(
+            hist_session.config.diff.algorithm,
+            diffvet_core::DiffAlgorithm::Histogram
+        );
+
+        std::fs::write(
+            repo.join(".diffvet.toml"),
+            "[diff]\nalgorithm = \"myers\"\n",
+        )
+        .unwrap();
+        let myers_session = super::prepare_review_session(&args, &repo, true).unwrap();
+        assert_eq!(
+            myers_session.config.diff.algorithm,
+            diffvet_core::DiffAlgorithm::Myers
+        );
+
+        let hist_hunk = &hist_session
+            .diff
+            .find_file(Path::new("dispatch.rs"))
+            .unwrap()
+            .hunks[0];
+        let myers_hunk = &myers_session
+            .diff
+            .find_file(Path::new("dispatch.rs"))
+            .unwrap()
+            .hunks[0];
+        assert_ne!(hist_hunk.id, myers_hunk.id);
+
+        let _ = std::fs::remove_dir_all(&repo);
     }
 }
