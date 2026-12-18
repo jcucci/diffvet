@@ -27,6 +27,10 @@ pub enum KeyAction {
     NextHunk,
     /// Jump to the previous hunk (`[h`).
     PrevHunk,
+    /// Jump to the next modified enclosing symbol in the active file (`]m`).
+    NextSymbol,
+    /// Jump to the previous modified enclosing symbol in the active file (`[m`).
+    PrevSymbol,
     /// Jump to the next visible file (`]f`).
     NextFile,
     /// Jump to the previous visible file (`[f`).
@@ -108,6 +112,8 @@ impl KeyAction {
         Self::ScrollLineEnd,
         Self::NextHunk,
         Self::PrevHunk,
+        Self::NextSymbol,
+        Self::PrevSymbol,
         Self::NextFile,
         Self::PrevFile,
         Self::HalfPageDown,
@@ -156,6 +162,8 @@ impl KeyAction {
             Self::ScrollLineEnd => "scroll_line_end",
             Self::NextHunk => "next_hunk",
             Self::PrevHunk => "prev_hunk",
+            Self::NextSymbol => "next_symbol",
+            Self::PrevSymbol => "prev_symbol",
             Self::NextFile => "next_file",
             Self::PrevFile => "prev_file",
             Self::HalfPageDown => "half_page_down",
@@ -205,6 +213,8 @@ impl KeyAction {
             Self::ScrollLineEnd => "$",
             Self::NextHunk => "]h",
             Self::PrevHunk => "[h",
+            Self::NextSymbol => "]m",
+            Self::PrevSymbol => "[m",
             Self::NextFile => "]f",
             Self::PrevFile => "[f",
             Self::HalfPageDown => "ctrl+d",
@@ -256,6 +266,8 @@ impl FromStr for KeyAction {
             "scroll_line_end" => Ok(Self::ScrollLineEnd),
             "next_hunk" => Ok(Self::NextHunk),
             "prev_hunk" => Ok(Self::PrevHunk),
+            "next_symbol" => Ok(Self::NextSymbol),
+            "prev_symbol" => Ok(Self::PrevSymbol),
             "next_file" => Ok(Self::NextFile),
             "prev_file" => Ok(Self::PrevFile),
             "half_page_down" => Ok(Self::HalfPageDown),
@@ -870,6 +882,8 @@ mod tests {
         let config = KeybindingsBuilder::new().build().unwrap();
         assert_eq!(config.bindings().len(), KeyAction::ALL.len());
         assert_eq!(config.get(KeyAction::NextHunk).to_string(), "]h");
+        assert_eq!(config.get(KeyAction::NextSymbol).to_string(), "]m");
+        assert_eq!(config.get(KeyAction::PrevSymbol).to_string(), "[m");
         assert_eq!(config.get(KeyAction::NextFile).to_string(), "]f");
         assert_eq!(config.get(KeyAction::PrevFile).to_string(), "[f");
         assert_eq!(config.get(KeyAction::HalfPageDown).to_string(), "ctrl+d");
@@ -909,6 +923,14 @@ mod tests {
         assert_eq!(
             "toggle_diff_layout".parse::<KeyAction>(),
             Ok(KeyAction::ToggleDiffLayout)
+        );
+        assert_eq!(
+            "next_symbol".parse::<KeyAction>(),
+            Ok(KeyAction::NextSymbol)
+        );
+        assert_eq!(
+            "prev_symbol".parse::<KeyAction>(),
+            Ok(KeyAction::PrevSymbol)
         );
         for &action in KeyAction::ALL {
             assert_eq!(action.as_str().parse::<KeyAction>(), Ok(action));

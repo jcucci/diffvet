@@ -14,6 +14,7 @@ pub mod intraline;
 pub mod keymap;
 pub mod search;
 pub mod state;
+pub mod symbols;
 pub mod terminal;
 pub mod theme;
 pub mod ui;
@@ -56,6 +57,14 @@ pub use state::{
     SIDEBAR_MIN_SPLIT_WIDTH, SIDEBAR_MIN_WIDTH, SIDEBAR_RESIZE_STEP, SidebarRow, SmellTriageState,
     SplitCell, compute_sidebar_width, default_sidebar_width, sidebar_pane_gap,
     sidebar_width_bounds,
+};
+pub use symbols::{
+    BREADCRUMB_SEPARATOR, BreadcrumbPart, BreadcrumbPartRole, FileSymbols,
+    MIN_BREADCRUMB_PANE_HEIGHT, MIN_BREADCRUMB_PANE_WIDTH, ModifiedSymbolTarget,
+    ResolvedSymbolChain, SymbolSegment, SymbolSide, build_file_symbols,
+    build_file_symbols_with_compiled_overrides, build_file_symbols_with_languages,
+    collect_modified_symbol_targets, find_cursor_symbol_target_index, format_breadcrumb_segments,
+    resolve_row_symbol_chain, should_show_sticky_breadcrumb,
 };
 pub use terminal::{TerminalGuard, run_review};
 pub use theme::{ResolvedTheme, ansi_color_to_ratatui, color_spec_to_ratatui};
