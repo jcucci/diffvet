@@ -14,8 +14,22 @@ use ratatui::style::Style;
 use ratatui::text::Span;
 
 use crate::context::HunkContextExpansion;
+use crate::intraline::{IntralineSpan, IntralineSpanKind};
 use crate::search::SearchMatch;
+use crate::theme::ResolvedTheme;
 use crate::ui::char_display_width;
+
+/// Optional intra-line token/delimiter diff overlay layered atop syntax highlights and beneath
+/// in-diff search match overlays in [`render_diff_code_spans_with_intraline`].
+#[derive(Debug, Clone, Copy)]
+pub struct IntralineHighlightOverlay<'a> {
+    /// Sorted, non-overlapping intra-line decoration spans over line-relative UTF-8 byte offsets.
+    pub spans: &'a [IntralineSpan],
+    /// Diff line kind (`Added` or `Removed`) determining add/remove emphasis styling.
+    pub diff_kind: DiffLineKind,
+    /// Active resolved theme used to compose emphasis and indentation-dimming styles.
+    pub theme: &'a ResolvedTheme,
+}
 
 /// Optional in-diff search match overlay layered atop syntax highlights in [`render_diff_code_spans`].
 #[derive(Debug, Clone, Copy)]
@@ -393,6 +407,43 @@ pub fn render_diff_code_spans(
     max_width: usize,
     base_style: Style,
     search_overlay: Option<SearchHighlightOverlay<'_>>,
+    style_for_kind: impl FnMut(HighlightKind) -> Style,
+) -> (Vec<Span<'static>>, usize) {
+    render_diff_code_spans_with_intraline(
+        raw_content,
+        line_spans,
+        scroll_x,
+        max_width,
+        base_style,
+        None,
+        search_overlay,
+        style_for_kind,
+    )
+}
+
+/// Converts raw source line text, syntax [`LineHighlightSpan`]s, optional intra-line diff
+/// decorations ([`IntralineHighlightOverlay`]), horizontal cell offset (`scroll_x`), and an
+/// optional [`SearchHighlightOverlay`] into sanitized, tab-expanded, width-clipped Ratatui
+/// [`Span`]s.
+///
+/// Layer precedence (highest to lowest):
+/// 1. In-diff `/` search match highlights (`search_overlay`)
+/// 2. Intra-line token emphasis or leading-indentation dimming (`intraline_overlay`)
+/// 3. Tree-sitter syntax foreground colors (`line_spans`)
+/// 4. Base diff line style (`base_style`)
+#[must_use]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Pure span composer layers syntax, intra-line diff, search matches, and horizontal scroll in one pass"
+)]
+pub fn render_diff_code_spans_with_intraline(
+    raw_content: &str,
+    line_spans: &[LineHighlightSpan],
+    scroll_x: usize,
+    max_width: usize,
+    base_style: Style,
+    intraline_overlay: Option<IntralineHighlightOverlay<'_>>,
+    search_overlay: Option<SearchHighlightOverlay<'_>>,
     mut style_for_kind: impl FnMut(HighlightKind) -> Style,
 ) -> (Vec<Span<'static>>, usize) {
     if max_width == 0 {
@@ -418,18 +469,29 @@ pub fn render_diff_code_spans(
 
     let mut acc = SpanAccumulator::new(char_budget, scroll_x);
     let mut span_idx = 0usize;
+    let mut intraline_idx = 0usize;
     let mut match_idx = 0usize;
 
     for (byte_pos, ch) in raw_content.char_indices() {
         let active_kind = active_highlight_at(line_spans, &mut span_idx, byte_pos);
-        let style = if let Some(overlay) = search_overlay {
-            if let Some(search_style) = active_search_style(overlay, &mut match_idx, byte_pos) {
-                search_style
-            } else {
-                active_kind.map_or(base_style, &mut style_for_kind)
-            }
+        let intraline_kind = intraline_overlay
+            .and_then(|ov| active_intraline_at(ov.spans, &mut intraline_idx, byte_pos));
+
+        let style = if let Some(search_style) =
+            search_overlay.and_then(|ov| active_search_style(ov, &mut match_idx, byte_pos))
+        {
+            search_style
         } else {
-            active_kind.map_or(base_style, &mut style_for_kind)
+            let mut styled = active_kind.map_or(base_style, &mut style_for_kind);
+            if let (Some(ov), Some(kind)) = (intraline_overlay, intraline_kind) {
+                styled = match kind {
+                    IntralineSpanKind::Emphasis => {
+                        ov.theme.apply_intraline_emphasis(styled, ov.diff_kind)
+                    }
+                    IntralineSpanKind::IndentDim => ov.theme.apply_intraline_indent_dim(styled),
+                };
+            }
+            styled
         };
         if !acc.push_raw_char(ch, style, needs_truncation) {
             break;
@@ -437,6 +499,29 @@ pub fn render_diff_code_spans(
     }
 
     acc.finish(needs_truncation, base_style)
+}
+
+fn active_span_at<T, R>(
+    spans: &[T],
+    idx: &mut usize,
+    byte_pos: usize,
+    extract: impl Fn(&T) -> (usize, usize, R),
+) -> Option<R> {
+    while *idx < spans.len() && extract(&spans[*idx]).1 <= byte_pos {
+        *idx += 1;
+    }
+    spans.get(*idx).and_then(|span| {
+        let (start, end, val) = extract(span);
+        (start <= byte_pos && byte_pos < end).then_some(val)
+    })
+}
+
+fn active_intraline_at(
+    spans: &[IntralineSpan],
+    idx: &mut usize,
+    byte_pos: usize,
+) -> Option<IntralineSpanKind> {
+    active_span_at(spans, idx, byte_pos, |s| (s.start_byte, s.end_byte, s.kind))
 }
 
 fn active_search_style(
@@ -464,13 +549,9 @@ fn active_highlight_at(
     span_idx: &mut usize,
     byte_pos: usize,
 ) -> Option<HighlightKind> {
-    while *span_idx < line_spans.len() && line_spans[*span_idx].end_byte <= byte_pos {
-        *span_idx += 1;
-    }
-    line_spans
-        .get(*span_idx)
-        .filter(|s| s.start_byte <= byte_pos && byte_pos < s.end_byte)
-        .map(|s| s.kind)
+    active_span_at(line_spans, span_idx, byte_pos, |s| {
+        (s.start_byte, s.end_byte, s.kind)
+    })
 }
 
 struct SpanAccumulator {
@@ -763,5 +844,111 @@ mod tests {
         let (zero, w0) = render_highlighted_spans(raw, &line_spans, 0, base, |_| kw);
         assert_eq!(w0, 0);
         assert_eq!(zero, Vec::new());
+    }
+
+    fn render_intraline_fixture(
+        scroll_x: usize,
+        width: usize,
+    ) -> (Vec<ratatui::text::Span<'static>>, usize) {
+        use diffvet_core::{DiffLineKind, ThemePreset};
+
+        use crate::intraline::{IntralineSpan, IntralineSpanKind};
+        use crate::theme::ResolvedTheme;
+
+        use super::{IntralineHighlightOverlay, render_diff_code_spans_with_intraline};
+
+        let theme = ResolvedTheme::from_preset(ThemePreset::Dark);
+        let raw = "\tlet msg = \"日本語_fresh\";";
+        let let_start = raw.find("let").unwrap();
+        let str_start = raw.find("\"日本語").unwrap();
+        let str_end = raw.rfind('"').unwrap() + 1;
+        let fresh_start = raw.find("fresh").unwrap();
+
+        let syntax_spans = [
+            LineHighlightSpan {
+                start_byte: let_start,
+                end_byte: let_start + 3,
+                kind: HighlightKind::Keyword,
+            },
+            LineHighlightSpan {
+                start_byte: str_start,
+                end_byte: str_end,
+                kind: HighlightKind::String,
+            },
+        ];
+        let intraline_spans = [
+            IntralineSpan {
+                start_byte: 0,
+                end_byte: 1,
+                kind: IntralineSpanKind::IndentDim,
+            },
+            IntralineSpan {
+                start_byte: str_start,
+                end_byte: str_end,
+                kind: IntralineSpanKind::Emphasis,
+            },
+        ];
+        let search_matches = [SearchMatch {
+            row_index: 0,
+            start_byte: fresh_start,
+            end_byte: fresh_start + 5,
+        }];
+        let base = theme.diff_code_base_style(DiffLineKind::Added, false, true);
+        let intraline = IntralineHighlightOverlay {
+            spans: &intraline_spans,
+            diff_kind: DiffLineKind::Added,
+            theme: &theme,
+        };
+        let search = SearchHighlightOverlay {
+            matches: &search_matches,
+            active_span: Some((fresh_start, fresh_start + 5)),
+            match_style: theme.search_match_style(),
+            current_match_style: theme.search_current_match_style(),
+        };
+        render_diff_code_spans_with_intraline(
+            raw,
+            &syntax_spans,
+            scroll_x,
+            width,
+            base,
+            Some(intraline),
+            Some(search),
+            |hk| theme.syntax_style(hk, DiffLineKind::Added, false),
+        )
+    }
+
+    #[test]
+    fn layers_syntax_intraline_emphasis_indent_dim_and_search_across_tabs_and_wide_chars() {
+        use diffvet_core::{ThemePreset, ThemeToken};
+
+        use crate::theme::ResolvedTheme;
+
+        let theme = ResolvedTheme::from_preset(ThemePreset::Dark);
+        let emph_bg = Some(theme.color(ThemeToken::DiffAddEmphasisBg));
+
+        let (spans, _) = render_intraline_fixture(0, 80);
+        assert_eq!(spans[0].content, "    ");
+        assert!(spans[0].style.add_modifier.contains(Modifier::DIM));
+        assert_ne!(spans[0].style.bg, emph_bg);
+        assert!(spans.iter().any(|s| s.content == "let"
+            && s.style.fg == Some(theme.color(ThemeToken::SyntaxKeyword))
+            && s.style.bg == Some(theme.color(ThemeToken::DiffAddBg))));
+        assert!(spans.iter().any(|s| s.content == "\"日本語_"
+            && s.style.fg == Some(theme.color(ThemeToken::SyntaxString))
+            && s.style.bg == emph_bg));
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.content == "fresh" && s.style == theme.search_current_match_style())
+        );
+
+        let (scrolled, w) = render_intraline_fixture(16, 16);
+        let scrolled_text: String = scrolled.iter().map(|s| s.content.as_ref()).collect();
+        assert!(
+            scrolled_text.starts_with(" 本語_fresh"),
+            "scrolled text: {scrolled_text:?}"
+        );
+        assert_eq!(w, 13);
+        assert_eq!(scrolled[0].style.bg, emph_bg);
     }
 }

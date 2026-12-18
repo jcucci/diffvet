@@ -10,6 +10,7 @@ pub mod composer;
 pub mod context;
 pub mod editor_handoff;
 pub mod highlight;
+pub mod intraline;
 pub mod keymap;
 pub mod search;
 pub mod state;
@@ -33,8 +34,11 @@ pub use editor_handoff::{
     strip_editor_comments,
 };
 pub use highlight::{
-    FileHighlights, SearchHighlightOverlay, build_file_highlights, render_diff_code_spans,
-    render_highlighted_spans,
+    FileHighlights, IntralineHighlightOverlay, SearchHighlightOverlay, build_file_highlights,
+    render_diff_code_spans, render_diff_code_spans_with_intraline, render_highlighted_spans,
+};
+pub use intraline::{
+    FileIntralineDiff, IntralineSpan, IntralineSpanKind, build_file_intraline_diff, diff_line_pair,
 };
 pub use keymap::{
     DEFAULT_CHORD_TIMEOUT, DispatchOutcome, FooterHint, HelpEntry, HelpGroup, KeyDispatcher,

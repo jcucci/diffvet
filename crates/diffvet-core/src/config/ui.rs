@@ -193,6 +193,8 @@ pub struct UiConfig {
     pub line_numbers: LineNumberMode,
     /// Whether Tree-sitter syntax highlighting is enabled in the diff pane.
     pub syntax_highlighting: bool,
+    /// Whether intra-line token and delimiter-aware diff highlighting is enabled in the diff pane.
+    pub intraline_diff: bool,
     /// Pane border style (`rounded`, `plain`, `double`, or `thick`).
     pub border_style: BorderStyle,
     /// Whether the file sidebar pane is visible when starting `diffvet review`.
@@ -207,6 +209,7 @@ impl Default for UiConfig {
             editor_mode: EditorMode::Vim,
             line_numbers: LineNumberMode::Hybrid,
             syntax_highlighting: true,
+            intraline_diff: true,
             border_style: BorderStyle::Rounded,
             show_sidebar: true,
             sidebar_width: None,
@@ -230,6 +233,9 @@ impl UiConfig {
         }
         if let Some(syntax_highlighting) = raw.syntax_highlighting {
             self.syntax_highlighting = syntax_highlighting;
+        }
+        if let Some(intraline_diff) = raw.intraline_diff {
+            self.intraline_diff = intraline_diff;
         }
         if let Some(border_style) = raw.border_style {
             self.border_style =
@@ -261,6 +267,7 @@ pub(crate) struct RawUiConfig {
     pub(crate) editor_mode: Option<String>,
     pub(crate) line_numbers: Option<String>,
     pub(crate) syntax_highlighting: Option<bool>,
+    pub(crate) intraline_diff: Option<bool>,
     pub(crate) border_style: Option<String>,
     pub(crate) show_sidebar: Option<bool>,
     pub(crate) sidebar_width: Option<u16>,
@@ -268,7 +275,10 @@ pub(crate) struct RawUiConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::LineNumberMode;
+    use std::path::Path;
+
+    use super::{LineNumberMode, UiConfig};
+    use crate::Config;
 
     #[test]
     fn line_number_mode_cycles_through_all_four_modes() {
@@ -276,5 +286,18 @@ mod tests {
         assert_eq!(LineNumberMode::Absolute.next(), LineNumberMode::Relative);
         assert_eq!(LineNumberMode::Relative.next(), LineNumberMode::Off);
         assert_eq!(LineNumberMode::Off.next(), LineNumberMode::Hybrid);
+    }
+
+    #[test]
+    fn intraline_diff_defaults_true_and_parses_override() {
+        assert!(UiConfig::default().intraline_diff);
+
+        let disabled =
+            Config::from_toml_str("[ui]\nintraline_diff = false\n", Path::new("ui.toml")).unwrap();
+        assert!(!disabled.ui.intraline_diff);
+
+        let enabled =
+            Config::from_toml_str("[ui]\nintraline_diff = true\n", Path::new("ui.toml")).unwrap();
+        assert!(enabled.ui.intraline_diff);
     }
 }

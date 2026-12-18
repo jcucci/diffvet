@@ -11,40 +11,42 @@ use diffvet_core::{
 use diffvet_langs::HighlightKind;
 use ratatui::style::{Color, Modifier, Style};
 
-const TOKEN_COUNT: usize = 30;
+const TOKEN_COUNT: usize = 32;
 
 const fn token_index(token: ThemeToken) -> usize {
     match token {
         ThemeToken::DiffAddFg => 0,
         ThemeToken::DiffAddBg => 1,
-        ThemeToken::DiffDelFg => 2,
-        ThemeToken::DiffDelBg => 3,
-        ThemeToken::DiffHunkHeader => 4,
-        ThemeToken::DiffContextFg => 5,
-        ThemeToken::SmellError => 6,
-        ThemeToken::SmellWarn => 7,
-        ThemeToken::SmellInfo => 8,
-        ThemeToken::LaneFlagged => 9,
-        ThemeToken::LaneCore => 10,
-        ThemeToken::LaneMechanical => 11,
-        ThemeToken::Accent => 12,
-        ThemeToken::Border => 13,
-        ThemeToken::BorderFocused => 14,
-        ThemeToken::SelectionFg => 15,
-        ThemeToken::SelectionBg => 16,
-        ThemeToken::TextFg => 17,
-        ThemeToken::TextMuted => 18,
-        ThemeToken::Background => 19,
-        ThemeToken::LineNumberFg => 20,
-        ThemeToken::LineNumberActive => 21,
-        ThemeToken::Approved => 22,
-        ThemeToken::SyntaxKeyword => 23,
-        ThemeToken::SyntaxString => 24,
-        ThemeToken::SyntaxComment => 25,
-        ThemeToken::SyntaxFunction => 26,
-        ThemeToken::SyntaxType => 27,
-        ThemeToken::SyntaxNumber => 28,
-        ThemeToken::SyntaxOperator => 29,
+        ThemeToken::DiffAddEmphasisBg => 2,
+        ThemeToken::DiffDelFg => 3,
+        ThemeToken::DiffDelBg => 4,
+        ThemeToken::DiffDelEmphasisBg => 5,
+        ThemeToken::DiffHunkHeader => 6,
+        ThemeToken::DiffContextFg => 7,
+        ThemeToken::SmellError => 8,
+        ThemeToken::SmellWarn => 9,
+        ThemeToken::SmellInfo => 10,
+        ThemeToken::LaneFlagged => 11,
+        ThemeToken::LaneCore => 12,
+        ThemeToken::LaneMechanical => 13,
+        ThemeToken::Accent => 14,
+        ThemeToken::Border => 15,
+        ThemeToken::BorderFocused => 16,
+        ThemeToken::SelectionFg => 17,
+        ThemeToken::SelectionBg => 18,
+        ThemeToken::TextFg => 19,
+        ThemeToken::TextMuted => 20,
+        ThemeToken::Background => 21,
+        ThemeToken::LineNumberFg => 22,
+        ThemeToken::LineNumberActive => 23,
+        ThemeToken::Approved => 24,
+        ThemeToken::SyntaxKeyword => 25,
+        ThemeToken::SyntaxString => 26,
+        ThemeToken::SyntaxComment => 27,
+        ThemeToken::SyntaxFunction => 28,
+        ThemeToken::SyntaxType => 29,
+        ThemeToken::SyntaxNumber => 30,
+        ThemeToken::SyntaxOperator => 31,
     }
 }
 
@@ -399,6 +401,53 @@ impl ResolvedTheme {
         style
     }
 
+    /// Returns the effective intra-line emphasis background color for `diff_kind`, or `None` when
+    /// unset (`Color::Reset`, such as the default terminal-native `ansi` preset).
+    #[must_use]
+    pub fn diff_emphasis_bg(&self, diff_kind: DiffLineKind) -> Option<Color> {
+        let bg = match diff_kind {
+            DiffLineKind::Added => self.color(ThemeToken::DiffAddEmphasisBg),
+            DiffLineKind::Removed => self.color(ThemeToken::DiffDelEmphasisBg),
+            DiffLineKind::Context => Color::Reset,
+        };
+        (bg != Color::Reset).then_some(bg)
+    }
+
+    /// Layers intra-line novel-token emphasis onto an existing diff/syntax `style`.
+    ///
+    /// - Truecolor presets (and any explicit `[theme]` `diff_add_emphasis_bg` /
+    ///   `diff_del_emphasis_bg` override) swap in the stronger emphasis background while
+    ///   preserving Tree-sitter syntax foreground colors and enforcing `fg != bg`.
+    /// - When the emphasis background resolves to `Color::Reset` (default `ansi` preset),
+    ///   falls back to `BOLD | UNDERLINED` so changed tokens remain unmistakable without
+    ///   injecting opaque RGB backgrounds into the user's terminal palette.
+    #[must_use]
+    pub fn apply_intraline_emphasis(&self, mut style: Style, diff_kind: DiffLineKind) -> Style {
+        if diff_kind == DiffLineKind::Context {
+            return style;
+        }
+        if let Some(bg) = self.diff_emphasis_bg(diff_kind) {
+            if let Some(fg) = style.fg {
+                style = style.fg(self.legible_fg(fg, Some(bg)));
+            }
+            style.bg(bg)
+        } else {
+            style.add_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+        }
+    }
+
+    /// Layers leading-indentation dimming onto `style` for whitespace-only indentation shifts,
+    /// muting the shifted whitespace instead of emphasizing it with `diff_*_emphasis_bg`.
+    #[must_use]
+    pub fn apply_intraline_indent_dim(&self, style: Style) -> Style {
+        let canvas_bg = self.color(ThemeToken::Background);
+        style
+            .fg(self.color(ThemeToken::TextMuted))
+            .bg(canvas_bg)
+            .remove_modifier(Modifier::BOLD | Modifier::UNDERLINED)
+            .add_modifier(Modifier::DIM)
+    }
+
     /// Layered style for a syntax-highlighted token inside on-demand expanded context (`e`).
     #[must_use]
     pub fn expanded_context_syntax_style(&self, kind: HighlightKind, is_cursor: bool) -> Style {
@@ -477,8 +526,10 @@ const fn ansi_palette() -> [Color; TOKEN_COUNT] {
     palette_from_entries([
         (ThemeToken::DiffAddFg, Color::Green),
         (ThemeToken::DiffAddBg, Color::Reset),
+        (ThemeToken::DiffAddEmphasisBg, Color::Reset),
         (ThemeToken::DiffDelFg, Color::Red),
         (ThemeToken::DiffDelBg, Color::Reset),
+        (ThemeToken::DiffDelEmphasisBg, Color::Reset),
         (ThemeToken::DiffHunkHeader, Color::Cyan),
         (ThemeToken::DiffContextFg, Color::Reset),
         (ThemeToken::SmellError, Color::LightRed),
@@ -513,8 +564,10 @@ const fn dark_palette() -> [Color; TOKEN_COUNT] {
     palette_from_entries([
         (ThemeToken::DiffAddFg, Color::Rgb(0x7e, 0xe7, 0x87)),
         (ThemeToken::DiffAddBg, Color::Rgb(0x12, 0x2b, 0x1e)),
+        (ThemeToken::DiffAddEmphasisBg, Color::Rgb(0x24, 0x54, 0x37)),
         (ThemeToken::DiffDelFg, Color::Rgb(0xff, 0x7b, 0x72)),
         (ThemeToken::DiffDelBg, Color::Rgb(0x36, 0x17, 0x1a)),
+        (ThemeToken::DiffDelEmphasisBg, Color::Rgb(0x6b, 0x29, 0x30)),
         (ThemeToken::DiffHunkHeader, Color::Rgb(0x79, 0xc0, 0xff)),
         (ThemeToken::DiffContextFg, Color::Rgb(0xc9, 0xd1, 0xd9)),
         (ThemeToken::SmellError, Color::Rgb(0xf8, 0x51, 0x49)),
@@ -549,8 +602,10 @@ const fn light_palette() -> [Color; TOKEN_COUNT] {
     palette_from_entries([
         (ThemeToken::DiffAddFg, Color::Rgb(0x11, 0x63, 0x29)),
         (ThemeToken::DiffAddBg, Color::Rgb(0xda, 0xfb, 0xe1)),
+        (ThemeToken::DiffAddEmphasisBg, Color::Rgb(0xa6, 0xf3, 0xb8)),
         (ThemeToken::DiffDelFg, Color::Rgb(0x82, 0x07, 0x1e)),
         (ThemeToken::DiffDelBg, Color::Rgb(0xff, 0xeb, 0xe9)),
+        (ThemeToken::DiffDelEmphasisBg, Color::Rgb(0xff, 0xc1, 0xba)),
         (ThemeToken::DiffHunkHeader, Color::Rgb(0x05, 0x50, 0xae)),
         (ThemeToken::DiffContextFg, Color::Rgb(0x1f, 0x23, 0x28)),
         (ThemeToken::SmellError, Color::Rgb(0xcf, 0x22, 0x2e)),
@@ -585,8 +640,10 @@ const fn catppuccin_palette() -> [Color; TOKEN_COUNT] {
     palette_from_entries([
         (ThemeToken::DiffAddFg, Color::Rgb(0xa6, 0xe3, 0xa1)),
         (ThemeToken::DiffAddBg, Color::Rgb(0x23, 0x34, 0x2c)),
+        (ThemeToken::DiffAddEmphasisBg, Color::Rgb(0x36, 0x55, 0x45)),
         (ThemeToken::DiffDelFg, Color::Rgb(0xf3, 0x8b, 0xa8)),
         (ThemeToken::DiffDelBg, Color::Rgb(0x3a, 0x22, 0x2e)),
+        (ThemeToken::DiffDelEmphasisBg, Color::Rgb(0x63, 0x36, 0x4b)),
         (ThemeToken::DiffHunkHeader, Color::Rgb(0x89, 0xb4, 0xfa)),
         (ThemeToken::DiffContextFg, Color::Rgb(0xcd, 0xd6, 0xf4)),
         (ThemeToken::SmellError, Color::Rgb(0xf3, 0x8b, 0xa8)),
@@ -621,8 +678,10 @@ const fn tokyo_night_palette() -> [Color; TOKEN_COUNT] {
     palette_from_entries([
         (ThemeToken::DiffAddFg, Color::Rgb(0x9e, 0xce, 0x6a)),
         (ThemeToken::DiffAddBg, Color::Rgb(0x20, 0x30, 0x2b)),
+        (ThemeToken::DiffAddEmphasisBg, Color::Rgb(0x32, 0x50, 0x42)),
         (ThemeToken::DiffDelFg, Color::Rgb(0xf7, 0x76, 0x8e)),
         (ThemeToken::DiffDelBg, Color::Rgb(0x37, 0x22, 0x2c)),
+        (ThemeToken::DiffDelEmphasisBg, Color::Rgb(0x5e, 0x33, 0x45)),
         (ThemeToken::DiffHunkHeader, Color::Rgb(0x7d, 0xcf, 0xff)),
         (ThemeToken::DiffContextFg, Color::Rgb(0xc0, 0xca, 0xf5)),
         (ThemeToken::SmellError, Color::Rgb(0xf7, 0x76, 0x8e)),
@@ -810,5 +869,91 @@ border_focused = "208"
                 .fg,
             Some(Color::Rgb(0xff, 0xff, 0xff))
         );
+    }
+
+    #[test]
+    fn ansi_intraline_emphasis_uses_modifier_fallback_and_respects_overrides() {
+        use diffvet_langs::HighlightKind;
+        use ratatui::style::Modifier;
+
+        let ansi = ResolvedTheme::from_preset(ThemePreset::Ansi);
+        assert_eq!(ansi.diff_emphasis_bg(DiffLineKind::Added), None);
+        assert_eq!(ansi.diff_emphasis_bg(DiffLineKind::Removed), None);
+        let ansi_add = ansi.apply_intraline_emphasis(
+            ansi.syntax_style(HighlightKind::String, DiffLineKind::Added, false),
+            DiffLineKind::Added,
+        );
+        assert_eq!(ansi_add.bg, None);
+        assert_eq!(ansi_add.fg, Some(Color::Green));
+        assert!(
+            ansi_add
+                .add_modifier
+                .contains(Modifier::BOLD | Modifier::UNDERLINED)
+        );
+
+        let custom_ansi_cfg = Config::from_toml_str(
+            "[theme]\npreset = \"ansi\"\ndiff_add_emphasis_bg = \"#1f4f32\"\ndiff_del_emphasis_bg = 52\n",
+            Path::new("ansi-emph.toml"),
+        )
+        .unwrap();
+        let custom_ansi = ResolvedTheme::from_config(&custom_ansi_cfg.theme);
+        assert_eq!(
+            custom_ansi.diff_emphasis_bg(DiffLineKind::Added),
+            Some(Color::Rgb(0x1f, 0x4f, 0x32))
+        );
+        assert_eq!(
+            custom_ansi.diff_emphasis_bg(DiffLineKind::Removed),
+            Some(Color::Indexed(52))
+        );
+    }
+
+    #[test]
+    fn truecolor_presets_define_legible_intraline_emphasis_and_indent_dim() {
+        use diffvet_langs::HighlightKind;
+        use ratatui::style::Modifier;
+
+        let all_syntax = [
+            HighlightKind::Keyword,
+            HighlightKind::String,
+            HighlightKind::Comment,
+            HighlightKind::Function,
+            HighlightKind::Type,
+            HighlightKind::Number,
+            HighlightKind::Operator,
+        ];
+        for preset in [
+            ThemePreset::Dark,
+            ThemePreset::Light,
+            ThemePreset::Catppuccin,
+            ThemePreset::TokyoNight,
+        ] {
+            let theme = ResolvedTheme::from_preset(preset);
+            let add_emph = theme
+                .diff_emphasis_bg(DiffLineKind::Added)
+                .expect("truecolor add emphasis");
+            let del_emph = theme
+                .diff_emphasis_bg(DiffLineKind::Removed)
+                .expect("truecolor del emphasis");
+            assert_ne!(add_emph, theme.color(ThemeToken::DiffAddBg));
+            assert_ne!(del_emph, theme.color(ThemeToken::DiffDelBg));
+
+            for hk in all_syntax {
+                for diff_kind in [DiffLineKind::Added, DiffLineKind::Removed] {
+                    let styled = theme.apply_intraline_emphasis(
+                        theme.syntax_style(hk, diff_kind, false),
+                        diff_kind,
+                    );
+                    assert_ne!(styled.fg, styled.bg);
+                }
+            }
+
+            let indent_dim = theme.apply_intraline_indent_dim(theme.diff_code_base_style(
+                DiffLineKind::Added,
+                true,
+                true,
+            ));
+            assert!(indent_dim.add_modifier.contains(Modifier::DIM));
+            assert_ne!(indent_dim.bg, Some(add_emph));
+        }
     }
 }

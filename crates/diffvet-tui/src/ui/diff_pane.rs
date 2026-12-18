@@ -17,7 +17,11 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 
 use crate::composer::{CommentEntry, format_anchor_badge};
-use crate::highlight::{FileHighlights, SearchHighlightOverlay, render_diff_code_spans};
+use crate::highlight::{
+    FileHighlights, IntralineHighlightOverlay, SearchHighlightOverlay, render_diff_code_spans,
+    render_diff_code_spans_with_intraline,
+};
+use crate::intraline::FileIntralineDiff;
 use crate::state::{AppState, DiffRow, FocusPane, HunkReviewState, SmellTriageState};
 use crate::theme::ResolvedTheme;
 use crate::ui::{border_type, display_width, sanitize_display_text, truncate_right};
@@ -251,6 +255,7 @@ fn render_row(
             gutter,
             inner_width,
             state.selected_file_highlights(),
+            state.selected_file_intraline(),
             search_overlay,
             theme,
         ),
@@ -533,6 +538,7 @@ fn render_diff_line(
     gutter: GutterMetrics,
     inner_width: usize,
     highlights: Option<&FileHighlights>,
+    intraline: Option<&FileIntralineDiff>,
     search_overlay: Option<SearchHighlightOverlay<'_>>,
     theme: &ResolvedTheme,
 ) -> Line<'static> {
@@ -570,12 +576,22 @@ fn render_diff_line(
     });
     let base_code_style = theme.diff_code_base_style(kind, is_cursor, syntax_active);
 
-    let (code_spans, used_width) = render_diff_code_spans(
+    let intraline_overlay = intraline
+        .map(|il| il.for_diff_line(hunk_index, line_index))
+        .filter(|spans| !spans.is_empty())
+        .map(|spans| IntralineHighlightOverlay {
+            spans,
+            diff_kind: kind,
+            theme,
+        });
+
+    let (code_spans, used_width) = render_diff_code_spans_with_intraline(
         content,
         line_spans,
         scroll_x,
         content_budget,
         base_code_style,
+        intraline_overlay,
         search_overlay,
         |hk| theme.syntax_style(hk, kind, is_cursor),
     );
