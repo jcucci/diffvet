@@ -32,7 +32,9 @@ use crate::config::{
 };
 use crate::diff::{DiffSet, FileDiff, HunkId};
 
-pub use ast_diff::{AstDiffRunner, AstDiffSet, AstFileDiff, AstSkipReason, HunkLineMap};
+pub use ast_diff::{
+    AstDiffRunner, AstDiffSet, AstFileDiff, AstSkipReason, DeletedFileMoveBlocks, HunkLineMap,
+};
 pub use custom::evaluate_custom_rules;
 pub use heuristics::{
     CodeMatchKind, CodePattern, CommentDirective, CommentDirectiveKind, HeuristicRegistry,
@@ -575,6 +577,7 @@ impl RuleEngine {
                     diff,
                     config,
                     needs_fingerprints,
+                    force_ast,
                     &compiled_language_overrides,
                 )
             })
@@ -690,6 +693,7 @@ fn run_ast_diff(
     diff: &DiffSet,
     config: &Config,
     needs_fingerprints: bool,
+    collect_move_blocks: bool,
     compiled_language_overrides: &CompiledLanguageOverrides,
 ) -> AstDiffSet {
     let (duplicate_min_lines, duplicate_min_tokens) =
@@ -714,9 +718,15 @@ fn run_ast_diff(
         refine_sliders: config.mechanical.group_delimiter_hunks
             || config.mechanical.collapse_reindented_lines,
     };
+    let move_options = diffvet_langs::MoveFingerprintOptions {
+        min_lines: config.mechanical.move_min_lines,
+        min_tokens: config.mechanical.move_min_tokens,
+    };
     AstDiffRunner::with_options(registry, options)
         .with_equivalence_options(equivalence_options)
         .with_grouping_options(grouping_options)
+        .with_move_options(move_options)
+        .with_collect_move_blocks(collect_move_blocks)
         .with_language_overrides(compiled_language_overrides)
         .run(diff)
 }

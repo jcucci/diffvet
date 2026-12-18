@@ -8,8 +8,8 @@
 use std::fmt::Write as _;
 
 use diffvet_core::{
-    DiffLineKind, FileAnalysis, FileStatus, Finding, KeyAction, LineNumberMode, RuleSeverity,
-    ThemeToken,
+    DiffLineKind, FileAnalysis, FileStatus, Finding, HunkMoveProvenance, KeyAction, LineNumberMode,
+    MechanicalReason, MoveDirection, MoveKind, RuleSeverity, ThemeToken,
 };
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -478,6 +478,12 @@ fn render_split_line_row(
     state: &AppState,
     theme: &ResolvedTheme,
 ) -> Line<'static> {
+    let left_dimmed = left.is_some_and(|cell| {
+        is_unchanged_moved_line(state, hunk_index, cell.kind, cell.line_no, None)
+    });
+    let right_dimmed = right.is_some_and(|cell| {
+        is_unchanged_moved_line(state, hunk_index, cell.kind, None, cell.line_no)
+    });
     if let Some(layout) = ctx.split_layout {
         let left_search = search_overlay_for_row_side(state, theme, row_idx, SearchMatchSide::Left);
         let right_search =
@@ -494,13 +500,15 @@ fn render_split_line_row(
             state.selected_file_intraline(),
             left_search,
             right_search,
+            left_dimmed,
+            right_dimmed,
             theme,
         )
     } else if let Some(cell) = right.or(left) {
-        let fallback_side = if right.is_some() {
-            SearchMatchSide::Right
+        let (fallback_side, fallback_dimmed) = if right.is_some() {
+            (SearchMatchSide::Right, right_dimmed)
         } else {
-            SearchMatchSide::Left
+            (SearchMatchSide::Left, left_dimmed)
         };
         let fallback_search = search_overlay_for_row_side(state, theme, row_idx, fallback_side);
         render_diff_line(
@@ -518,6 +526,7 @@ fn render_split_line_row(
             state.selected_file_highlights(),
             state.selected_file_intraline(),
             fallback_search,
+            fallback_dimmed,
             theme,
         )
     } else {
@@ -562,6 +571,8 @@ fn render_diff_line_row(
     else {
         return Line::from("");
     };
+    let dimmed_moved =
+        is_unchanged_moved_line(state, *hunk_index, *kind, *old_line_no, *new_line_no);
     render_diff_line(
         *hunk_index,
         *line_index,
@@ -577,8 +588,63 @@ fn render_diff_line_row(
         state.selected_file_highlights(),
         state.selected_file_intraline(),
         search_overlay,
+        dimmed_moved,
         theme,
     )
+}
+
+fn is_unchanged_moved_line(
+    state: &AppState,
+    hunk_index: usize,
+    kind: DiffLineKind,
+    old_line_no: Option<u32>,
+    new_line_no: Option<u32>,
+) -> bool {
+    if state.is_raw_diff_mode() {
+        return false;
+    }
+    let Some(hunk) = state
+        .selected_file_analysis()
+        .and_then(|file| file.hunks.get(hunk_index))
+    else {
+        return false;
+    };
+    if hunk.move_provenance.is_empty() {
+        return false;
+    }
+    let (target_dir, Some(line_no)) = (
+        match kind {
+            DiffLineKind::Added => MoveDirection::MovedFrom,
+            DiffLineKind::Removed => MoveDirection::MovedTo,
+            DiffLineKind::Context => return false,
+        },
+        match kind {
+            DiffLineKind::Added => new_line_no,
+            DiffLineKind::Removed => old_line_no,
+            DiffLineKind::Context => None,
+        },
+    ) else {
+        return false;
+    };
+
+    hunk.move_provenance.iter().any(|prov| {
+        prov.direction == target_dir
+            && prov.kind == MoveKind::Modified
+            && prov.unchanged_local_lines.binary_search(&line_no).is_ok()
+    })
+}
+
+fn format_hunk_move_badge(provenance: &[HunkMoveProvenance]) -> Option<String> {
+    let primary = provenance
+        .iter()
+        .find(|p| p.direction == MoveDirection::MovedFrom)
+        .or_else(|| provenance.first())?;
+    let mut badge = primary.badge_label();
+    if provenance.len() > 1 {
+        let extra = provenance.len() - 1;
+        let _ = write!(badge, " +{extra}");
+    }
+    Some(badge)
 }
 
 fn render_hunk_header_row(
@@ -590,6 +656,7 @@ fn render_hunk_header_row(
     theme: &ResolvedTheme,
 ) -> Line<'static> {
     let DiffRow::HunkHeader {
+        hunk_index,
         hunk_id,
         lane,
         header,
@@ -602,12 +669,19 @@ fn render_hunk_header_row(
         hidden_line_count,
         expanded_label,
         grouped_member_count,
-        ..
     } = row
     else {
         return Line::from("");
     };
     let review_state = state.hunk_state(hunk_id);
+    let move_badge = if state.is_raw_diff_mode() {
+        None
+    } else {
+        state
+            .selected_file_analysis()
+            .and_then(|file| file.hunks.get(*hunk_index))
+            .and_then(|hunk| format_hunk_move_badge(&hunk.move_provenance))
+    };
     render_hunk_header(
         header,
         *lane,
@@ -615,6 +689,7 @@ fn render_hunk_header_row(
         *additions,
         *deletions,
         *mechanical_reason,
+        move_badge.as_deref(),
         *finding_count,
         *comment_count,
         *collapsed,
@@ -714,6 +789,7 @@ fn render_hunk_header(
     additions: usize,
     deletions: usize,
     mechanical_reason: Option<diffvet_core::MechanicalReason>,
+    move_badge: Option<&str>,
     finding_count: usize,
     comment_count: usize,
     collapsed: bool,
@@ -737,7 +813,9 @@ fn render_hunk_header(
         let _ = write!(suffix, " [grouped +{grouped_member_count}]");
     }
     if let Some(reason) = mechanical_reason {
-        let _ = write!(suffix, " [{reason}]");
+        if !(move_badge.is_some() && reason == MechanicalReason::MovedCode) {
+            let _ = write!(suffix, " [{reason}]");
+        }
     }
     if finding_count > 0 {
         let word = if finding_count == 1 {
@@ -756,6 +834,12 @@ fn render_hunk_header(
     } else if let Some(label) = expanded_label {
         let clean = sanitize_display_text(label);
         let _ = write!(suffix, " [ctx: {clean}]");
+    }
+    // Append move provenance badge last so long paths never crowd out higher-priority
+    // smell, note, or collapsed badges on narrow terminals.
+    if let Some(badge) = move_badge {
+        let clean = sanitize_display_text(badge);
+        let _ = write!(suffix, " [{clean}]");
     }
 
     let prefix_width = 1 + 1 + display_width(state_badge) + 1;
@@ -977,6 +1061,7 @@ fn render_diff_line(
     highlights: Option<&FileHighlights>,
     intraline: Option<&FileIntralineDiff>,
     search_overlay: Option<SearchHighlightOverlay<'_>>,
+    dimmed_moved: bool,
     theme: &ResolvedTheme,
 ) -> Line<'static> {
     let is_cursor = row_idx == cursor_row;
@@ -1004,14 +1089,20 @@ fn render_diff_line(
     let prefix_width = 1 + gutter_width + 1;
     let content_budget = inner_width.saturating_sub(prefix_width);
 
-    let sign_style = theme.diff_sign_style(kind, is_cursor);
+    let mut sign_style = theme.diff_sign_style(kind, is_cursor);
+    if dimmed_moved && !is_cursor {
+        sign_style = sign_style.add_modifier(Modifier::DIM);
+    }
     spans.push(Span::styled(sign, sign_style));
 
     let syntax_active = highlights.is_some_and(|h| h.is_active_for(kind));
     let line_spans = highlights.map_or(&[][..], |h| {
         h.for_diff_line(hunk_index, line_index, kind, old_line_no, new_line_no)
     });
-    let base_code_style = theme.diff_code_base_style(kind, is_cursor, syntax_active);
+    let mut base_code_style = theme.diff_code_base_style(kind, is_cursor, syntax_active);
+    if dimmed_moved && !is_cursor {
+        base_code_style = base_code_style.add_modifier(Modifier::DIM);
+    }
 
     let intraline_overlay = intraline
         .map(|il| il.for_diff_line(hunk_index, line_index))
@@ -1030,7 +1121,14 @@ fn render_diff_line(
         base_code_style,
         intraline_overlay,
         search_overlay,
-        |hk| theme.syntax_style(hk, kind, is_cursor),
+        |hk| {
+            let style = theme.syntax_style(hk, kind, is_cursor);
+            if dimmed_moved && !is_cursor {
+                style.add_modifier(Modifier::DIM)
+            } else {
+                style
+            }
+        },
     );
     spans.extend(code_spans);
 

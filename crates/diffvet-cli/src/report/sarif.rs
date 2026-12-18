@@ -936,6 +936,7 @@ mod tests {
             budget: empty_budget(0, 0, 0, 0),
             analyzer_metadata: Vec::new(),
             analyzer_diagnostics: Vec::new(),
+            moved_blocks: Vec::new(),
         };
 
         let raw = format_sarif(&report, None).unwrap();
@@ -993,6 +994,7 @@ mod tests {
             budget: empty_budget(2, 0, 1, 1),
             analyzer_metadata: Vec::new(),
             analyzer_diagnostics: Vec::new(),
+            moved_blocks: Vec::new(),
         };
 
         let resolution = CheckpointResolution {
@@ -1100,6 +1102,7 @@ mod tests {
             budget: empty_budget(2, 0, 2, 0),
             analyzer_metadata: Vec::new(),
             analyzer_diagnostics: Vec::new(),
+            moved_blocks: Vec::new(),
         };
 
         let raw = format_sarif(&report, None).unwrap();

@@ -8,9 +8,10 @@
 use std::path::{Path, PathBuf};
 
 use diffvet_langs::{
-    AstAnalysisOptions, DiffEquivalenceOptions, FileAstAnalysis, FileHunkGrouping,
-    GroupingDiffLine, GroupingHunkInput, GroupingLineKind, HunkAstKind, HunkGroupingOptions,
-    HunkLineSpan, LangError, LanguageRegistry, ParsedFile, TextSpan,
+    AstAnalysisOptions, DEFAULT_MOVE_MIN_LINES, DEFAULT_MOVE_MIN_TOKENS, DiffEquivalenceOptions,
+    FileAstAnalysis, FileHunkGrouping, GroupingDiffLine, GroupingHunkInput, GroupingLineKind,
+    HunkAstKind, HunkGroupingOptions, HunkLineSpan, LangError, LanguageRegistry, MoveBlock,
+    MoveFingerprintOptions, ParsedFile, TextSpan,
 };
 
 use crate::config::CompiledLanguageOverrides;
@@ -395,6 +396,10 @@ pub struct AstFileDiff {
     /// AST-aware slider boundary shifts, collapsible re-indented interior blocks, and
     /// orphan-delimiter hunk grouping metadata computed when both trees parsed cleanly.
     pub hunk_grouping: FileHunkGrouping,
+    /// Normalized AST move-candidate blocks extracted from the before-file (empty for newly added files).
+    pub before_move_blocks: Vec<MoveBlock>,
+    /// Normalized AST move-candidate blocks extracted from the after-file.
+    pub after_move_blocks: Vec<MoveBlock>,
 }
 
 impl AstFileDiff {
@@ -409,6 +414,20 @@ impl AstFileDiff {
     }
 }
 
+/// Extracted before-side [`MoveBlock`]s for a [`FileStatus::Deleted`] file so cross-file moves
+/// out of completely deleted files are detected without re-parsing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeletedFileMoveBlocks {
+    /// Index of this deleted file in [`DiffSet::files`].
+    pub file_index: usize,
+    /// Repository-relative path of the deleted file.
+    pub path: PathBuf,
+    /// Canonical language pack identifier (e.g., `"rust"`, `"typescript"`).
+    pub language_id: &'static str,
+    /// Move-candidate blocks extracted from the deleted file's before-content.
+    pub blocks: Vec<MoveBlock>,
+}
+
 /// Collection of before/after AST summaries produced by [`AstDiffRunner::run`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct AstDiffSet {
@@ -416,6 +435,9 @@ pub struct AstDiffSet {
     pub files: Vec<AstFileDiff>,
     /// Files skipped gracefully during AST parsing, paired with their [`AstSkipReason`].
     pub skipped: Vec<(PathBuf, AstSkipReason)>,
+    /// Move-candidate blocks extracted from completely deleted files (`FileStatus::Deleted`)
+    /// whose before-content parsed cleanly.
+    pub deleted_move_blocks: Vec<DeletedFileMoveBlocks>,
 }
 
 impl AstDiffSet {
@@ -457,6 +479,7 @@ struct BeforeSideAnalysis {
     analysis: Option<FileAstAnalysis>,
     hunk_ast_kinds: Vec<(HunkId, HunkAstKind)>,
     hunk_grouping: FileHunkGrouping,
+    move_blocks: Vec<MoveBlock>,
 }
 
 /// Reusable before/after Tree-sitter AST diff runner backed by a [`LanguageRegistry`].
@@ -466,6 +489,8 @@ pub struct AstDiffRunner<'a> {
     options: AstAnalysisOptions,
     equivalence_options: DiffEquivalenceOptions,
     grouping_options: HunkGroupingOptions,
+    move_options: MoveFingerprintOptions,
+    collect_move_blocks: bool,
     language_overrides: Option<&'a CompiledLanguageOverrides>,
 }
 
@@ -478,6 +503,8 @@ impl<'a> AstDiffRunner<'a> {
             options: AstAnalysisOptions::default(),
             equivalence_options: DiffEquivalenceOptions::default(),
             grouping_options: HunkGroupingOptions::default(),
+            move_options: MoveFingerprintOptions::default(),
+            collect_move_blocks: true,
             language_overrides: None,
         }
     }
@@ -497,8 +524,28 @@ impl<'a> AstDiffRunner<'a> {
                 collapse_reindented_lines: true,
                 refine_sliders: true,
             },
+            move_options: MoveFingerprintOptions {
+                min_lines: DEFAULT_MOVE_MIN_LINES,
+                min_tokens: DEFAULT_MOVE_MIN_TOKENS,
+            },
+            collect_move_blocks: true,
             language_overrides: None,
         }
+    }
+
+    /// Overrides the [`MoveFingerprintOptions`] controlling moved/extracted block candidate sizes.
+    #[must_use]
+    pub const fn with_move_options(mut self, move_options: MoveFingerprintOptions) -> Self {
+        self.move_options = move_options;
+        self
+    }
+
+    /// Enables or disables move-block extraction (disable on smell-only passes that do not build
+    /// an [`crate::AnalysisReport`]).
+    #[must_use]
+    pub const fn with_collect_move_blocks(mut self, collect_move_blocks: bool) -> Self {
+        self.collect_move_blocks = collect_move_blocks;
+        self
     }
 
     /// Overrides the [`DiffEquivalenceOptions`] controlling opt-in AST equivalence
@@ -541,18 +588,50 @@ impl<'a> AstDiffRunner<'a> {
     pub fn run(&self, diff: &DiffSet) -> AstDiffSet {
         let mut parsed_files = Vec::new();
         let mut skipped = Vec::new();
+        let mut deleted_move_blocks = Vec::new();
 
         for (file_index, file) in diff.files.iter().enumerate() {
             match self.analyze_file(file_index, file) {
                 Ok(ast_file) => parsed_files.push(ast_file),
-                Err(reason) => skipped.push((file.path.clone(), reason)),
+                Err(reason) => {
+                    if self.collect_move_blocks && reason == AstSkipReason::DeletedFile {
+                        if let Some(deleted) = self.extract_deleted_move_blocks(file_index, file) {
+                            deleted_move_blocks.push(deleted);
+                        }
+                    }
+                    skipped.push((file.path.clone(), reason));
+                }
             }
         }
 
         AstDiffSet {
             files: parsed_files,
             skipped,
+            deleted_move_blocks,
         }
+    }
+
+    fn extract_deleted_move_blocks(
+        &self,
+        file_index: usize,
+        file: &FileDiff,
+    ) -> Option<DeletedFileMoveBlocks> {
+        let before_source = file.before_content_utf8()?;
+        let path = file.old_path.as_deref().unwrap_or(file.path.as_path());
+        let lang_override = self
+            .language_overrides
+            .and_then(|overrides| overrides.resolve(path));
+        let parsed = self.parse_side(path, lang_override, before_source).ok()?;
+        if parsed.has_syntax_errors() {
+            return None;
+        }
+        let blocks = parsed.move_blocks(self.move_options);
+        (!blocks.is_empty()).then(|| DeletedFileMoveBlocks {
+            file_index,
+            path: file.path.clone(),
+            language_id: parsed.language_id(),
+            blocks,
+        })
     }
 
     fn analyze_file(
@@ -597,6 +676,14 @@ impl<'a> AstDiffRunner<'a> {
 
         let language_id = after_parsed.language_id();
         let after = after_parsed.analyze(self.options);
+        let after_move_blocks = if !self.collect_move_blocks {
+            Vec::new()
+        } else if file.status == FileStatus::Added {
+            after_parsed.move_blocks(self.move_options)
+        } else {
+            let added_ranges = collect_changed_line_ranges(file, DiffLineKind::Added);
+            after_parsed.move_blocks_in_ranges(self.move_options, &added_ranges)
+        };
         let hunks = HunkLineMap::from_file(file);
 
         Ok(AstFileDiff {
@@ -609,6 +696,8 @@ impl<'a> AstDiffRunner<'a> {
             hunks,
             hunk_ast_kinds: before_side.hunk_ast_kinds,
             hunk_grouping: before_side.hunk_grouping,
+            before_move_blocks: before_side.move_blocks,
+            after_move_blocks,
         })
     }
 
@@ -656,17 +745,24 @@ impl<'a> AstDiffRunner<'a> {
             self.grouping_options,
         );
 
-        // Before-trees do not need block fingerprints (duplicates are compared against
-        // after-tree blocks across the diff and modified files).
+        // Before-trees do not need duplicate-block fingerprints (duplicates are compared against
+        // after-tree blocks across the diff and modified files), but do extract move blocks.
         let before_analysis = before_parsed.analyze(AstAnalysisOptions {
             collect_fingerprints: false,
             ..self.options
         });
+        let move_blocks = if self.collect_move_blocks {
+            let removed_ranges = collect_changed_line_ranges(file, DiffLineKind::Removed);
+            before_parsed.move_blocks_in_ranges(self.move_options, &removed_ranges)
+        } else {
+            Vec::new()
+        };
 
         Ok(BeforeSideAnalysis {
             analysis: Some(before_analysis),
             hunk_ast_kinds,
             hunk_grouping,
+            move_blocks,
         })
     }
 
@@ -734,6 +830,39 @@ impl<'a> AstDiffRunner<'a> {
             .map_err(|_| AstSkipReason::ParseFailed)?
             .ok_or(AstSkipReason::UnsupportedLanguage)
     }
+}
+
+fn collect_changed_line_ranges(file: &FileDiff, target_kind: DiffLineKind) -> Vec<(u32, u32)> {
+    let mut ranges: Vec<(u32, u32)> = Vec::new();
+    for hunk in &file.hunks {
+        let mut cur: Option<(u32, u32)> = None;
+        for line in &hunk.lines {
+            if line.kind != target_kind || line.content.trim().is_empty() {
+                continue;
+            }
+            let line_no = match target_kind {
+                DiffLineKind::Added => line.new_line_no,
+                DiffLineKind::Removed => line.old_line_no,
+                DiffLineKind::Context => None,
+            };
+            if let Some(ln) = line_no {
+                match cur {
+                    Some((start, end)) if ln <= end.saturating_add(1) => {
+                        cur = Some((start.min(ln), end.max(ln)));
+                    }
+                    Some(prev) => {
+                        ranges.push(prev);
+                        cur = Some((ln, ln));
+                    }
+                    None => cur = Some((ln, ln)),
+                }
+            }
+        }
+        if let Some(range) = cur {
+            ranges.push(range);
+        }
+    }
+    ranges
 }
 
 fn compute_file_hunk_grouping(

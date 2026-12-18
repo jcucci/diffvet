@@ -15,6 +15,7 @@ pub mod embedded;
 pub mod error;
 pub mod grouping;
 pub mod highlight;
+pub mod moved;
 pub mod packs;
 pub mod queries;
 pub mod registry;
@@ -42,6 +43,12 @@ pub use grouping::{
     SliderShift, apply_slider_shifts_to_lines,
 };
 pub use highlight::{HighlightSpan, LineHighlightSpan};
+pub use moved::{
+    DEFAULT_MIN_DISTINCTIVE_OVERLAP, DEFAULT_MOVE_MIN_LINES, DEFAULT_MOVE_MIN_TOKENS,
+    DEFAULT_MOVE_SIMILARITY_THRESHOLD, MoveBlock, MoveBlockKind, MoveFingerprintOptions,
+    MoveLineDelta, compute_move_line_delta, distinctive_token_overlap, token_similarity,
+    token_similarity_with_floor,
+};
 pub use queries::{CaptureKind, HighlightKind, QueryPack, SymbolKind};
 pub use registry::{LanguageRegistry, extract_shebang_interpreter};
 pub use support::{

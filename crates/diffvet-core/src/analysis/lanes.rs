@@ -19,6 +19,7 @@ use crate::rules::tier2::match_symbols;
 use crate::rules::{AstDiffSet, AstFileDiff, Finding, HeuristicRegistry, RuleCategory};
 
 use super::mechanical::{FileMechanicalState, MechanicalClassifier};
+use super::moved::{MovedCodeAnalysis, detect_moved_code};
 use super::{
     AnalysisReport, FileAnalysis, FlagReason, HunkAnalysis, HunkSliderShift, ReindentedBlock,
     ReindentedLinePair, ReviewBudget, ReviewLane,
@@ -85,6 +86,9 @@ pub fn build_analysis_report_with_analyzers(
         }
     }
 
+    // Detect intra-file and cross-file moved/extracted code blocks once across the whole DiffSet.
+    let moved = detect_moved_code(diff, ast, &config.mechanical);
+
     // Index AST files by `file_index` in a single O(F) pass.
     let ast_by_index: HashMap<usize, &AstFileDiff> = ast
         .map(|set| set.files.iter().map(|af| (af.file_index, af)).collect())
@@ -108,6 +112,7 @@ pub fn build_analysis_report_with_analyzers(
             file_finding_indices,
             &hunk_findings,
             ast_file,
+            &moved,
             heuristics,
             &language_overrides,
             &mechanical,
@@ -128,6 +133,7 @@ pub fn build_analysis_report_with_analyzers(
         budget,
         analyzer_metadata,
         analyzer_diagnostics,
+        moved_blocks: moved.moved_blocks,
     }
 }
 
@@ -143,6 +149,7 @@ fn classify_file(
     file_finding_indices: Vec<usize>,
     hunk_findings: &HashMap<&HunkId, Vec<usize>>,
     ast_file: Option<&AstFileDiff>,
+    moved: &MovedCodeAnalysis,
     heuristics: &HeuristicRegistry,
     language_overrides: &crate::config::CompiledLanguageOverrides,
     mechanical: &MechanicalClassifier,
@@ -199,6 +206,7 @@ fn classify_file(
         unanchored_flag_reasons: &unanchored_file_flag_reasons,
         cfg_test_start,
         ast_file,
+        moved,
         public_api_hunks: &public_api_hunks,
     };
 
@@ -305,6 +313,7 @@ struct HunkClassificationContext<'a> {
     unanchored_flag_reasons: &'a [FlagReason],
     cfg_test_start: Option<u32>,
     ast_file: Option<&'a AstFileDiff>,
+    moved: &'a MovedCodeAnalysis,
     public_api_hunks: &'a HashSet<HunkId>,
 }
 
@@ -315,7 +324,11 @@ fn classify_hunk(
     ctx: &HunkClassificationContext<'_>,
 ) -> HunkAnalysis {
     let max_severity = max_severity_for_indices(ctx.findings, &finding_indices);
-    let mechanical_reason = ctx.file_mechanical_state.classify_hunk(hunk, ctx.ast_file);
+    let move_provenance = ctx.moved.provenance_for_hunk(&hunk.id);
+    let is_pure_moved_hunk = ctx.moved.is_pure_exact_move_hunk(&hunk.id);
+    let mechanical_reason =
+        ctx.file_mechanical_state
+            .classify_hunk(hunk, ctx.ast_file, is_pure_moved_hunk);
 
     let mut flag_reasons = ctx.unanchored_flag_reasons.to_vec();
     if !finding_indices.is_empty() {
@@ -376,6 +389,7 @@ fn classify_hunk(
         group_enclosing_kind: grouping.group_enclosing_kind,
         slider_shifts: grouping.slider_shifts,
         reindented_blocks: grouping.reindented_blocks,
+        move_provenance,
     }
 }
 

@@ -39,7 +39,10 @@ pub use diff::{DiffAlgorithm, DiffConfig};
 pub use error::{ConfigError, ConfigSource, KeyConflictKind};
 pub use keybindings::{KeyAction, KeyChord, KeyCode, KeyModifiers, KeyStroke, KeybindingsConfig};
 pub use languages::{CompiledLanguageOverrides, LanguagesConfig, suggest_language_id};
-pub use mechanical::MechanicalConfig;
+pub use mechanical::{
+    DEFAULT_MOVE_SIMILARITY_THRESHOLD_BPS, MAX_MOVE_SIMILARITY_THRESHOLD_BPS,
+    MIN_MOVE_SIMILARITY_THRESHOLD_BPS, MechanicalConfig,
+};
 pub use output::{OutputConfig, OutputTarget};
 pub use rules::{
     ExternalRuleConfig, FindingRuleId, RuleConfig, RuleId, RuleSeverity, RuleThresholds,
@@ -761,6 +764,8 @@ group_delimiter_hunks = true
 collapse_reindented_lines = true
 collapse_comment_only = false
 ignore_structured_data_key_order = false
+collapse_moved_code = true
+move_similarity_threshold = 0.75
 
 # AIDLC review gate prompt templates
 [aidlc]

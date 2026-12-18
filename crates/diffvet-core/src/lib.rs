@@ -15,9 +15,10 @@ pub mod prompt;
 pub mod rules;
 
 pub use analysis::{
-    AnalysisReport, FileAnalysis, FlagReason, HunkAnalysis, HunkSliderShift, MechanicalReason,
-    ReindentedBlock, ReindentedLinePair, ReviewBudget, ReviewLane, apply_slider_shifts,
-    build_analysis_report, build_analysis_report_with_analyzers,
+    AnalysisReport, FileAnalysis, FlagReason, HunkAnalysis, HunkMoveProvenance, HunkSliderShift,
+    MechanicalReason, MoveDirection, MoveKind, MovedBlockKind, MovedBlockRecord, ReindentedBlock,
+    ReindentedLinePair, ReviewBudget, ReviewLane, apply_slider_shifts, build_analysis_report,
+    build_analysis_report_with_analyzers,
 };
 pub use analyzer::{
     AnalyzeFileRequest, AnalyzeHunkRequest, AnalyzeRequest, AnalyzerDiagnostic,
@@ -38,10 +39,12 @@ pub use config::{
     AidlcConfig, AnalyzerConfig, AnalyzerConfigLayer, AnalyzerPreset, AnalyzerTrustStatus,
     AnsiColor, BorderStyle, CliOverrides, ColorSpec, CompiledLanguageOverrides, Config,
     ConfigError, ConfigLoadOptions, ConfigSource, CustomRuleConfig, CustomRuleMatchMode,
-    DEFAULT_ANALYZER_TIMEOUT_MS, DEFAULT_SIDE_BY_SIDE_MIN_WIDTH, DiffAlgorithm, DiffConfig,
-    DiffLayout, EditorMode, ExternalRuleConfig, FindingRuleId, KeyAction, KeyChord, KeyCode,
-    KeyConflictKind, KeyModifiers, KeyStroke, KeybindingsConfig, LanguagesConfig, LineNumberMode,
-    LoadedConfig, MAX_CUSTOM_QUERY_FILE_BYTES, MIN_SIDE_BY_SIDE_MIN_WIDTH, MIN_SIDEBAR_WIDTH,
+    DEFAULT_ANALYZER_TIMEOUT_MS, DEFAULT_MOVE_SIMILARITY_THRESHOLD_BPS,
+    DEFAULT_SIDE_BY_SIDE_MIN_WIDTH, DiffAlgorithm, DiffConfig, DiffLayout, EditorMode,
+    ExternalRuleConfig, FindingRuleId, KeyAction, KeyChord, KeyCode, KeyConflictKind, KeyModifiers,
+    KeyStroke, KeybindingsConfig, LanguagesConfig, LineNumberMode, LoadedConfig,
+    MAX_CUSTOM_QUERY_FILE_BYTES, MAX_MOVE_SIMILARITY_THRESHOLD_BPS,
+    MIN_MOVE_SIMILARITY_THRESHOLD_BPS, MIN_SIDE_BY_SIDE_MIN_WIDTH, MIN_SIDEBAR_WIDTH,
     MechanicalConfig, OutputConfig, OutputTarget, REPO_CONFIG_FILE_NAME, RuleConfig, RuleId,
     RuleSeverity, RuleThresholds, RulesConfig, ThemeConfig, ThemePreset, ThemeToken,
     USER_CONFIG_SUBPATH, UiConfig, discover_repo_config, discover_user_config, find_repo_root,
@@ -63,13 +66,13 @@ pub use prompt::{
 pub use rules::{
     AnalysisContext, ApiVisibilityWidenedRule, AstDiffRunner, AstDiffSet, AstFileDiff,
     AstSkipReason, CodeComplexitySpikeRule, CodeDuplicateBlockRule, CodeMatchKind, CodePattern,
-    CodeStubOrSleepRule, CommentDirective, CommentDirectiveKind, DepsUnexpectedLockfileRule,
-    ErrSwallowedCatchRule, Finding, HeuristicRegistry, HunkLineMap, LanguageHeuristics,
-    LintSuppressionAddedRule, LockfileSpec, LogRemovedLoggingRule, LogVerboseDebugRule,
-    RULE_CATALOG_HELP_URI, Rule, RuleCategory, RuleEngine, RuleMetadata, SecEnvOrSecretRule,
-    SingleQuoteMode, SyntaxHook, TestAssertionDropRule, TestSkippedOrDisabledRule,
-    all_rule_metadata, all_rules, builtin_language_heuristics, builtin_lockfile_specs,
-    evaluate_custom_rules, rule_metadata, tier1_rules, tier2_rules,
+    CodeStubOrSleepRule, CommentDirective, CommentDirectiveKind, DeletedFileMoveBlocks,
+    DepsUnexpectedLockfileRule, ErrSwallowedCatchRule, Finding, HeuristicRegistry, HunkLineMap,
+    LanguageHeuristics, LintSuppressionAddedRule, LockfileSpec, LogRemovedLoggingRule,
+    LogVerboseDebugRule, RULE_CATALOG_HELP_URI, Rule, RuleCategory, RuleEngine, RuleMetadata,
+    SecEnvOrSecretRule, SingleQuoteMode, SyntaxHook, TestAssertionDropRule,
+    TestSkippedOrDisabledRule, all_rule_metadata, all_rules, builtin_language_heuristics,
+    builtin_lockfile_specs, evaluate_custom_rules, rule_metadata, tier1_rules, tier2_rules,
 };
 
 /// Package version of `diffvet-core`.

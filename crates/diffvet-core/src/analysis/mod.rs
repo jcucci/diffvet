@@ -6,6 +6,7 @@
 
 pub(crate) mod lanes;
 pub(crate) mod mechanical;
+pub(crate) mod moved;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -21,6 +22,7 @@ use crate::diff::{DiffLine, DiffLineKind, FileStatus, Hunk, HunkId};
 use crate::rules::Finding;
 
 pub use lanes::{build_analysis_report, build_analysis_report_with_analyzers};
+pub use moved::{HunkMoveProvenance, MoveDirection, MoveKind, MovedBlockKind, MovedBlockRecord};
 
 /// Risk-ordered review lane assigned to every file and hunk in a diff.
 ///
@@ -70,6 +72,8 @@ pub enum MechanicalReason {
     CommentOnly,
     /// Only non-exported import/using/use declarations changed semantically.
     ImportOnly,
+    /// Pure unmodified intra-file or cross-file moved code block.
+    MovedCode,
     /// File matched configured `[mechanical].generated_globs`.
     GeneratedFile,
 }
@@ -84,6 +88,7 @@ impl MechanicalReason {
             Self::FormattingOnly => "formatting only",
             Self::CommentOnly => "comments only",
             Self::ImportOnly => "imports only",
+            Self::MovedCode => "moved code",
             Self::GeneratedFile => "generated file",
         }
     }
@@ -253,6 +258,9 @@ pub struct HunkAnalysis {
     /// Semantically unchanged re-indented interior blocks collapsible inside this hunk.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub reindented_blocks: Vec<ReindentedBlock>,
+    /// Detected intra-file or cross-file move provenance overlapping this hunk.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub move_provenance: Vec<HunkMoveProvenance>,
 }
 
 /// Risk-lane classification and metadata for a single [`crate::FileDiff`].
@@ -364,6 +372,9 @@ pub struct AnalysisReport {
     /// Non-fatal warnings and notices emitted by Deep Analyzer sidecars or graceful degradation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub analyzer_diagnostics: Vec<AnalyzerDiagnostic>,
+    /// Detected intra-file and cross-file moved/extracted code blocks across the diff.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub moved_blocks: Vec<MovedBlockRecord>,
 }
 
 impl AnalysisReport {
