@@ -192,20 +192,27 @@ fn toggle_sidebar_expands_diff_to_full_width_and_restores_previous_width() {
 fn grow_and_shrink_sidebar_with_counts_clamping_and_terminal_resize_recovery() {
     let mut state = state_from_patch(&wide_and_deep_patch(), Config::default());
 
-    // At 120x24, default sidebar width is 36 cols; deep path is left-truncated (`…`) in the sidebar.
+    // At 120x24, default sidebar width is 36 cols; filename renders prominently first with a
+    // compact inline directory hint, while the full path is readable in the pinned sidebar footer.
     let initial_text = buffer_to_text(&render_to_buffer(&mut state, 120, 24));
     assert_eq!(state.effective_sidebar_width(120), 36);
     assert!(
-        initial_text.contains("…ier2/test_assertion_drop.rs"),
-        "deep path should be left-truncated in default 36-col sidebar:\n{initial_text}"
+        initial_text.contains("○ test_assertion_drop.rs tier2"),
+        "default 36-col sidebar should show filename first + compact dir hint:\n{initial_text}"
     );
     assert!(
-        !initial_text.contains(&format!("○ {DEEP_PATH}")),
-        "sidebar should not yet fit full deep path at 36 cols:\n{initial_text}"
+        !initial_text.contains("○ test_assertion_drop.rs  crates/diffvet-core/src/rules/tier2"),
+        "sidebar should not yet fit full parent dir inline at 36 cols:\n{initial_text}"
+    );
+    // Even without widening, the full path wraps cleanly in the sidebar footer.
+    assert!(
+        initial_text.contains("crates/diffvet-core/src/rules/")
+            && initial_text.contains("tier2/test_assertion_drop.rs"),
+        "pinned sidebar footer should show full selected path without widening:\n{initial_text}"
     );
 
     // `>` widens by 1 step (2 cols -> 38); `15>` widens by 15 steps (+30 cols -> 68),
-    // revealing the complete deep file path cleanly in the sidebar.
+    // revealing the complete parent directory inline right beside the filename.
     type_keys(&mut state, ">");
     assert_eq!(state.sidebar_width(), Some(38));
     type_keys(&mut state, "15>");
@@ -213,8 +220,8 @@ fn grow_and_shrink_sidebar_with_counts_clamping_and_terminal_resize_recovery() {
 
     let wide_sidebar_text = buffer_to_text(&render_to_buffer(&mut state, 120, 24));
     assert!(
-        wide_sidebar_text.contains(&format!("○ {DEEP_PATH}")),
-        "widened 68-col sidebar should render complete deep path:\n{wide_sidebar_text}"
+        wide_sidebar_text.contains("○ test_assertion_drop.rs  crates/diffvet-core/src/rules/tier2"),
+        "widened 68-col sidebar should render filename + full parent directory:\n{wide_sidebar_text}"
     );
 
     // Temporarily shrinking terminal to 60x24 clamps rendered width safely to 35 cols;
@@ -420,5 +427,178 @@ sidebar_shrink = "alt+h"
     assert!(
         help_text.contains("Toggle file sidebar visibility"),
         "help:\n{help_text}"
+    );
+}
+
+const DUPLICATE_FILENAMES_PATCH: &str = concat!(
+    "diff --git a/README.md b/README.md\n",
+    "--- a/README.md\n",
+    "+++ b/README.md\n",
+    "@@ -1,1 +1,2 @@\n",
+    " # Title\n",
+    "+Body\n",
+    "diff --git a/crates/diffvet-core/src/diff/mod.rs b/crates/diffvet-core/src/diff/mod.rs\n",
+    "--- a/crates/diffvet-core/src/diff/mod.rs\n",
+    "+++ b/crates/diffvet-core/src/diff/mod.rs\n",
+    "@@ -1,1 +1,2 @@\n",
+    " pub mod model;\n",
+    "+pub mod git;\n",
+    "diff --git a/crates/diffvet-core/src/rules/mod.rs b/crates/diffvet-core/src/rules/mod.rs\n",
+    "--- a/crates/diffvet-core/src/rules/mod.rs\n",
+    "+++ b/crates/diffvet-core/src/rules/mod.rs\n",
+    "@@ -1,1 +1,2 @@\n",
+    " pub mod tier1;\n",
+    "+pub mod tier2;\n",
+    "diff --git a/packages/payments-service/src/handlers/index.ts b/packages/payments-service/src/handlers/index.ts\n",
+    "--- a/packages/payments-service/src/handlers/index.ts\n",
+    "+++ b/packages/payments-service/src/handlers/index.ts\n",
+    "@@ -1,1 +1,2 @@\n",
+    " export const a = 1;\n",
+    "+export const b = 2;\n",
+    "diff --git a/packages/billing-service/src/handlers/index.ts b/packages/billing-service/src/handlers/index.ts\n",
+    "--- a/packages/billing-service/src/handlers/index.ts\n",
+    "+++ b/packages/billing-service/src/handlers/index.ts\n",
+    "@@ -1,1 +1,2 @@\n",
+    " export const x = 1;\n",
+    "+export const y = 2;\n",
+);
+
+fn assert_selected_nested_row_hierarchy(
+    buf: &ratatui::buffer::Buffer,
+    preset: diffvet_core::ThemePreset,
+    fname: &str,
+    dir_hint: &str,
+) {
+    use ratatui::style::Modifier;
+
+    let mut found_selected_row = false;
+    for y in 0..buf.area.height {
+        let mut col_starts = Vec::with_capacity(30);
+        let mut row_str = String::new();
+        for x in 0..30_u16 {
+            col_starts.push((row_str.len(), x));
+            row_str.push_str(buf[(x, y)].symbol());
+        }
+        if !row_str.contains('○') {
+            continue;
+        }
+        let Some(fname_byte) = row_str.find(fname) else {
+            continue;
+        };
+        let after_fname = fname_byte + fname.len();
+        let Some(hint_rel) = row_str[after_fname..].find(dir_hint) else {
+            continue;
+        };
+        let hint_byte = after_fname + hint_rel;
+        let Some(fname_x) = col_starts
+            .iter()
+            .find_map(|&(off, x)| (off == fname_byte).then_some(x))
+        else {
+            continue;
+        };
+        let Some(hint_x) = col_starts
+            .iter()
+            .find_map(|&(off, x)| (off == hint_byte).then_some(x))
+        else {
+            continue;
+        };
+
+        assert!(
+            buf[(fname_x, y)].modifier.contains(Modifier::BOLD),
+            "preset={preset:?} selected filename should be BOLD on row: {row_str}"
+        );
+        assert!(
+            buf[(hint_x, y)].modifier.contains(Modifier::DIM),
+            "preset={preset:?} selected dir hint should be DIM on row: {row_str}"
+        );
+        assert!(
+            !buf[(hint_x, y)].modifier.contains(Modifier::BOLD),
+            "preset={preset:?} selected dir hint should not be BOLD on row: {row_str}"
+        );
+        assert_eq!(
+            buf[(fname_x, y)].bg,
+            buf[(hint_x, y)].bg,
+            "preset={preset:?} selected filename and dir hint should share selection bg on row: {row_str}"
+        );
+        found_selected_row = true;
+        break;
+    }
+    assert!(
+        found_selected_row,
+        "preset={preset:?} failed to locate selected row for {fname} ({dir_hint}):\n{}",
+        buffer_to_text(buf)
+    );
+}
+
+#[test]
+fn sidebar_filename_first_disambiguates_duplicates_and_preserves_theme_hierarchy() {
+    use diffvet_core::ThemePreset;
+
+    for preset in [
+        ThemePreset::Ansi,
+        ThemePreset::Dark,
+        ThemePreset::Light,
+        ThemePreset::Catppuccin,
+        ThemePreset::TokyoNight,
+    ] {
+        let mut cfg = Config::default();
+        cfg.theme.preset = preset;
+        let mut state = state_from_patch(DUPLICATE_FILENAMES_PATCH, cfg);
+        let initial_buf = render_to_buffer(&mut state, 100, 24);
+        let screen = buffer_to_text(&initial_buf);
+
+        assert!(
+            screen.contains("○ README.md "),
+            "preset={preset:?} missing clean root file:\n{screen}"
+        );
+        assert!(
+            screen.contains("mod.rs") && screen.contains("diff") && screen.contains("rules"),
+            "preset={preset:?} missing disambiguated mod.rs hints:\n{screen}"
+        );
+        assert!(
+            screen.contains("index.ts")
+                && screen.contains("payments")
+                && screen.contains("billing"),
+            "preset={preset:?} missing disambiguated index.ts hints:\n{screen}"
+        );
+
+        // Explicitly select a nested file with a directory hint so style assertions always run.
+        state.handle_key_stroke(ctrl('h'));
+        type_keys(&mut state, "j");
+        assert_eq!(
+            state.selected_file_analysis().expect("selected file").path,
+            Path::new("crates/diffvet-core/src/diff/mod.rs"),
+            "preset={preset:?} expected second file to be nested diff/mod.rs"
+        );
+        let selected_buf = render_to_buffer(&mut state, 100, 24);
+        assert_selected_nested_row_hierarchy(&selected_buf, preset, "mod.rs", "diff");
+    }
+}
+
+#[test]
+fn sidebar_scrolling_keeps_selected_file_visible_above_pinned_path_footer() {
+    use std::fmt::Write as _;
+
+    let mut many_patch = String::new();
+    for idx in 0..18 {
+        let p = format!("crates/module-{idx:02}/src/service_{idx:02}.rs");
+        let _ = write!(
+            many_patch,
+            "diff --git a/{p} b/{p}\n--- a/{p}\n+++ b/{p}\n@@ -1,1 +1,2 @@\n fn a() {{}}\n+fn b() {{}}\n"
+        );
+    }
+    let mut state = state_from_patch(&many_patch, Config::default());
+    // Render once at 100x20 so viewport height accounts for the pinned footer, then jump to bottom.
+    let _ = render_to_buffer(&mut state, 100, 20);
+    state.handle_key_stroke(ctrl('h'));
+    type_keys(&mut state, "G");
+    let bottom_text = buffer_to_text(&render_to_buffer(&mut state, 100, 20));
+    assert!(
+        bottom_text.contains("service_17.rs"),
+        "selected final file should stay visible above pinned footer:\n{bottom_text}"
+    );
+    assert!(
+        bottom_text.contains("crates/module-17/src/"),
+        "pinned footer should display full path of final selected file:\n{bottom_text}"
     );
 }

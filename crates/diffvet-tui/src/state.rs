@@ -788,6 +788,7 @@ pub struct AppState {
     highlight_cache: HashMap<usize, FileHighlights>,
     selected_file_idx: Option<usize>,
     sidebar_rows: Vec<SidebarRow>,
+    sidebar_label_specs: Vec<crate::ui::sidebar::FileLabelSpec>,
     sidebar_scroll: usize,
     sidebar_viewport_height: usize,
     hunk_states: HashMap<HunkId, HunkReviewState>,
@@ -844,6 +845,7 @@ impl AppState {
 
         let smell_states = vec![SmellTriageState::Pending; input.report.findings.len()];
         let sidebar_rows = build_sidebar_rows(&input.report, true);
+        let sidebar_label_specs = crate::ui::sidebar::build_file_label_specs(&input.report.files);
         let line_number_mode = input.config.ui.line_numbers;
         let show_sidebar = input.config.ui.show_sidebar;
         let sidebar_width = input.config.ui.sidebar_width;
@@ -866,6 +868,7 @@ impl AppState {
             highlight_cache: HashMap::new(),
             selected_file_idx: None,
             sidebar_rows,
+            sidebar_label_specs,
             sidebar_scroll: 0,
             sidebar_viewport_height: 20,
             hunk_states,
@@ -1213,6 +1216,12 @@ impl AppState {
     #[must_use]
     pub const fn sidebar_scroll(&self) -> usize {
         self.sidebar_scroll
+    }
+
+    /// Returns cached filename-first / disambiguated-directory label specs indexed by `report.files`.
+    #[must_use]
+    pub(crate) fn sidebar_label_specs(&self) -> &[crate::ui::sidebar::FileLabelSpec] {
+        &self.sidebar_label_specs
     }
 
     /// Updates the sidebar viewport height and keeps the selected row visible.

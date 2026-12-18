@@ -36,6 +36,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 - Default bare `diffvet` invocations (no arguments) directly to `diffvet review` against the working tree, while preserving `--help`/`-h` (noting the default), `--version`/`-V`, explicit subcommands, and unknown-flag error handling.
+- Redesigned the `diffvet-tui` file sidebar (`sidebar.rs`) to display the filename prominently first followed by a muted inline parent directory hint (1 line per file, no nested tree) with smart duplicate-filename disambiguation, smooth expansion/compaction during sidebar resizing before ever truncating filenames, `ResolvedTheme::selection_muted_style` contrast across all 5 theme presets, and a pinned wrapped full-path footer strip for the currently selected file.
 
 ### Fixed
 - Fixed `a` (`ApproveHunk`) and `Space` (`NextUnreviewed`) in `diffvet-tui` skipping intermediate unreviewed hunks in files with mixed per-hunk review lanes (e.g., `CoreLogic` hunks preceding a `Flagged` hunk) by ordering the visible unreviewed queue by sidebar file order and sequential source hunk order rather than grouping globally by hunk lane, and advancing cross-file transitions forward to the next unreviewed file in sidebar order (wrapping to the top only at the end).
