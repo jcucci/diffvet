@@ -20,10 +20,11 @@ pub use analysis::{
 };
 pub use analyzer::{
     AnalyzeFileRequest, AnalyzeHunkRequest, AnalyzeRequest, AnalyzerDiagnostic,
-    AnalyzerDiagnosticKind, AnalyzerDiagnosticLevel, AnalyzerMetadata, AnalyzerRunOutput,
-    DEEP_ANALYZER_PROTOCOL_VERSION, SidecarDiagnostic, SidecarDiagnosticLevel, SidecarDone,
-    SidecarFinding, SidecarHello, SidecarMessage, SidecarMetadata, run_analyzers,
-    run_single_analyzer,
+    AnalyzerDiagnosticKind, AnalyzerDiagnosticLevel, AnalyzerDoctorCheck, AnalyzerDoctorReport,
+    AnalyzerMetadata, AnalyzerRunOutput, DEEP_ANALYZER_PROTOCOL_VERSION, DoctorCheckStatus,
+    DoctorSummary, SidecarDiagnostic, SidecarDiagnosticLevel, SidecarDone, SidecarFinding,
+    SidecarHello, SidecarMessage, SidecarMetadata, doctor_analyzers, doctor_single_analyzer,
+    resolve_executable, resolve_executable_in_path, run_analyzers, run_single_analyzer,
 };
 pub use checkpoint::{
     CHECKPOINT_SCHEMA_VERSION, CHECKPOINTS_SUBDIR, Checkpoint, CheckpointDelta, CheckpointInput,
@@ -33,15 +34,17 @@ pub use checkpoint::{
 };
 
 pub use config::{
-    AidlcConfig, AnalyzerConfig, AnsiColor, BorderStyle, CliOverrides, ColorSpec,
-    CompiledLanguageOverrides, Config, ConfigError, ConfigLoadOptions, ConfigSource,
-    DEFAULT_ANALYZER_TIMEOUT_MS, DiffAlgorithm, DiffConfig, EditorMode, ExternalRuleConfig,
-    FindingRuleId, KeyAction, KeyChord, KeyCode, KeyConflictKind, KeyModifiers, KeyStroke,
-    KeybindingsConfig, LanguagesConfig, LineNumberMode, LoadedConfig, MIN_SIDEBAR_WIDTH,
-    MechanicalConfig, OutputConfig, OutputTarget, REPO_CONFIG_FILE_NAME, RuleConfig, RuleId,
-    RuleSeverity, RuleThresholds, RulesConfig, ThemeConfig, ThemePreset, ThemeToken,
-    USER_CONFIG_SUBPATH, UiConfig, discover_repo_config, discover_user_config, find_repo_root,
-    resolve_user_config_path, starter_repo_config, suggest_language_id, write_starter_config,
+    AidlcConfig, AnalyzerConfig, AnalyzerConfigLayer, AnalyzerPreset, AnalyzerTrustStatus,
+    AnsiColor, BorderStyle, CliOverrides, ColorSpec, CompiledLanguageOverrides, Config,
+    ConfigError, ConfigLoadOptions, ConfigSource, DEFAULT_ANALYZER_TIMEOUT_MS, DiffAlgorithm,
+    DiffConfig, EditorMode, ExternalRuleConfig, FindingRuleId, KeyAction, KeyChord, KeyCode,
+    KeyConflictKind, KeyModifiers, KeyStroke, KeybindingsConfig, LanguagesConfig, LineNumberMode,
+    LoadedConfig, MIN_SIDEBAR_WIDTH, MechanicalConfig, OutputConfig, OutputTarget,
+    REPO_CONFIG_FILE_NAME, RuleConfig, RuleId, RuleSeverity, RuleThresholds, RulesConfig,
+    ThemeConfig, ThemePreset, ThemeToken, USER_CONFIG_SUBPATH, UiConfig, discover_repo_config,
+    discover_user_config, find_repo_root, install_hint_for_command, resolve_user_config_path,
+    starter_repo_config, starter_repo_config_with_analyzers, suggest_language_id,
+    write_starter_config, write_starter_config_with_analyzers,
 };
 pub use diff::{
     CommitRange, DiffLine, DiffLineKind, DiffSet, DiffSource, FileDiff, FileStatus, Hunk, HunkId,

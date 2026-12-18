@@ -7,6 +7,7 @@
 //! 4. CLI flag overrides
 
 pub mod aidlc;
+pub mod analyzer_presets;
 pub mod analyzers;
 pub mod diff;
 pub mod error;
@@ -28,7 +29,10 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 pub use aidlc::AidlcConfig;
-pub use analyzers::{AnalyzerConfig, DEFAULT_ANALYZER_TIMEOUT_MS};
+pub use analyzer_presets::{AnalyzerPreset, install_hint_for_command};
+pub use analyzers::{
+    AnalyzerConfig, AnalyzerConfigLayer, AnalyzerTrustStatus, DEFAULT_ANALYZER_TIMEOUT_MS,
+};
 pub use diff::{DiffAlgorithm, DiffConfig};
 pub use error::{ConfigError, ConfigSource, KeyConflictKind};
 pub use keybindings::{KeyAction, KeyChord, KeyCode, KeyModifiers, KeyStroke, KeybindingsConfig};
@@ -264,6 +268,42 @@ impl Config {
         config.keybindings = keybindings.build()?;
         Ok(config)
     }
+
+    /// Returns the effective rule overrides applicable to `analyzer`, merging global `[rules]`
+    /// entries prefixed with `<analyzer.name>.` with analyzer-scoped `[[analyzers]].rules`
+    /// overrides (analyzer-scoped entries take precedence).
+    #[must_use]
+    pub fn effective_analyzer_rules(
+        &self,
+        analyzer: &AnalyzerConfig,
+    ) -> BTreeMap<String, ExternalRuleConfig> {
+        let prefix = format!("{}.", analyzer.name);
+        let mut merged: BTreeMap<String, ExternalRuleConfig> = self
+            .rules
+            .external_entries()
+            .iter()
+            .filter(|(rule_id, _)| rule_id.starts_with(&prefix))
+            .map(|(rule_id, cfg)| (rule_id.clone(), cfg.clone()))
+            .collect();
+
+        for (rule_id, analyzer_cfg) in &analyzer.rules {
+            merged
+                .entry(rule_id.clone())
+                .and_modify(|existing| {
+                    if let Some(sev) = analyzer_cfg.severity {
+                        existing.severity = Some(sev);
+                    }
+                    for glob in &analyzer_cfg.ignore {
+                        if !existing.ignore.contains(glob) {
+                            existing.ignore.push(glob.clone());
+                        }
+                    }
+                })
+                .or_insert_with(|| analyzer_cfg.clone());
+        }
+
+        merged
+    }
 }
 
 /// Trust boundary for a TOML configuration layer.
@@ -371,7 +411,10 @@ fn apply_cli_overrides(config: &mut Config, cli: &CliOverrides) -> Result<(), Co
     }
     if cli.trust_repo_analyzers {
         for analyzer in &mut config.analyzers {
-            analyzer.trusted = true;
+            if !analyzer.trusted {
+                analyzer.trusted = true;
+                analyzer.trust_status = AnalyzerTrustStatus::CliTrusted;
+            }
         }
     }
     let analyzer_names: Vec<&str> = config.analyzers.iter().map(|a| a.name.as_str()).collect();
@@ -504,6 +547,48 @@ pub const fn starter_repo_config() -> &'static str {
     STARTER_REPO_CONFIG
 }
 
+/// Returns a starter `.diffvet.toml` template populated with the requested curated
+/// [`AnalyzerPreset`] `[[analyzers]]` blocks (deduplicated while preserving order).
+///
+/// When `presets` is empty, returns the exact [`starter_repo_config`] template.
+#[must_use]
+pub fn starter_repo_config_with_analyzers(presets: &[AnalyzerPreset]) -> String {
+    if presets.is_empty() {
+        return STARTER_REPO_CONFIG.to_owned();
+    }
+
+    let mut unique: Vec<AnalyzerPreset> = Vec::with_capacity(presets.len());
+    for &preset in presets {
+        if !unique.contains(&preset) {
+            unique.push(preset);
+        }
+    }
+
+    let mut analyzer_section = String::from(
+        "# Out-of-process Deep Analyzer sidecars (see docs/DEEP_ANALYZERS.md).\n\
+         # Security note: commands declared in repository `.diffvet.toml` require `--trust-analyzers`\n\
+         # unless you declare the trusted `command` once in `~/.config/diffvet/config.toml`.\n\
+         # Verify setup and protocol v1 handshake with: `diffvet analyzer doctor --trust-analyzers`\n\n",
+    );
+    for (idx, preset) in unique.iter().enumerate() {
+        if idx > 0 {
+            analyzer_section.push('\n');
+        }
+        analyzer_section.push_str(preset.toml_snippet());
+    }
+
+    if let Some(pos) = STARTER_REPO_CONFIG.find(STARTER_ANALYZER_PLACEHOLDER) {
+        let mut rendered =
+            String::with_capacity(STARTER_REPO_CONFIG.len() + analyzer_section.len());
+        rendered.push_str(&STARTER_REPO_CONFIG[..pos]);
+        rendered.push_str(analyzer_section.trim_end());
+        rendered.push_str(&STARTER_REPO_CONFIG[pos + STARTER_ANALYZER_PLACEHOLDER.len()..]);
+        rendered
+    } else {
+        format!("{STARTER_REPO_CONFIG}\n{analyzer_section}")
+    }
+}
+
 /// Scaffolds a starter `.diffvet.toml` in the repository root (or `start_dir` if not in a git repo).
 ///
 /// Refuses to overwrite an existing file unless `force` is `true`.
@@ -512,11 +597,28 @@ pub const fn starter_repo_config() -> &'static str {
 /// Returns [`crate::Error::Config`] with [`ConfigError::AlreadyExists`] if the target file already
 /// exists and `force` is `false`, or [`ConfigError::WriteFile`] on filesystem write failure.
 pub fn write_starter_config(start_dir: &Path, force: bool) -> crate::Result<PathBuf> {
+    write_starter_config_with_analyzers(start_dir, force, &[])
+}
+
+/// Scaffolds a starter `.diffvet.toml` in the repository root (or `start_dir` if not in a git
+/// repo), optionally including curated [`AnalyzerPreset`] `[[analyzers]]` blocks.
+///
+/// Refuses to overwrite an existing file unless `force` is `true`.
+///
+/// # Errors
+/// Returns [`crate::Error::Config`] with [`ConfigError::AlreadyExists`] if the target file already
+/// exists and `force` is `false`, or [`ConfigError::WriteFile`] on filesystem write failure.
+pub fn write_starter_config_with_analyzers(
+    start_dir: &Path,
+    force: bool,
+    presets: &[AnalyzerPreset],
+) -> crate::Result<PathBuf> {
     let target_dir = find_repo_root(start_dir).unwrap_or_else(|| resolve_start_dir(start_dir));
     let path = target_dir.join(REPO_CONFIG_FILE_NAME);
+    let content = starter_repo_config_with_analyzers(presets);
 
     if force {
-        std::fs::write(&path, STARTER_REPO_CONFIG).map_err(|source| ConfigError::WriteFile {
+        std::fs::write(&path, &content).map_err(|source| ConfigError::WriteFile {
             path: path.clone(),
             source,
         })?;
@@ -538,7 +640,7 @@ pub fn write_starter_config(start_dir: &Path, force: bool) -> crate::Result<Path
             }
         })?;
 
-    file.write_all(STARTER_REPO_CONFIG.as_bytes())
+    file.write_all(content.as_bytes())
         .map_err(|source| ConfigError::WriteFile {
             path: path.clone(),
             source,
@@ -546,6 +648,16 @@ pub fn write_starter_config(start_dir: &Path, force: bool) -> crate::Result<Path
 
     Ok(path)
 }
+
+const STARTER_ANALYZER_PLACEHOLDER: &str = r#"# Optional out-of-process Deep Analyzer sidecars (see docs/DEEP_ANALYZERS.md):
+# [[analyzers]]
+# name = "roslyn"
+# command = ["diffvet-roslyn", "--stdio"]
+# extensions = ["cs"]
+# timeout_ms = 15000
+# ignore = ["**/Generated/**"]
+# [analyzers.rules]
+# "roslyn.CS0168" = "off""#;
 
 const STARTER_REPO_CONFIG: &str = r##"# diffvet repository configuration (.diffvet.toml)
 #
@@ -682,5 +794,46 @@ mod tests {
             Some(PathBuf::from("/home/dev/.config/diffvet/config.toml"))
         );
         assert_eq!(resolve_user_config_path(None, None), None);
+    }
+
+    #[test]
+    fn merges_global_and_analyzer_scoped_rule_overrides_with_analyzer_precedence() {
+        let cfg = Config::from_toml_str(
+            r#"
+[[analyzers]]
+name = "roslyn"
+command = ["diffvet-roslyn", "--stdio"]
+extensions = ["cs"]
+
+[analyzers.rules]
+"roslyn.CS8602" = { severity = "error", ignore = ["src/Legacy/**"] }
+"roslyn.CS0168" = "off"
+
+[rules]
+"roslyn.CS8602" = { severity = "warn", ignore = ["tests/**"] }
+"roslyn.CS8603" = "warn"
+"#,
+            Path::new("config.toml"),
+        )
+        .expect("config must parse");
+
+        let effective = cfg.effective_analyzer_rules(&cfg.analyzers[0]);
+        assert_eq!(effective.len(), 3);
+        assert_eq!(
+            effective["roslyn.CS8602"].severity,
+            Some(crate::config::RuleSeverity::Error)
+        );
+        assert_eq!(
+            effective["roslyn.CS8602"].ignore,
+            vec!["tests/**".to_owned(), "src/Legacy/**".to_owned()]
+        );
+        assert_eq!(
+            effective["roslyn.CS0168"].severity,
+            Some(crate::config::RuleSeverity::Off)
+        );
+        assert_eq!(
+            effective["roslyn.CS8603"].severity,
+            Some(crate::config::RuleSeverity::Warn)
+        );
     }
 }

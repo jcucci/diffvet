@@ -44,6 +44,8 @@ pub enum Command {
     Init(InitArgs),
     /// List compiled Tree-sitter language packs, glob overrides, and configured deep analyzers.
     Languages(LanguagesArgs),
+    /// Inspect and verify configured out-of-process Deep Analyzer sidecars.
+    Analyzer(AnalyzerArgs),
 }
 
 /// Arguments for `diffvet review`.
@@ -163,11 +165,97 @@ pub enum CheckpointAction {
 }
 
 /// Arguments for `diffvet init`.
-#[derive(Debug, Args, PartialEq, Eq)]
+#[derive(Debug, Args, PartialEq, Eq, Default)]
 pub struct InitArgs {
     /// Overwrite an existing `.diffvet.toml` file.
     #[arg(long)]
     pub force: bool,
+    /// Include curated review-focused `[[analyzers]]` starter preset(s).
+    #[arg(long = "analyzer", value_enum, value_name = "PRESET")]
+    pub analyzers: Vec<AnalyzerPresetArg>,
+}
+
+/// Curated starter presets accepted by `diffvet init --analyzer <PRESET>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum AnalyzerPresetArg {
+    /// `.NET` / C# Roslyn sidecar (`diffvet-roslyn`).
+    Roslyn,
+    /// TypeScript / JavaScript sidecar (`diffvet-ts`).
+    Ts,
+    /// Rust semantic / Clippy sidecar (`diffvet-rust`).
+    Rust,
+    /// Python static type sidecar (`diffvet-python`).
+    Python,
+    /// Go static analyzer sidecar (`diffvet-go`).
+    Go,
+    /// Generic Language Server Protocol bridge (`diffvet-lsp`).
+    Lsp,
+}
+
+impl AnalyzerPresetArg {
+    /// Converts this CLI enum value into the corresponding [`diffvet_core::AnalyzerPreset`].
+    #[must_use]
+    pub const fn to_core_preset(self) -> diffvet_core::AnalyzerPreset {
+        match self {
+            Self::Roslyn => diffvet_core::AnalyzerPreset::Roslyn,
+            Self::Ts => diffvet_core::AnalyzerPreset::Ts,
+            Self::Rust => diffvet_core::AnalyzerPreset::Rust,
+            Self::Python => diffvet_core::AnalyzerPreset::Python,
+            Self::Go => diffvet_core::AnalyzerPreset::Go,
+            Self::Lsp => diffvet_core::AnalyzerPreset::Lsp,
+        }
+    }
+}
+
+/// Arguments for `diffvet analyzer`.
+#[derive(Debug, Args, PartialEq, Eq)]
+pub struct AnalyzerArgs {
+    /// Analyzer management operation to run.
+    #[command(subcommand)]
+    pub action: AnalyzerAction,
+}
+
+/// Subcommands under `diffvet analyzer`.
+#[derive(Debug, Subcommand, PartialEq, Eq)]
+pub enum AnalyzerAction {
+    /// List configured `[[analyzers]]` from user and repository config layers.
+    List(AnalyzerListArgs),
+    /// Verify analyzer binaries on `PATH` and run a synthetic `v1` protocol handshake.
+    Doctor(AnalyzerDoctorArgs),
+}
+
+/// Supported output formats for `diffvet analyzer` subcommands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, ValueEnum)]
+pub enum AnalyzerOutputFormat {
+    /// Human-readable terminal output.
+    #[default]
+    Human,
+    /// Machine-readable JSON output.
+    Json,
+}
+
+/// Arguments for `diffvet analyzer list`.
+#[derive(Debug, Args, PartialEq, Eq, Default)]
+pub struct AnalyzerListArgs {
+    /// Output format (`human` or `json`).
+    #[arg(long, value_enum, default_value_t = AnalyzerOutputFormat::Human)]
+    pub format: AnalyzerOutputFormat,
+    /// Preview trust status as if `--trust-analyzers` were enabled for repository commands.
+    #[arg(long)]
+    pub trust_analyzers: bool,
+}
+
+/// Arguments for `diffvet analyzer doctor`.
+#[derive(Debug, Args, PartialEq, Eq, Default)]
+pub struct AnalyzerDoctorArgs {
+    /// Optional configured analyzer name to diagnose (defaults to all configured analyzers).
+    pub name: Option<String>,
+    /// Output format (`human` or `json`).
+    #[arg(long, value_enum, default_value_t = AnalyzerOutputFormat::Human)]
+    pub format: AnalyzerOutputFormat,
+    /// Allow executing `[[analyzers]]` commands declared in repository `.diffvet.toml` files.
+    #[arg(long)]
+    pub trust_analyzers: bool,
 }
 
 /// Arguments for `diffvet languages`.
@@ -194,8 +282,9 @@ mod tests {
     use clap::{CommandFactory, Parser, error::ErrorKind};
 
     use super::{
-        CheckArgs, CheckpointAction, CheckpointArgs, Cli, Command, InitArgs, LanguagesArgs,
-        LanguagesFormat, OutputFormat, PromptArgs, ReviewArgs, SeverityThreshold,
+        AnalyzerAction, AnalyzerArgs, AnalyzerDoctorArgs, AnalyzerListArgs, AnalyzerOutputFormat,
+        AnalyzerPresetArg, CheckArgs, CheckpointAction, CheckpointArgs, Cli, Command, InitArgs,
+        LanguagesArgs, LanguagesFormat, OutputFormat, PromptArgs, ReviewArgs, SeverityThreshold,
     };
 
     #[test]
@@ -440,13 +529,33 @@ mod tests {
         );
 
         let init = Cli::try_parse_from(["diffvet", "init"]).unwrap();
-        assert_eq!(init.command, Some(Command::Init(InitArgs { force: false })));
+        assert_eq!(
+            init.command,
+            Some(Command::Init(InitArgs {
+                force: false,
+                analyzers: Vec::new(),
+            }))
+        );
 
-        let init_force = Cli::try_parse_from(["diffvet", "init", "--force"]).unwrap();
+        let init_force = Cli::try_parse_from([
+            "diffvet",
+            "init",
+            "--force",
+            "--analyzer",
+            "roslyn",
+            "--analyzer",
+            "ts",
+        ])
+        .unwrap();
         assert_eq!(
             init_force.command,
-            Some(Command::Init(InitArgs { force: true }))
+            Some(Command::Init(InitArgs {
+                force: true,
+                analyzers: vec![AnalyzerPresetArg::Roslyn, AnalyzerPresetArg::Ts],
+            }))
         );
+
+        assert!(Cli::try_parse_from(["diffvet", "init", "--analyzer", "unknown"]).is_err());
 
         let langs_default = Cli::try_parse_from(["diffvet", "languages"]).unwrap();
         assert_eq!(
@@ -465,5 +574,41 @@ mod tests {
         );
 
         assert!(Cli::try_parse_from(["diffvet", "languages", "--format", "sarif"]).is_err());
+    }
+
+    #[test]
+    fn parses_analyzer_subcommand() {
+        let analyzer_list =
+            Cli::try_parse_from(["diffvet", "analyzer", "list", "--format", "json"]).unwrap();
+        assert_eq!(
+            analyzer_list.command,
+            Some(Command::Analyzer(AnalyzerArgs {
+                action: AnalyzerAction::List(AnalyzerListArgs {
+                    format: AnalyzerOutputFormat::Json,
+                    trust_analyzers: false,
+                }),
+            }))
+        );
+
+        let analyzer_doctor = Cli::try_parse_from([
+            "diffvet",
+            "analyzer",
+            "doctor",
+            "roslyn",
+            "--format",
+            "json",
+            "--trust-analyzers",
+        ])
+        .unwrap();
+        assert_eq!(
+            analyzer_doctor.command,
+            Some(Command::Analyzer(AnalyzerArgs {
+                action: AnalyzerAction::Doctor(AnalyzerDoctorArgs {
+                    name: Some("roslyn".to_owned()),
+                    format: AnalyzerOutputFormat::Json,
+                    trust_analyzers: true,
+                }),
+            }))
+        );
     }
 }

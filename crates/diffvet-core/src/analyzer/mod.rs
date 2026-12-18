@@ -6,6 +6,7 @@
 //! and [`AnalyzerMetadata`] records back to `diffvet-core`, and degrade gracefully with
 //! [`AnalyzerDiagnostic`] warnings on timeout, crash, missing binary, or malformed output.
 
+pub mod doctor;
 pub mod protocol;
 pub mod runner;
 
@@ -18,6 +19,10 @@ use serde::{Deserialize, Serialize};
 use crate::diff::HunkId;
 use crate::rules::Finding;
 
+pub use doctor::{
+    AnalyzerDoctorCheck, AnalyzerDoctorReport, DoctorCheckStatus, DoctorSummary, doctor_analyzers,
+    doctor_single_analyzer, resolve_executable, resolve_executable_in_path,
+};
 pub use protocol::{
     AnalyzeFileRequest, AnalyzeHunkRequest, AnalyzeRequest, DEEP_ANALYZER_PROTOCOL_VERSION,
     SidecarDiagnostic, SidecarDiagnosticLevel, SidecarDone, SidecarFinding, SidecarHello,

@@ -8,16 +8,71 @@ When no `[[analyzers]]` are configured (or when no enabled analyzer matches any 
 
 ## Table of Contents
 
-1. [Configuration (`[[analyzers]]`)](#configuration-analyzers)
-2. [Rule Severity Overrides & Path Ignores](#rule-severity-overrides--path-ignores)
-3. [Protocol Specification (`v1`, JSON over stdio)](#protocol-specification-v1-json-over-stdio)
+1. [Quickstart: Presets & Analyzer CLI (`init`, `list`, `doctor`)](#quickstart-presets--analyzer-cli-init-list-doctor)
+2. [Configuration (`[[analyzers]]`)](#configuration-analyzers)
+3. [Rule Severity Overrides & Path Ignores](#rule-severity-overrides--path-ignores)
+4. [Protocol Specification (`v1`, JSON over stdio)](#protocol-specification-v1-json-over-stdio)
    - [Request (`stdin`)](#request-stdin)
    - [Response Stream (`stdout`, NDJSON)](#response-stream-stdout-ndjson)
    - [Path & Hunk Anchoring Rules](#path--hunk-anchoring-rules)
    - [Timeouts & Graceful Degradation](#timeouts--graceful-degradation)
-4. [First-Party `.NET` Sidecar: `diffvet-roslyn`](#first-party-net-sidecar-diffvet-roslyn)
-5. [Building Third-Party Sidecars (`tsserver`, `rust-analyzer`, `mypy`)](#building-third-party-sidecars-tsserver-rust-analyzer-mypy)
-6. [Checklist for Sidecar Authors](#checklist-for-sidecar-authors)
+5. [First-Party `.NET` Sidecar: `diffvet-roslyn`](#first-party-net-sidecar-diffvet-roslyn)
+6. [Packaging & Distribution Conventions](#packaging--distribution-conventions)
+7. [Building Third-Party Sidecars (`tsserver`, `rust-analyzer`, `mypy`)](#building-third-party-sidecars-tsserver-rust-analyzer-mypy)
+8. [Checklist for Sidecar Authors](#checklist-for-sidecar-authors)
+
+---
+
+## Quickstart: Presets & Analyzer CLI (`init`, `list`, `doctor`)
+
+### Scaffold a Review-Focused Preset (`diffvet init --analyzer <name>`)
+
+Generate a starter `.diffvet.toml` pre-tuned for high-signal code review (breaking public APIs, caller impact, and hunk-scoped semantic hazards while muting noisy style churn):
+
+```bash
+# Scaffold a single preset
+diffvet init --analyzer roslyn
+
+# Scaffold multiple presets in one polyglot repository (use --force to overwrite)
+diffvet init --analyzer roslyn --analyzer ts --force
+```
+
+| Preset | Binary | Matched Extensions | Review Signals Emphasized |
+| :--- | :--- | :--- | :--- |
+| `roslyn` | `diffvet-roslyn` | `.cs` | Breaking public API & caller impact, nullability dereferences (`CS8602`/`CS8603`), semantic swallowed exceptions |
+| `ts` | `diffvet-ts` | `.ts`, `.tsx`, `.mts`, `.cts`, `.js`, `.jsx` | Exported signature breaks, strict null/undefined hazards (`TS2532`), hunk-scoped type mismatches (`TS2322`) |
+| `rust` | `diffvet-rust` | `.rs` | Public item/trait breaks, newly introduced `unsafe`, production `.unwrap()` hazards (ignoring tests) |
+| `python` | `diffvet-python` | `.py`, `.pyi` | Public signature breaks, `Optional`/`None` attribute hazards (`union-attr`), caller argument mismatches (`arg-type`) |
+| `go` | `diffvet-go` | `.go` | Exported API/interface breaks, unchecked error returns (`errcheck`), nil pointer & `context.CancelFunc` leaks |
+| `lsp` | `diffvet-lsp` | `.ts`, `.rs`, `.py`, `.go`, `.cs` | Generic LSP-to-`diffvet` v1 bridge exposing hunk-scoped compiler errors, warnings, and API impact |
+
+### Inspect Configured Analyzers (`diffvet analyzer list`)
+
+List all effective `[[analyzers]]` merged across user (`~/.config/diffvet/config.toml`) and repository (`.diffvet.toml`) layers—including matched extensions, enabled state, trust status (`user-trusted` vs. `repo-defined (requires --trust-analyzers)`), timeout, and merged rule overrides:
+
+```bash
+diffvet analyzer list
+diffvet analyzer list --format json
+diffvet analyzer list --trust-analyzers
+```
+
+### Verify Sidecar Health & Protocol Handshake (`diffvet analyzer doctor`)
+
+Verify that each configured analyzer binary resolves on `PATH` and completes a lightweight synthetic `v1` handshake (`files = []`, verifying `hello`/`done`), reporting protocol version, measured startup latency, and actionable remediation tips for `missing_binary`, `untrusted_command`, `incompatible_protocol`, `timeout`, `non_zero_exit`, or `malformed_output`:
+
+```bash
+# Check all configured analyzers (strictly skips untrusted repo commands without executing them)
+diffvet analyzer doctor
+
+# Machine-readable JSON report (exits 0 when all enabled analyzers are healthy, 1 on issues, 2 on config/CLI errors)
+diffvet analyzer doctor --format json
+
+# Explicitly opt in to probing repo-defined commands, or target a single analyzer by name
+diffvet analyzer doctor --trust-analyzers
+diffvet analyzer doctor roslyn --trust-analyzers
+```
+
+> **Trust guarantee:** `diffvet analyzer doctor` **never** spawns an untrusted repository-defined `command` unless `--trust-analyzers` is explicitly passed. Passive `PATH` lookup only inspects filesystem metadata.
 
 ---
 
@@ -234,7 +289,7 @@ dotnet test analyzers/diffvet-roslyn/DiffvetRoslyn.sln
 dotnet build analyzers/diffvet-roslyn/src/Diffvet.Roslyn/Diffvet.Roslyn.csproj -c Release
 ```
 
-Then configure it in `.diffvet.toml` or `~/.config/diffvet/config.toml`:
+Then configure it in `.diffvet.toml` or `~/.config/diffvet/config.toml` (or scaffold with `diffvet init --analyzer roslyn`):
 
 ```toml
 [[analyzers]]
@@ -245,6 +300,54 @@ timeout_ms = 20000
 # Optional MSBuild hints:
 # options = { solution = "MyApp.sln", configuration = "Debug" }
 ```
+
+---
+
+## Packaging & Distribution Conventions
+
+Core `diffvet` intentionally remains a **single, fast, dependency-free native Rust binary** with zero runtime dependency on `.NET`, Node.js, Python, Go, or language servers. First-party and community Deep Analyzer sidecars follow consistent packaging conventions so developers install only the runtimes they already use.
+
+### 1. Binary & CLI Contract
+
+- **Executable name:** `diffvet-<name>` on `PATH` (e.g., `diffvet-roslyn`, `diffvet-ts`, `diffvet-rust`, `diffvet-python`, `diffvet-go`, `diffvet-lsp`).
+- **Standard flags:**
+  - `--stdio` — Reads one Protocol `v1` JSON request on `stdin` and streams NDJSON records to `stdout` (also accepted as default mode).
+  - `--version` / `-V` — Prints `<sidecar-name> <semver>` and exits `0`.
+  - `--help` / `-h` — Prints concise usage text and exits `0`.
+- **Fast empty-file probe:** When `request.files` is empty (sent by `diffvet analyzer doctor`), sidecars should immediately emit `hello` + `done` and exit `0` without loading heavy workspaces/compilers so `doctor` completes in tens of milliseconds.
+
+### 2. Ecosystem-Native Packages & Standalone Release Assets
+
+Ship sidecars through the target ecosystem's native package manager **and** (where practical) standalone prebuilt release archives so CI workflows can pin exact versions without installing extra toolchains:
+
+| Sidecar | Primary Ecosystem Package | Standalone Release Archive Convention |
+| :--- | :--- | :--- |
+| `diffvet-roslyn` (.NET / C#) | `dotnet tool install -g diffvet-roslyn` (NuGet global tool) | `diffvet-roslyn-v<ver>-<rid>.tar.gz` / `.zip` + `SHA256SUMS` (e.g., `linux-x64`, `linux-arm64`, `osx-arm64`, `win-x64`) |
+| `diffvet-ts` (TypeScript / JS) | `npm install -g @diffvet/analyzer-ts` (or `pnpm`/`bun`) | Optional single-file executable archives + `SHA256SUMS` |
+| `diffvet-rust` (Rust) | `cargo binstall diffvet-rust` / `cargo install --locked diffvet-rust` | `diffvet-rust-v<ver>-<triple>.tar.gz` / `.zip` + `SHA256SUMS` |
+| `diffvet-python` (Python) | `uv tool install diffvet-python` / `pipx install diffvet-python` | Pure-Python wheel / sdist on PyPI |
+| `diffvet-go` (Go) | `go install github.com/jcucci/diffvet-go@latest` | `diffvet-go-v<ver>-<os>-<arch>.tar.gz` / `.zip` + `SHA256SUMS` |
+| `diffvet-lsp` (Generic LSP) | `cargo binstall diffvet-lsp` / `cargo install --locked diffvet-lsp` | `diffvet-lsp-v<ver>-<triple>.tar.gz` / `.zip` + `SHA256SUMS` |
+
+### 3. Independent Releases & Protocol Versioning
+
+- **Separate release lifecycle:** Sidecars version and release independently of core `diffvet` (using component tags such as `diffvet-roslyn-v0.1.0` or dedicated sidecar repositories). Updating a compiler SDK or adding a semantic rule in a sidecar never requires a core `diffvet` release.
+- **Protocol compatibility:** Compatibility is governed strictly by `protocol_version` (`1`), not by matching crate/sidecar SemVer numbers. Any sidecar implementing Protocol `v1` works with any `diffvet` supporting Protocol `v1`, verified locally via `diffvet analyzer doctor`.
+- **Integrity:** Release assets should always publish a companion `SHA256SUMS` file matching core `diffvet`'s release convention (see [`RELEASING.md`](../RELEASING.md)).
+
+### 4. Recommended Team Configuration Split (Security + Ergonomics)
+
+To get seamless local reviews **without** passing `--trust-analyzers` on every run and **without** weakening the repo trust boundary:
+
+1. **Developer machine (`~/.config/diffvet/config.toml` — user-trusted):** Declare the installed sidecar `command` once:
+   ```toml
+   [[analyzers]]
+   name = "roslyn"
+   command = ["diffvet-roslyn", "--stdio"]
+   extensions = ["cs"]
+   ```
+2. **Repository (`.diffvet.toml` — shared with the team):** Tune non-command fields (`timeout_ms`, `ignore`, `options`, `[analyzers.rules]`, or `enabled = false`) by matching `name`. Because `command` is not overridden in `.diffvet.toml`, `diffvet` preserves user trust automatically!
+3. **CI / GitHub Actions:** Install a pinned sidecar version with verified checksums in the workflow and invoke `diffvet check --trust-analyzers` (and optionally gate setup with `diffvet analyzer doctor --trust-analyzers`).
 
 ---
 
