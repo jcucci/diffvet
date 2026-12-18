@@ -5,6 +5,7 @@
 //! checklists, and Gate Verdict compilation from terminal I/O so every transition can be
 //! verified deterministically in unit and `TestBackend` rendering tests.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -12,9 +13,9 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyEvent, KeyEventKind};
 use diffvet_core::{
     AnalysisReport, CheckpointResolution, CommentAnchor, CompiledLanguageOverrides, Config,
-    DiffLineKind, DiffScopeSummary, DiffSet, FileAnalysis, FileDiff, FileStatus, Finding,
+    DiffLine, DiffLineKind, DiffScopeSummary, DiffSet, FileAnalysis, FileDiff, FileStatus, Finding,
     GateVerdict, Hunk, HunkId, KeyAction, KeyCode, KeyStroke, LineNumberMode, MechanicalReason,
-    ReviewComment, ReviewLane,
+    ReindentedBlock, ReviewComment, ReviewLane, apply_slider_shifts,
 };
 
 use crate::composer::{CommentComposer, CommentEntry, ComposerEvent, format_anchor_badge};
@@ -248,6 +249,47 @@ pub enum DiffRow {
         hidden_line_count: usize,
         /// Active on-demand context expansion label, if expanded (`e`).
         expanded_label: Option<String>,
+        /// Number of orphan-delimiter member hunks grouped into this logical review unit.
+        grouped_member_count: usize,
+    },
+    /// Subtle inline divider introducing a grouped orphan-delimiter member hunk within its primary review unit.
+    GroupedHunkSeparator {
+        /// Primary hunk index that owns this logical review unit.
+        primary_hunk_index: usize,
+        /// Grouped member hunk index rendered directly beneath this separator.
+        member_hunk_index: usize,
+        /// Unified diff header of the grouped member hunk.
+        header: String,
+        /// Enclosing AST node kind linking the wrapper hunk pair, if known.
+        enclosing_kind: Option<String>,
+    },
+    /// Foldable summary row hiding semantically unchanged re-indented interior lines inside a wrapped hunk.
+    CollapsedReindented {
+        /// Enclosing hunk index.
+        hunk_index: usize,
+        /// Index into [`diffvet_core::HunkAnalysis::reindented_blocks`].
+        block_index: usize,
+        /// Number of unchanged re-indented interior lines hidden by this summary row.
+        line_count: usize,
+        /// 1-based inclusive before-file line span covered by this block, if available.
+        old_line_span: Option<(u32, u32)>,
+        /// 1-based inclusive after-file line span covered by this block, if available.
+        new_line_span: Option<(u32, u32)>,
+    },
+    /// Semantically unchanged re-indented interior line rendered as dimmed context with exact line numbers.
+    ReindentedLine {
+        /// Enclosing hunk index.
+        hunk_index: usize,
+        /// Index into [`diffvet_core::HunkAnalysis::reindented_blocks`].
+        block_index: usize,
+        /// Line index in the hunk (after-side index for highlighting and anchoring).
+        line_index: usize,
+        /// 1-based line number in the old file, if present.
+        old_line_no: Option<u32>,
+        /// 1-based line number in the new file, if present.
+        new_line_no: Option<u32>,
+        /// After-file line content without diff prefix or trailing newline.
+        content: String,
     },
     /// Surrounding source line expanded on-demand (`e`) outside the original diff hunk.
     ExpandedContext {
@@ -300,6 +342,9 @@ pub struct DiffViewState {
     pub rows: Vec<DiffRow>,
     /// Row indices of every [`DiffRow::HunkHeader`] in `rows`.
     pub hunk_header_rows: Vec<usize>,
+    /// Maps each original `hunk_index` (including grouped orphan-delimiter members) to the
+    /// row index of its enclosing top-level [`DiffRow::HunkHeader`].
+    hunk_to_header_row: HashMap<usize, usize>,
     /// Active cursor row index within `rows`.
     pub cursor: usize,
     /// Top visible row index within `rows`.
@@ -323,6 +368,7 @@ impl Default for DiffViewState {
         Self {
             rows: Vec::new(),
             hunk_header_rows: Vec::new(),
+            hunk_to_header_row: HashMap::new(),
             cursor: 0,
             scroll_offset: 0,
             horizontal_scroll: 0,
@@ -357,7 +403,7 @@ impl DiffViewState {
     }
 
     /// Builds a [`DiffViewState`] incorporating collapsed hunks, on-demand expanded context,
-    /// and inline reviewer comments.
+    /// and inline reviewer comments with default AST grouping and re-indentation collapsing enabled.
     #[must_use]
     pub fn for_file_with_state(
         file_analysis: &FileAnalysis,
@@ -368,102 +414,65 @@ impl DiffViewState {
         comments: &[CommentEntry],
         viewport_height: usize,
     ) -> Self {
+        Self::for_file_with_presentation(
+            file_analysis,
+            file_diff,
+            findings,
+            collapsed_hunks,
+            expanded_contexts,
+            comments,
+            viewport_height,
+            false,
+            &HashSet::new(),
+        )
+    }
+
+    /// Builds a [`DiffViewState`] with full control over AST presentation mode (`raw_diff_mode`)
+    /// and per-block re-indented interior expansion state (`expanded_reindented_blocks`).
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Pure diff-view builder receives immutable analysis, diff, fold/expansion sets, and presentation mode"
+    )]
+    #[must_use]
+    pub fn for_file_with_presentation(
+        file_analysis: &FileAnalysis,
+        file_diff: &FileDiff,
+        findings: &[Finding],
+        collapsed_hunks: &HashSet<HunkId>,
+        expanded_contexts: &HashMap<HunkId, HunkContextExpansion>,
+        comments: &[CommentEntry],
+        viewport_height: usize,
+        raw_diff_mode: bool,
+        expanded_reindented_blocks: &HashSet<(HunkId, usize)>,
+    ) -> Self {
         let mut rows = Vec::new();
         let mut hunk_header_rows = Vec::new();
+        let mut hunk_to_header_row = HashMap::new();
         let mut max_old_line_no = 0u32;
         let mut max_new_line_no = 0u32;
 
-        // Surface file-level comments at the top of the file diff.
-        for entry in comments {
-            if matches!(
-                &entry.comment.anchor,
-                CommentAnchor::File { path } if path == &file_analysis.path
-            ) {
-                rows.push(DiffRow::InlineComment {
-                    hunk_index: None,
-                    comment_id: entry.id,
-                });
-            }
-        }
-
-        // Surface file-level findings without a specific HunkId at the top of the diff.
-        for &finding_index in &file_analysis.finding_indices {
-            if let Some(finding) = findings.get(finding_index) {
-                if finding.hunk_id.is_none() {
-                    rows.push(DiffRow::InlineFinding {
-                        hunk_index: None,
-                        finding_index,
-                    });
-                }
-            }
-        }
+        append_file_level_rows(file_analysis, findings, comments, &mut rows);
 
         if file_diff.hunks.is_empty() {
-            let notice = match file_diff.status {
-                FileStatus::Binary => "Binary file changed — text diff preview unavailable.",
-                FileStatus::Renamed => "File renamed without content changes.",
-                FileStatus::Added => "New empty file added (0 changed lines).",
-                FileStatus::Deleted => "Empty file deleted (0 changed lines).",
-                FileStatus::Modified => "Metadata or mode-only change (0 text hunks).",
-            };
-            rows.push(DiffRow::Notice(notice.to_owned()));
+            rows.push(DiffRow::Notice(
+                empty_file_notice(file_diff.status).to_owned(),
+            ));
         } else {
-            let file_hunk_comments =
-                partition_file_comments_by_hunk(&file_analysis.path, &file_diff.hunks, comments);
-
-            for (hunk_idx, hunk) in file_diff.hunks.iter().enumerate() {
-                let hunk_analysis = file_analysis.hunks.get(hunk_idx);
-                let lane = hunk_analysis.map_or(file_analysis.lane, |h| h.lane);
-                let additions = hunk_analysis.map_or_else(|| hunk.additions(), |h| h.additions);
-                let deletions = hunk_analysis.map_or_else(|| hunk.deletions(), |h| h.deletions);
-                let mechanical_reason = hunk_analysis.and_then(|h| h.mechanical_reason);
-                let hunk_finding_indices: &[usize] =
-                    hunk_analysis.map_or(&[], |h| h.finding_indices.as_slice());
-
-                let collapsed = collapsed_hunks.contains(&hunk.id);
-                let expansion = expanded_contexts.get(&hunk.id);
-                let hunk_comments = &file_hunk_comments[hunk_idx];
-
-                // Track line numbers even when collapsed so gutter width never jitters on fold/unfold.
-                for line in &hunk.lines {
-                    if let Some(old_no) = line.old_line_no {
-                        max_old_line_no = max_old_line_no.max(old_no);
-                    }
-                    if let Some(new_no) = line.new_line_no {
-                        max_new_line_no = max_new_line_no.max(new_no);
-                    }
-                }
-
-                hunk_header_rows.push(rows.len());
-                rows.push(DiffRow::HunkHeader {
-                    hunk_index: hunk_idx,
-                    hunk_id: hunk.id.clone(),
-                    lane,
-                    header: hunk.header.clone(),
-                    additions,
-                    deletions,
-                    mechanical_reason,
-                    finding_count: hunk_finding_indices.len(),
-                    comment_count: hunk_comments.total_count(),
-                    collapsed,
-                    hidden_line_count: hunk.lines.len(),
-                    expanded_label: expansion.map(|e| e.label.clone()),
-                });
-
-                if !collapsed {
-                    append_expanded_hunk_body(
-                        hunk_idx,
-                        hunk,
-                        hunk_finding_indices,
-                        findings,
-                        hunk_comments,
-                        expansion,
-                        &mut rows,
-                        &mut max_old_line_no,
-                        &mut max_new_line_no,
-                    );
-                }
-            }
+            append_file_hunk_rows(
+                file_analysis,
+                file_diff,
+                findings,
+                collapsed_hunks,
+                expanded_contexts,
+                comments,
+                raw_diff_mode,
+                expanded_reindented_blocks,
+                &mut rows,
+                &mut hunk_header_rows,
+                &mut hunk_to_header_row,
+                &mut max_old_line_no,
+                &mut max_new_line_no,
+            );
         }
 
         let max_content_width = compute_max_content_width(&rows);
@@ -471,6 +480,7 @@ impl DiffViewState {
         Self {
             rows,
             hunk_header_rows,
+            hunk_to_header_row,
             cursor: 0,
             scroll_offset: 0,
             horizontal_scroll: 0,
@@ -480,6 +490,16 @@ impl DiffViewState {
             max_old_line_no,
             max_new_line_no,
         }
+    }
+
+    /// Returns the top-level [`DiffRow::HunkHeader`] row index owning `hunk_index` (including
+    /// when `hunk_index` is an orphan-delimiter member hunk grouped into an earlier primary hunk).
+    #[must_use]
+    pub fn header_row_for_hunk(&self, hunk_index: usize) -> Option<usize> {
+        self.hunk_to_header_row
+            .get(&hunk_index)
+            .copied()
+            .or_else(|| self.hunk_header_rows.get(hunk_index).copied())
     }
 
     /// Updates the cached viewport height from the latest layout pass without clobbering
@@ -669,7 +689,12 @@ impl DiffViewState {
         match self.rows.get(self.cursor)? {
             DiffRow::HunkHeader { hunk_index, .. }
             | DiffRow::DiffLine { hunk_index, .. }
-            | DiffRow::ExpandedContext { hunk_index, .. } => Some(*hunk_index),
+            | DiffRow::ExpandedContext { hunk_index, .. }
+            | DiffRow::CollapsedReindented { hunk_index, .. }
+            | DiffRow::ReindentedLine { hunk_index, .. } => Some(*hunk_index),
+            DiffRow::GroupedHunkSeparator {
+                member_hunk_index, ..
+            } => Some(*member_hunk_index),
             DiffRow::InlineFinding { hunk_index, .. }
             | DiffRow::InlineComment { hunk_index, .. } => *hunk_index,
             DiffRow::Notice(_) => None,
@@ -773,6 +798,13 @@ impl DiffViewState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum DiffPresentationMode {
+    #[default]
+    Structured,
+    RawUnified,
+}
+
 /// Complete interactive TUI state machine for `diffvet review`.
 #[derive(Debug)]
 pub struct AppState {
@@ -789,6 +821,7 @@ pub struct AppState {
     sidebar_width: Option<u16>,
     layout_body_width: u16,
     show_mechanical: bool,
+    presentation_mode: DiffPresentationMode,
     line_number_mode: LineNumberMode,
     compiled_language_overrides: CompiledLanguageOverrides,
     highlight_cache: HashMap<usize, FileHighlights>,
@@ -804,6 +837,7 @@ pub struct AppState {
     comments: Vec<CommentEntry>,
     next_comment_id: usize,
     expanded_contexts: HashMap<HunkId, HunkContextExpansion>,
+    expanded_reindented_blocks: HashSet<(HunkId, usize)>,
     visited_files: HashSet<usize>,
     diff_view: DiffViewState,
     search: SearchState,
@@ -872,6 +906,7 @@ impl AppState {
             sidebar_width,
             layout_body_width: 80,
             show_mechanical: true,
+            presentation_mode: DiffPresentationMode::Structured,
             line_number_mode,
             compiled_language_overrides,
             highlight_cache: HashMap::new(),
@@ -887,6 +922,7 @@ impl AppState {
             comments: Vec::new(),
             next_comment_id: 1,
             expanded_contexts: HashMap::new(),
+            expanded_reindented_blocks: HashSet::new(),
             visited_files: HashSet::new(),
             diff_view: DiffViewState::default(),
             search: SearchState::new(),
@@ -1083,6 +1119,27 @@ impl AppState {
     #[must_use]
     pub const fn show_mechanical(&self) -> bool {
         self.show_mechanical
+    }
+
+    /// Returns `true` when raw uncollapsed unified diff mode is active (bypassing AST
+    /// orphan-delimiter hunk grouping, re-indented interior collapsing, and slider shifts).
+    #[must_use]
+    pub const fn is_raw_diff_mode(&self) -> bool {
+        matches!(self.presentation_mode, DiffPresentationMode::RawUnified)
+    }
+
+    /// Toggles between AST-grouped/collapsed review view and raw uncollapsed unified diff lines.
+    pub fn toggle_raw_diff_mode(&mut self) {
+        self.presentation_mode = match self.presentation_mode {
+            DiffPresentationMode::Structured => DiffPresentationMode::RawUnified,
+            DiffPresentationMode::RawUnified => DiffPresentationMode::Structured,
+        };
+        self.rebuild_current_diff_view_preserving_cursor();
+        self.status_message = Some(if self.is_raw_diff_mode() {
+            "Raw unified diff view (uncollapsed)".to_owned()
+        } else {
+            "AST-grouped & collapsed diff view".to_owned()
+        });
     }
 
     /// Returns the active diff pane [`LineNumberMode`] (initialized from `[ui].line_numbers`
@@ -2003,6 +2060,34 @@ impl AppState {
         if let Some(line_no) = target_line {
             if let Some(hunk_id) = self.find_hunk_id_for_line(&path, line_no) {
                 self.collapsed_hunks.remove(&hunk_id);
+                // Also expand any collapsed re-indented block covering `line_no`.
+                if let Some(hunk_analysis) = self
+                    .report
+                    .files
+                    .get(analysis_idx)
+                    .and_then(|f| f.hunks.iter().find(|h| h.hunk_id == hunk_id))
+                {
+                    if let Some(primary_idx) = hunk_analysis.grouped_with_hunk_index {
+                        if let Some(primary_id) = self
+                            .report
+                            .files
+                            .get(analysis_idx)
+                            .and_then(|f| f.hunks.get(primary_idx))
+                            .map(|h| h.hunk_id.clone())
+                        {
+                            self.collapsed_hunks.remove(&primary_id);
+                        }
+                    }
+                    for (b_idx, block) in hunk_analysis.reindented_blocks.iter().enumerate() {
+                        let covers = block.lines.iter().any(|p| {
+                            p.new_line_no == Some(line_no) || p.old_line_no == Some(line_no)
+                        });
+                        if covers {
+                            self.expanded_reindented_blocks
+                                .insert((hunk_id.clone(), b_idx));
+                        }
+                    }
+                }
             }
         }
 
@@ -2010,6 +2095,11 @@ impl AppState {
         if let Some(line_no) = target_line {
             if let Some(row_idx) = self.diff_view.rows.iter().position(|row| match row {
                 DiffRow::DiffLine {
+                    new_line_no,
+                    old_line_no,
+                    ..
+                }
+                | DiffRow::ReindentedLine {
                     new_line_no,
                     old_line_no,
                     ..
@@ -2358,6 +2448,7 @@ impl AppState {
             KeyAction::SidebarGrow => self.grow_sidebar(repeat),
             KeyAction::SidebarShrink => self.shrink_sidebar(repeat),
             KeyAction::ToggleLineNumbers => self.cycle_line_number_mode(),
+            KeyAction::ToggleRawDiff => self.toggle_raw_diff_mode(),
             KeyAction::ExpandContext => self.expand_active_hunk_context(),
             KeyAction::GateVerdict => self.open_gate_verdict(),
             KeyAction::Help => {
@@ -2481,7 +2572,7 @@ impl AppState {
         let prev_content_width = self.diff_view.viewport_content_width;
         self.selected_file_idx = Some(analysis_index);
         self.visited_files.insert(analysis_index);
-        self.diff_view = DiffViewState::for_file_with_state(
+        self.diff_view = DiffViewState::for_file_with_presentation(
             file_analysis,
             file_diff,
             &self.report.findings,
@@ -2489,6 +2580,8 @@ impl AppState {
             &self.expanded_contexts,
             &self.comments,
             self.diff_view.viewport_height,
+            self.is_raw_diff_mode(),
+            &self.expanded_reindented_blocks,
         );
         self.diff_view
             .set_viewport_content_width(prev_content_width);
@@ -2560,15 +2653,42 @@ impl AppState {
         let Some(hunk_analysis) = file_analysis.hunks.get(hunk_idx) else {
             return;
         };
-        let hunk_id = hunk_analysis.hunk_id.clone();
+
+        // In AST-grouped mode, approving any hunk in a wrapper group approves and collapses
+        // the entire logical review unit (primary hunk + linked orphan-delimiter member hunks).
+        let primary_idx = if self.is_raw_diff_mode() {
+            hunk_idx
+        } else {
+            hunk_analysis.grouped_with_hunk_index.unwrap_or(hunk_idx)
+        };
+        let Some(primary_analysis) = file_analysis.hunks.get(primary_idx) else {
+            return;
+        };
+        let primary_id = primary_analysis.hunk_id.clone();
+        let member_ids: Vec<HunkId> = if self.is_raw_diff_mode() {
+            Vec::new()
+        } else {
+            primary_analysis
+                .grouped_member_hunk_indices
+                .iter()
+                .filter_map(|&idx| file_analysis.hunks.get(idx).map(|h| h.hunk_id.clone()))
+                .collect()
+        };
 
         self.hunk_states
-            .insert(hunk_id.clone(), HunkReviewState::Approved);
-        self.collapsed_hunks.insert(hunk_id);
-        self.rebuild_current_diff_view_on_hunk(hunk_idx);
+            .insert(primary_id.clone(), HunkReviewState::Approved);
+        self.collapsed_hunks.insert(primary_id);
+        for member_id in member_ids {
+            if self.hunk_state(&member_id) != HunkReviewState::Commented {
+                self.hunk_states
+                    .insert(member_id.clone(), HunkReviewState::Approved);
+            }
+            self.collapsed_hunks.insert(member_id);
+        }
+        self.rebuild_current_diff_view_on_hunk(primary_idx);
 
         // Advance smoothly to the next unreviewed hunk in sequential file/hunk order.
-        if !self.advance_to_next_unreviewed_after(Some((file_idx, Some(hunk_idx)))) {
+        if !self.advance_to_next_unreviewed_after(Some((file_idx, Some(primary_idx)))) {
             self.set_all_reviewed_status_message();
         }
     }
@@ -2738,23 +2858,108 @@ impl AppState {
     }
 
     fn toggle_fold_active_hunk(&mut self) {
-        let Some(DiffRow::HunkHeader {
-            hunk_index,
-            hunk_id,
-            ..
-        }) = self.diff_view.rows.get(self.diff_view.cursor).cloned()
-        else {
-            return;
-        };
+        match self.diff_view.rows.get(self.diff_view.cursor).cloned() {
+            Some(
+                DiffRow::CollapsedReindented {
+                    hunk_index,
+                    block_index,
+                    ..
+                }
+                | DiffRow::ReindentedLine {
+                    hunk_index,
+                    block_index,
+                    ..
+                },
+            ) => {
+                let _ = self.toggle_reindented_block(hunk_index, block_index);
+            }
+            Some(DiffRow::HunkHeader {
+                hunk_index,
+                hunk_id,
+                ..
+            }) => {
+                let member_ids: Vec<HunkId> = if self.is_raw_diff_mode() {
+                    Vec::new()
+                } else {
+                    self.selected_file_analysis()
+                        .and_then(|file| file.hunks.get(hunk_index))
+                        .map(|h| {
+                            h.grouped_member_hunk_indices
+                                .iter()
+                                .filter_map(|&idx| {
+                                    self.selected_file_analysis()
+                                        .and_then(|f| f.hunks.get(idx))
+                                        .map(|m| m.hunk_id.clone())
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default()
+                };
 
-        if self.collapsed_hunks.contains(&hunk_id) {
-            self.collapsed_hunks.remove(&hunk_id);
-            self.status_message = Some("Expanded hunk".to_owned());
-        } else {
-            self.collapsed_hunks.insert(hunk_id);
-            self.status_message = Some("Collapsed hunk".to_owned());
+                if self.collapsed_hunks.contains(&hunk_id) {
+                    self.collapsed_hunks.remove(&hunk_id);
+                    for mid in member_ids {
+                        self.collapsed_hunks.remove(&mid);
+                    }
+                    self.status_message = Some("Expanded hunk".to_owned());
+                } else {
+                    self.collapsed_hunks.insert(hunk_id);
+                    for mid in member_ids {
+                        self.collapsed_hunks.insert(mid);
+                    }
+                    self.status_message = Some("Collapsed hunk".to_owned());
+                }
+                self.rebuild_current_diff_view_on_hunk(hunk_index);
+            }
+            _ => {}
         }
-        self.rebuild_current_diff_view_on_hunk(hunk_index);
+    }
+
+    fn toggle_reindented_block(&mut self, hunk_index: usize, block_index: usize) -> bool {
+        let Some((hunk_id, line_count)) = self
+            .selected_file_analysis()
+            .and_then(|f| f.hunks.get(hunk_index))
+            .and_then(|h| {
+                h.reindented_blocks
+                    .get(block_index)
+                    .map(|b| (h.hunk_id.clone(), b.lines.len()))
+            })
+        else {
+            return false;
+        };
+        if line_count <= 1 {
+            return false;
+        }
+
+        let key = (hunk_id, block_index);
+        let expanded = if self.expanded_reindented_blocks.remove(&key) {
+            false
+        } else {
+            self.expanded_reindented_blocks.insert(key);
+            true
+        };
+        self.rebuild_current_diff_view_preserving_cursor();
+        // When collapsing a re-indented block, land cursor cleanly on its summary row.
+        if !expanded {
+            if let Some(summary_row) = self.diff_view.rows.iter().position(|row| {
+                matches!(
+                    row,
+                    DiffRow::CollapsedReindented {
+                        hunk_index: h,
+                        block_index: b,
+                        ..
+                    } if *h == hunk_index && *b == block_index
+                )
+            }) {
+                self.diff_view.jump_to_row(summary_row);
+            }
+        }
+        self.status_message = Some(if expanded {
+            format!("Expanded {line_count} unchanged re-indented lines")
+        } else {
+            format!("Collapsed {line_count} unchanged re-indented lines")
+        });
+        true
     }
 
     fn toggle_keep_smell(&mut self) {
@@ -2965,67 +3170,8 @@ impl AppState {
         let file_diff = self.selected_file_diff();
 
         if self.focus == FocusPane::Diff {
-            match self.diff_view.rows.get(self.diff_view.cursor) {
-                Some(
-                    DiffRow::DiffLine {
-                        hunk_index,
-                        old_line_no,
-                        new_line_no,
-                        ..
-                    }
-                    | DiffRow::ExpandedContext {
-                        hunk_index,
-                        old_line_no,
-                        new_line_no,
-                        ..
-                    },
-                ) => {
-                    if let Some(line_no) = new_line_no.or(*old_line_no) {
-                        push_unique_anchor(
-                            &mut options,
-                            CommentAnchor::LineRange {
-                                path: path.clone(),
-                                line_start: line_no,
-                                line_end: line_no,
-                            },
-                        );
-                    }
-                    if let Some(hunk_anchor) =
-                        file_diff.and_then(|fd| build_hunk_anchor(&path, fd, *hunk_index))
-                    {
-                        push_unique_anchor(&mut options, hunk_anchor);
-                    }
-                }
-                Some(DiffRow::InlineFinding {
-                    hunk_index,
-                    finding_index,
-                }) => {
-                    if let Some(finding) = self.report.findings.get(*finding_index) {
-                        push_unique_anchor(
-                            &mut options,
-                            CommentAnchor::LineRange {
-                                path: finding.path.clone(),
-                                line_start: finding.line_start,
-                                line_end: finding.line_end,
-                            },
-                        );
-                    }
-                    if let Some(h_idx) = hunk_index {
-                        if let Some(hunk_anchor) =
-                            file_diff.and_then(|fd| build_hunk_anchor(&path, fd, *h_idx))
-                        {
-                            push_unique_anchor(&mut options, hunk_anchor);
-                        }
-                    }
-                }
-                Some(DiffRow::HunkHeader { hunk_index, .. }) => {
-                    if let Some(hunk_anchor) =
-                        file_diff.and_then(|fd| build_hunk_anchor(&path, fd, *hunk_index))
-                    {
-                        push_unique_anchor(&mut options, hunk_anchor);
-                    }
-                }
-                _ => {}
+            if let Some(row) = self.diff_view.rows.get(self.diff_view.cursor) {
+                push_cursor_row_anchors(row, &path, file_diff, &self.report.findings, &mut options);
             }
         }
 
@@ -3035,6 +3181,26 @@ impl AppState {
     }
 
     fn expand_active_hunk_context(&mut self) {
+        // When cursor sits directly on a foldable re-indented block summary (or a multi-line
+        // expanded re-indented block), `e` toggles that block inline before expanding surrounding context.
+        if let Some(
+            DiffRow::CollapsedReindented {
+                hunk_index: hunk_idx,
+                block_index: block_idx,
+                ..
+            }
+            | DiffRow::ReindentedLine {
+                hunk_index: hunk_idx,
+                block_index: block_idx,
+                ..
+            },
+        ) = self.diff_view.rows.get(self.diff_view.cursor)
+        {
+            if self.toggle_reindented_block(*hunk_idx, *block_idx) {
+                return;
+            }
+        }
+
         let Some(file_index) = self.selected_file_analysis().map(|f| f.file_index) else {
             self.status_message = Some("No file selected for context expansion".to_owned());
             return;
@@ -3244,7 +3410,7 @@ impl AppState {
         let prev_scroll = self.diff_view.scroll_offset;
         let prev_horizontal_offset = self.diff_view.horizontal_scroll;
         let prev_content_width = self.diff_view.viewport_content_width;
-        self.diff_view = DiffViewState::for_file_with_state(
+        self.diff_view = DiffViewState::for_file_with_presentation(
             file_analysis,
             file_diff,
             &self.report.findings,
@@ -3252,12 +3418,14 @@ impl AppState {
             &self.expanded_contexts,
             &self.comments,
             self.diff_view.viewport_height,
+            self.is_raw_diff_mode(),
+            &self.expanded_reindented_blocks,
         );
         self.diff_view.scroll_offset = prev_scroll;
         self.diff_view.horizontal_scroll = prev_horizontal_offset;
         self.diff_view
             .set_viewport_content_width(prev_content_width);
-        if let Some(&header_row) = self.diff_view.hunk_header_rows.get(hunk_index) {
+        if let Some(header_row) = self.diff_view.header_row_for_hunk(hunk_index) {
             self.diff_view.jump_to_row(header_row);
         } else {
             self.diff_view.ensure_cursor_visible();
@@ -3287,7 +3455,7 @@ impl AppState {
         let prev_horizontal_offset = self.diff_view.horizontal_scroll;
         let prev_content_width = self.diff_view.viewport_content_width;
 
-        self.diff_view = DiffViewState::for_file_with_state(
+        self.diff_view = DiffViewState::for_file_with_presentation(
             file_analysis,
             file_diff,
             &self.report.findings,
@@ -3295,6 +3463,8 @@ impl AppState {
             &self.expanded_contexts,
             &self.comments,
             self.diff_view.viewport_height,
+            self.is_raw_diff_mode(),
+            &self.expanded_reindented_blocks,
         );
 
         let restored_row = anchor_key
@@ -3368,9 +3538,18 @@ impl AppState {
         }
 
         if let Some(current_hunk) = self.diff_view.active_hunk_index() {
-            if let Some(&next_row) = self.diff_view.hunk_header_rows.get(current_hunk + 1) {
-                self.diff_view.jump_to_row(next_row);
-                return true;
+            if let Some(cur_header_row) = self.diff_view.header_row_for_hunk(current_hunk) {
+                if let Some(pos) = self
+                    .diff_view
+                    .hunk_header_rows
+                    .iter()
+                    .position(|&row| row == cur_header_row)
+                {
+                    if let Some(&next_row) = self.diff_view.hunk_header_rows.get(pos + 1) {
+                        self.diff_view.jump_to_row(next_row);
+                        return true;
+                    }
+                }
             }
         } else if let Some(&first_row) = self
             .diff_view
@@ -3407,10 +3586,19 @@ impl AppState {
         }
 
         if let Some(current_hunk) = self.diff_view.active_hunk_index() {
-            if current_hunk > 0 {
-                if let Some(&prev_row) = self.diff_view.hunk_header_rows.get(current_hunk - 1) {
-                    self.diff_view.jump_to_row(prev_row);
-                    return true;
+            if let Some(cur_header_row) = self.diff_view.header_row_for_hunk(current_hunk) {
+                if let Some(pos) = self
+                    .diff_view
+                    .hunk_header_rows
+                    .iter()
+                    .position(|&row| row == cur_header_row)
+                {
+                    if pos > 0 {
+                        if let Some(&prev_row) = self.diff_view.hunk_header_rows.get(pos - 1) {
+                            self.diff_view.jump_to_row(prev_row);
+                            return true;
+                        }
+                    }
                 }
             }
         } else if let Some(&prev_row) = self
@@ -3460,6 +3648,17 @@ impl AppState {
             // `visible_files`.)
             for hunk in &file.hunks {
                 if self.hunk_state(&hunk.hunk_id) == HunkReviewState::Unreviewed {
+                    // In AST-grouped mode, avoid queuing an orphan-delimiter member hunk separately
+                    // when its enclosing primary hunk is already queued as the logical review unit.
+                    if !self.is_raw_diff_mode() {
+                        if let Some(primary_idx) = hunk.grouped_with_hunk_index {
+                            if file.hunks.get(primary_idx).is_some_and(|p| {
+                                self.hunk_state(&p.hunk_id) == HunkReviewState::Unreviewed
+                            }) {
+                                continue;
+                            }
+                        }
+                    }
                     candidates.push((file_rank, analysis_idx, hunk.hunk_index));
                 }
             }
@@ -3546,7 +3745,7 @@ impl AppState {
         if self.selected_file_idx != Some(target_file) {
             self.select_file_by_analysis_index(target_file);
         }
-        if let Some(&row_idx) = self.diff_view.hunk_header_rows.get(target_hunk) {
+        if let Some(row_idx) = self.diff_view.header_row_for_hunk(target_hunk) {
             self.diff_view.jump_to_row(row_idx);
         }
         self.focus = FocusPane::Diff;
@@ -3676,6 +3875,7 @@ const fn action_allows_repeat(action: KeyAction) -> bool {
         | KeyAction::ToggleMechanical
         | KeyAction::ToggleSidebar
         | KeyAction::ToggleLineNumbers
+        | KeyAction::ToggleRawDiff
         | KeyAction::ExpandContext
         | KeyAction::GateVerdict
         | KeyAction::Help
@@ -3701,6 +3901,9 @@ const fn is_repeatable_builtin_stroke(stroke: KeyStroke) -> bool {
 #[derive(Debug, Clone, Copy)]
 enum CursorAnchor {
     HunkHeader(usize),
+    GroupedHunkSeparator(usize),
+    CollapsedReindented(usize, usize),
+    ReindentedLine(usize, usize),
     DiffLine(usize, usize),
     InlineFinding(usize),
     InlineComment(usize),
@@ -3711,6 +3914,19 @@ impl CursorAnchor {
     fn from_row(row: &DiffRow) -> Self {
         match row {
             DiffRow::HunkHeader { hunk_index, .. } => Self::HunkHeader(*hunk_index),
+            DiffRow::GroupedHunkSeparator {
+                member_hunk_index, ..
+            } => Self::GroupedHunkSeparator(*member_hunk_index),
+            DiffRow::CollapsedReindented {
+                hunk_index,
+                block_index,
+                ..
+            } => Self::CollapsedReindented(*hunk_index, *block_index),
+            DiffRow::ReindentedLine {
+                hunk_index,
+                line_index,
+                ..
+            } => Self::ReindentedLine(*hunk_index, *line_index),
             DiffRow::DiffLine {
                 hunk_index,
                 line_index,
@@ -3732,6 +3948,13 @@ impl CursorAnchor {
         match (self, row) {
             (Self::HunkHeader(a), DiffRow::HunkHeader { hunk_index: b, .. })
             | (
+                Self::GroupedHunkSeparator(a),
+                DiffRow::GroupedHunkSeparator {
+                    member_hunk_index: b,
+                    ..
+                },
+            )
+            | (
                 Self::InlineFinding(a),
                 DiffRow::InlineFinding {
                     finding_index: b, ..
@@ -3739,8 +3962,26 @@ impl CursorAnchor {
             )
             | (Self::InlineComment(a), DiffRow::InlineComment { comment_id: b, .. }) => a == *b,
             (
-                Self::DiffLine(ha, la),
-                DiffRow::DiffLine {
+                Self::CollapsedReindented(ha, ba),
+                DiffRow::CollapsedReindented {
+                    hunk_index: hb,
+                    block_index: bb,
+                    ..
+                }
+                | DiffRow::ReindentedLine {
+                    hunk_index: hb,
+                    block_index: bb,
+                    ..
+                },
+            ) => ha == *hb && ba == *bb,
+            (
+                Self::ReindentedLine(ha, la) | Self::DiffLine(ha, la),
+                DiffRow::ReindentedLine {
+                    hunk_index: hb,
+                    line_index: lb,
+                    ..
+                }
+                | DiffRow::DiffLine {
                     hunk_index: hb,
                     line_index: lb,
                     ..
@@ -3762,11 +4003,14 @@ impl CursorAnchor {
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Pure diff-row builder helper appends expanded context, lines, findings, and comments for one hunk"
+    reason = "Pure diff-row builder helper appends expanded context, lines, collapsible re-indented blocks, findings, and comments for one hunk"
 )]
 fn append_expanded_hunk_body(
     hunk_idx: usize,
     hunk: &Hunk,
+    effective_lines: &[DiffLine],
+    reindented_blocks: &[ReindentedBlock],
+    expanded_reindented_blocks: &HashSet<(HunkId, usize)>,
     hunk_finding_indices: &[usize],
     findings: &[Finding],
     hunk_comments: &HunkComments,
@@ -3802,31 +4046,30 @@ fn append_expanded_hunk_body(
     }
 
     let (anchored_findings, trailing_findings) =
-        anchor_hunk_findings(&hunk.lines, hunk_finding_indices, findings);
+        anchor_hunk_findings(effective_lines, hunk_finding_indices, findings);
 
-    for (line_idx, line) in hunk.lines.iter().enumerate() {
-        rows.push(DiffRow::DiffLine {
-            hunk_index: hunk_idx,
-            line_index: line_idx,
-            kind: line.kind,
-            old_line_no: line.old_line_no,
-            new_line_no: line.new_line_no,
-            content: line.content.clone(),
-        });
-
-        for &finding_index in &anchored_findings[line_idx] {
-            rows.push(DiffRow::InlineFinding {
-                hunk_index: Some(hunk_idx),
-                finding_index,
-            });
+    if reindented_blocks.is_empty() {
+        for (line_idx, line) in effective_lines.iter().enumerate() {
+            emit_plain_diff_line(
+                hunk_idx,
+                line_idx,
+                line,
+                &anchored_findings,
+                hunk_comments,
+                rows,
+            );
         }
-
-        for &comment_id in &hunk_comments.by_line[line_idx] {
-            rows.push(DiffRow::InlineComment {
-                hunk_index: Some(hunk_idx),
-                comment_id,
-            });
-        }
+    } else {
+        emit_hunk_lines_with_reindent_collapsing(
+            hunk_idx,
+            &hunk.id,
+            effective_lines,
+            reindented_blocks,
+            expanded_reindented_blocks,
+            &anchored_findings,
+            hunk_comments,
+            rows,
+        );
     }
 
     for finding_index in trailing_findings {
@@ -3862,6 +4105,416 @@ fn append_expanded_hunk_body(
     }
 }
 
+fn emit_plain_diff_line(
+    hunk_idx: usize,
+    line_idx: usize,
+    line: &DiffLine,
+    anchored_findings: &[Vec<usize>],
+    hunk_comments: &HunkComments,
+    rows: &mut Vec<DiffRow>,
+) {
+    rows.push(DiffRow::DiffLine {
+        hunk_index: hunk_idx,
+        line_index: line_idx,
+        kind: line.kind,
+        old_line_no: line.old_line_no,
+        new_line_no: line.new_line_no,
+        content: line.content.clone(),
+    });
+
+    if let Some(f_indices) = anchored_findings.get(line_idx) {
+        for &finding_index in f_indices {
+            rows.push(DiffRow::InlineFinding {
+                hunk_index: Some(hunk_idx),
+                finding_index,
+            });
+        }
+    }
+
+    if let Some(c_indices) = hunk_comments.by_line.get(line_idx) {
+        for &comment_id in c_indices {
+            rows.push(DiffRow::InlineComment {
+                hunk_index: Some(hunk_idx),
+                comment_id,
+            });
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Pure hunk-body emitter interleaves wrapper lines, collapsible re-indented blocks, and inline annotations"
+)]
+fn emit_hunk_lines_with_reindent_collapsing(
+    hunk_idx: usize,
+    hunk_id: &HunkId,
+    lines: &[DiffLine],
+    reindented_blocks: &[ReindentedBlock],
+    expanded_reindented_blocks: &HashSet<(HunkId, usize)>,
+    anchored_findings: &[Vec<usize>],
+    hunk_comments: &HunkComments,
+    rows: &mut Vec<DiffRow>,
+) {
+    let mut owned_by_block = vec![false; lines.len()];
+    for block in reindented_blocks {
+        for pair in &block.lines {
+            if let Some(rem_idx) = pair.removed_line_index {
+                if let Some(slot) = owned_by_block.get_mut(rem_idx) {
+                    *slot = true;
+                }
+            }
+            if let Some(slot) = owned_by_block.get_mut(pair.added_line_index) {
+                *slot = true;
+            }
+        }
+    }
+
+    // Track which blocks have been emitted so every block and every unmatched line emits once
+    // in clean logical order (wrapping, unwrapping, inner edits, and blank-merged blocks).
+    let mut emitted_line = vec![false; lines.len()];
+    let mut next_block_idx = 0usize;
+
+    let mut i = 0usize;
+    while i < lines.len() {
+        if emitted_line[i] {
+            i += 1;
+            continue;
+        }
+
+        if lines[i].kind == DiffLineKind::Context && !owned_by_block[i] {
+            emit_plain_diff_line(
+                hunk_idx,
+                i,
+                &lines[i],
+                anchored_findings,
+                hunk_comments,
+                rows,
+            );
+            emitted_line[i] = true;
+            i += 1;
+            continue;
+        }
+
+        // Determine the contiguous edit region starting at `i` (extending across any blank context
+        // lines that belong to a merged `ReindentedBlock`).
+        let region_start = i;
+        let mut region_end = i + 1;
+        while region_end < lines.len()
+            && (lines[region_end].kind != DiffLineKind::Context || owned_by_block[region_end])
+        {
+            region_end += 1;
+        }
+
+        // Collect blocks whose lines fall within `[region_start..region_end]`.
+        let block_start = next_block_idx;
+        while next_block_idx < reindented_blocks.len()
+            && block_within_region(&reindented_blocks[next_block_idx], region_start, region_end)
+        {
+            next_block_idx += 1;
+        }
+        let region_blocks = &reindented_blocks[block_start..next_block_idx];
+
+        if region_blocks.is_empty() {
+            for idx in region_start..region_end {
+                emit_plain_diff_line(
+                    hunk_idx,
+                    idx,
+                    &lines[idx],
+                    anchored_findings,
+                    hunk_comments,
+                    rows,
+                );
+                emitted_line[idx] = true;
+            }
+        } else {
+            emit_edit_region_with_blocks(
+                hunk_idx,
+                hunk_id,
+                lines,
+                region_start,
+                region_end,
+                block_start,
+                region_blocks,
+                &owned_by_block,
+                &mut emitted_line,
+                expanded_reindented_blocks,
+                anchored_findings,
+                hunk_comments,
+                rows,
+            );
+        }
+
+        i = region_end;
+    }
+}
+
+fn block_within_region(block: &ReindentedBlock, region_start: usize, region_end: usize) -> bool {
+    block.lines.iter().all(|p| {
+        p.added_line_index >= region_start
+            && p.added_line_index < region_end
+            && p.removed_line_index
+                .is_none_or(|r| r >= region_start && r < region_end)
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Segment walker interleaves unmatched Removed/Added wrapper lines around verified ReindentedBlocks"
+)]
+fn emit_edit_region_with_blocks(
+    hunk_idx: usize,
+    hunk_id: &HunkId,
+    lines: &[DiffLine],
+    region_start: usize,
+    region_end: usize,
+    block_idx_offset: usize,
+    region_blocks: &[ReindentedBlock],
+    owned_by_block: &[bool],
+    emitted_line: &mut [bool],
+    expanded_reindented_blocks: &HashSet<(HunkId, usize)>,
+    anchored_findings: &[Vec<usize>],
+    hunk_comments: &HunkComments,
+    rows: &mut Vec<DiffRow>,
+) {
+    let mut rem_cursor = region_start;
+    let mut add_cursor = region_start;
+
+    for (rel_idx, block) in region_blocks.iter().enumerate() {
+        let block_idx = block_idx_offset + rel_idx;
+        let (b_rem_first, b_rem_last, b_add_first, b_add_last) =
+            reindented_block_index_bounds(block, region_start);
+
+        // Emit unmatched Removed lines preceding this block, then unmatched Added lines preceding it.
+        emit_unmatched_range(
+            hunk_idx,
+            lines,
+            rem_cursor..b_rem_first.min(region_end),
+            DiffLineKind::Removed,
+            owned_by_block,
+            emitted_line,
+            anchored_findings,
+            hunk_comments,
+            rows,
+        );
+        emit_unmatched_range(
+            hunk_idx,
+            lines,
+            add_cursor..b_add_first.min(region_end),
+            DiffLineKind::Added,
+            owned_by_block,
+            emitted_line,
+            anchored_findings,
+            hunk_comments,
+            rows,
+        );
+
+        emit_reindented_block_rows(
+            hunk_idx,
+            hunk_id,
+            block_idx,
+            block,
+            lines,
+            expanded_reindented_blocks,
+            anchored_findings,
+            hunk_comments,
+            rows,
+        );
+        for pair in &block.lines {
+            if let Some(rem_idx) = pair.removed_line_index {
+                emitted_line[rem_idx] = true;
+            }
+            emitted_line[pair.added_line_index] = true;
+        }
+
+        rem_cursor = rem_cursor.max(b_rem_last.saturating_add(1));
+        add_cursor = add_cursor.max(b_add_last.saturating_add(1));
+    }
+
+    // Emit any remaining unmatched Removed/Added lines after the final re-indented block
+    // (for example, closing wrapper lines `+ }` or `- }`).
+    emit_unmatched_range(
+        hunk_idx,
+        lines,
+        region_start..region_end,
+        DiffLineKind::Removed,
+        owned_by_block,
+        emitted_line,
+        anchored_findings,
+        hunk_comments,
+        rows,
+    );
+    emit_unmatched_range(
+        hunk_idx,
+        lines,
+        region_start..region_end,
+        DiffLineKind::Added,
+        owned_by_block,
+        emitted_line,
+        anchored_findings,
+        hunk_comments,
+        rows,
+    );
+}
+
+fn reindented_block_index_bounds(
+    block: &ReindentedBlock,
+    fallback: usize,
+) -> (usize, usize, usize, usize) {
+    let rem_first = block
+        .lines
+        .iter()
+        .filter_map(|p| p.removed_line_index)
+        .min()
+        .unwrap_or(fallback);
+    let rem_last = block
+        .lines
+        .iter()
+        .filter_map(|p| p.removed_line_index)
+        .max()
+        .unwrap_or(rem_first);
+    let add_first = block
+        .lines
+        .iter()
+        .map(|p| p.added_line_index)
+        .min()
+        .unwrap_or(fallback);
+    let add_last = block
+        .lines
+        .iter()
+        .map(|p| p.added_line_index)
+        .max()
+        .unwrap_or(add_first);
+    (rem_first, rem_last, add_first, add_last)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Emits unowned diff lines of a single kind within an edit-region segment"
+)]
+fn emit_unmatched_range(
+    hunk_idx: usize,
+    lines: &[DiffLine],
+    range: std::ops::Range<usize>,
+    kind: DiffLineKind,
+    owned_by_block: &[bool],
+    emitted_line: &mut [bool],
+    anchored_findings: &[Vec<usize>],
+    hunk_comments: &HunkComments,
+    rows: &mut Vec<DiffRow>,
+) {
+    for idx in range {
+        if !emitted_line[idx] && !owned_by_block[idx] && lines[idx].kind == kind {
+            emit_plain_diff_line(
+                hunk_idx,
+                idx,
+                &lines[idx],
+                anchored_findings,
+                hunk_comments,
+                rows,
+            );
+            emitted_line[idx] = true;
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Emits either a foldable summary row or dimmed expanded ReindentedLine rows with inline annotations"
+)]
+fn emit_reindented_block_rows(
+    hunk_idx: usize,
+    hunk_id: &HunkId,
+    block_idx: usize,
+    block: &ReindentedBlock,
+    lines: &[DiffLine],
+    expanded_reindented_blocks: &HashSet<(HunkId, usize)>,
+    anchored_findings: &[Vec<usize>],
+    hunk_comments: &HunkComments,
+    rows: &mut Vec<DiffRow>,
+) {
+    let has_annotation = block.lines.iter().any(|p| {
+        let add_has = anchored_findings
+            .get(p.added_line_index)
+            .is_some_and(|f| !f.is_empty())
+            || hunk_comments
+                .by_line
+                .get(p.added_line_index)
+                .is_some_and(|c| !c.is_empty());
+        let rem_has = p.removed_line_index.is_some_and(|r| {
+            anchored_findings.get(r).is_some_and(|f| !f.is_empty())
+                || hunk_comments.by_line.get(r).is_some_and(|c| !c.is_empty())
+        });
+        add_has || rem_has
+    });
+
+    let expanded = block.lines.len() <= 1
+        || has_annotation
+        || expanded_reindented_blocks.contains(&(hunk_id.clone(), block_idx));
+
+    if !expanded {
+        rows.push(DiffRow::CollapsedReindented {
+            hunk_index: hunk_idx,
+            block_index: block_idx,
+            line_count: block.lines.len(),
+            old_line_span: block.old_line_span,
+            new_line_span: block.new_line_span,
+        });
+        return;
+    }
+
+    for pair in &block.lines {
+        let Some(added_line) = lines.get(pair.added_line_index) else {
+            continue;
+        };
+        rows.push(DiffRow::ReindentedLine {
+            hunk_index: hunk_idx,
+            block_index: block_idx,
+            line_index: pair.added_line_index,
+            old_line_no: pair.old_line_no,
+            new_line_no: pair.new_line_no,
+            content: added_line.content.clone(),
+        });
+
+        let mut emitted_findings = Vec::new();
+        for line_idx in pair
+            .removed_line_index
+            .into_iter()
+            .chain(std::iter::once(pair.added_line_index))
+        {
+            if let Some(f_indices) = anchored_findings.get(line_idx) {
+                for &finding_index in f_indices {
+                    if !emitted_findings.contains(&finding_index) {
+                        emitted_findings.push(finding_index);
+                        rows.push(DiffRow::InlineFinding {
+                            hunk_index: Some(hunk_idx),
+                            finding_index,
+                        });
+                    }
+                }
+            }
+        }
+
+        let mut emitted_comments = Vec::new();
+        for line_idx in pair
+            .removed_line_index
+            .into_iter()
+            .chain(std::iter::once(pair.added_line_index))
+        {
+            if let Some(c_indices) = hunk_comments.by_line.get(line_idx) {
+                for &comment_id in c_indices {
+                    if !emitted_comments.contains(&comment_id) {
+                        emitted_comments.push(comment_id);
+                        rows.push(DiffRow::InlineComment {
+                            hunk_index: Some(hunk_idx),
+                            comment_id,
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
 struct HunkComments {
     header: Vec<usize>,
     by_line: Vec<Vec<usize>>,
@@ -3882,14 +4535,15 @@ impl HunkComments {
     }
 }
 
-fn partition_file_comments_by_hunk(
+fn partition_file_comments_by_hunk_lines(
     file_path: &Path,
     hunks: &[Hunk],
+    effective_lines: &[Cow<'_, [DiffLine]>],
     comments: &[CommentEntry],
 ) -> Vec<HunkComments> {
-    let mut out: Vec<HunkComments> = hunks
+    let mut out: Vec<HunkComments> = effective_lines
         .iter()
-        .map(|hunk| HunkComments::for_hunk(hunk.lines.len()))
+        .map(|lines| HunkComments::for_hunk(lines.len()))
         .collect();
 
     for entry in comments {
@@ -3915,7 +4569,8 @@ fn partition_file_comments_by_hunk(
             CommentAnchor::LineRange {
                 path, line_start, ..
             } if path == file_path => {
-                if let Some((h_idx, maybe_line_idx)) = find_line_anchor_in_hunks(hunks, *line_start)
+                if let Some((h_idx, maybe_line_idx)) =
+                    find_line_anchor_in_hunk_lines(hunks, effective_lines, *line_start)
                 {
                     if let Some(line_idx) = maybe_line_idx {
                         out[h_idx].by_line[line_idx].push(entry.id);
@@ -3949,19 +4604,22 @@ fn partition_file_comments_by_hunk(
     out
 }
 
-fn find_line_anchor_in_hunks(hunks: &[Hunk], line_no: u32) -> Option<(usize, Option<usize>)> {
-    for (h_idx, hunk) in hunks.iter().enumerate() {
-        let exact = hunk
-            .lines
+fn find_line_anchor_in_hunk_lines(
+    hunks: &[Hunk],
+    effective_lines: &[Cow<'_, [DiffLine]>],
+    line_no: u32,
+) -> Option<(usize, Option<usize>)> {
+    for (h_idx, (hunk, lines)) in hunks.iter().zip(effective_lines.iter()).enumerate() {
+        let exact = lines
             .iter()
             .position(|l| l.kind == DiffLineKind::Added && l.new_line_no == Some(line_no))
             .or_else(|| {
-                hunk.lines
+                lines
                     .iter()
                     .position(|l| l.kind == DiffLineKind::Context && l.new_line_no == Some(line_no))
             })
             .or_else(|| {
-                hunk.lines
+                lines
                     .iter()
                     .position(|l| l.kind == DiffLineKind::Removed && l.old_line_no == Some(line_no))
             });
@@ -4016,6 +4674,402 @@ fn build_hunk_anchor(
         line_end,
         hunk_id: Some(hunk.id.clone()),
     })
+}
+
+fn append_file_level_rows(
+    file_analysis: &FileAnalysis,
+    findings: &[Finding],
+    comments: &[CommentEntry],
+    rows: &mut Vec<DiffRow>,
+) {
+    for entry in comments {
+        if matches!(
+            &entry.comment.anchor,
+            CommentAnchor::File { path } if path == &file_analysis.path
+        ) {
+            rows.push(DiffRow::InlineComment {
+                hunk_index: None,
+                comment_id: entry.id,
+            });
+        }
+    }
+
+    for &finding_index in &file_analysis.finding_indices {
+        if let Some(finding) = findings.get(finding_index) {
+            if finding.hunk_id.is_none() {
+                rows.push(DiffRow::InlineFinding {
+                    hunk_index: None,
+                    finding_index,
+                });
+            }
+        }
+    }
+}
+
+const fn empty_file_notice(status: FileStatus) -> &'static str {
+    match status {
+        FileStatus::Binary => "Binary file changed — text diff preview unavailable.",
+        FileStatus::Renamed => "File renamed without content changes.",
+        FileStatus::Added => "New empty file added (0 changed lines).",
+        FileStatus::Deleted => "Empty file deleted (0 changed lines).",
+        FileStatus::Modified => "Metadata or mode-only change (0 text hunks).",
+    }
+}
+
+fn build_effective_hunk_lines<'a>(
+    file_analysis: &FileAnalysis,
+    file_diff: &'a FileDiff,
+    raw_diff_mode: bool,
+) -> Vec<Cow<'a, [DiffLine]>> {
+    file_diff
+        .hunks
+        .iter()
+        .enumerate()
+        .map(|(idx, hunk)| {
+            if !raw_diff_mode {
+                if let Some(ha) = file_analysis.hunks.get(idx) {
+                    if !ha.slider_shifts.is_empty() {
+                        return Cow::Owned(apply_slider_shifts(hunk, &ha.slider_shifts));
+                    }
+                }
+            }
+            Cow::Borrowed(hunk.lines.as_slice())
+        })
+        .collect()
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Pure hunk-list builder coordinates slider refinement, orphan-delimiter grouping, and re-indentation collapsing"
+)]
+fn append_file_hunk_rows(
+    file_analysis: &FileAnalysis,
+    file_diff: &FileDiff,
+    findings: &[Finding],
+    collapsed_hunks: &HashSet<HunkId>,
+    expanded_contexts: &HashMap<HunkId, HunkContextExpansion>,
+    comments: &[CommentEntry],
+    raw_diff_mode: bool,
+    expanded_reindented_blocks: &HashSet<(HunkId, usize)>,
+    rows: &mut Vec<DiffRow>,
+    hunk_header_rows: &mut Vec<usize>,
+    hunk_to_header_row: &mut HashMap<usize, usize>,
+    max_old_line_no: &mut u32,
+    max_new_line_no: &mut u32,
+) {
+    let effective_lines = build_effective_hunk_lines(file_analysis, file_diff, raw_diff_mode);
+
+    let file_hunk_comments = partition_file_comments_by_hunk_lines(
+        &file_analysis.path,
+        &file_diff.hunks,
+        &effective_lines,
+        comments,
+    );
+
+    for lines in &effective_lines {
+        for line in lines.iter() {
+            if let Some(old_no) = line.old_line_no {
+                *max_old_line_no = (*max_old_line_no).max(old_no);
+            }
+            if let Some(new_no) = line.new_line_no {
+                *max_new_line_no = (*max_new_line_no).max(new_no);
+            }
+        }
+    }
+
+    for (hunk_idx, hunk) in file_diff.hunks.iter().enumerate() {
+        let hunk_analysis = file_analysis.hunks.get(hunk_idx);
+
+        if !raw_diff_mode
+            && hunk_analysis
+                .and_then(|h| h.grouped_with_hunk_index)
+                .is_some_and(|primary| primary < file_diff.hunks.len())
+        {
+            continue;
+        }
+
+        let member_indices: &[usize] = if raw_diff_mode {
+            &[]
+        } else {
+            hunk_analysis.map_or(&[], |h| h.grouped_member_hunk_indices.as_slice())
+        };
+
+        let header_row = rows.len();
+        hunk_header_rows.push(header_row);
+        hunk_to_header_row.insert(hunk_idx, header_row);
+        for &member_idx in member_indices {
+            hunk_to_header_row.insert(member_idx, header_row);
+        }
+
+        let collapsed = collapsed_hunks.contains(&hunk.id);
+        let expansion = expanded_contexts.get(&hunk.id);
+        rows.push(build_hunk_header_row(
+            hunk_idx,
+            hunk,
+            file_analysis,
+            file_diff,
+            &effective_lines,
+            &file_hunk_comments,
+            member_indices,
+            collapsed,
+            expansion,
+        ));
+
+        if !collapsed {
+            let reindented_blocks: &[ReindentedBlock] = if raw_diff_mode {
+                &[]
+            } else {
+                hunk_analysis.map_or(&[], |h| h.reindented_blocks.as_slice())
+            };
+            let hunk_finding_indices: &[usize] =
+                hunk_analysis.map_or(&[], |h| h.finding_indices.as_slice());
+            append_expanded_hunk_body(
+                hunk_idx,
+                hunk,
+                &effective_lines[hunk_idx],
+                reindented_blocks,
+                expanded_reindented_blocks,
+                hunk_finding_indices,
+                findings,
+                &file_hunk_comments[hunk_idx],
+                expansion,
+                rows,
+                max_old_line_no,
+                max_new_line_no,
+            );
+
+            append_grouped_member_bodies(
+                hunk_idx,
+                member_indices,
+                file_analysis,
+                file_diff,
+                &effective_lines,
+                &file_hunk_comments,
+                expanded_contexts,
+                expanded_reindented_blocks,
+                findings,
+                rows,
+                max_old_line_no,
+                max_new_line_no,
+            );
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Builds a single DiffRow::HunkHeader aggregating grouped member counts"
+)]
+fn build_hunk_header_row(
+    hunk_idx: usize,
+    hunk: &Hunk,
+    file_analysis: &FileAnalysis,
+    file_diff: &FileDiff,
+    effective_lines: &[Cow<'_, [DiffLine]>],
+    file_hunk_comments: &[HunkComments],
+    member_indices: &[usize],
+    collapsed: bool,
+    expansion: Option<&HunkContextExpansion>,
+) -> DiffRow {
+    let hunk_analysis = file_analysis.hunks.get(hunk_idx);
+    let lane = hunk_analysis.map_or(file_analysis.lane, |h| h.lane);
+    let mut additions = hunk_analysis.map_or_else(|| hunk.additions(), |h| h.additions);
+    let mut deletions = hunk_analysis.map_or_else(|| hunk.deletions(), |h| h.deletions);
+    let mechanical_reason = hunk_analysis.and_then(|h| h.mechanical_reason);
+    let mut total_findings = hunk_analysis.map_or(0, |h| h.finding_indices.len());
+    let mut total_comments = file_hunk_comments[hunk_idx].total_count();
+    let mut total_hidden_lines = effective_lines[hunk_idx].len();
+
+    for &member_idx in member_indices {
+        if let Some(member_hunk) = file_diff.hunks.get(member_idx) {
+            let member_analysis = file_analysis.hunks.get(member_idx);
+            additions += member_analysis.map_or_else(|| member_hunk.additions(), |h| h.additions);
+            deletions += member_analysis.map_or_else(|| member_hunk.deletions(), |h| h.deletions);
+            total_findings += member_analysis.map_or(0, |h| h.finding_indices.len());
+            total_comments += file_hunk_comments
+                .get(member_idx)
+                .map_or(0, HunkComments::total_count);
+            total_hidden_lines += effective_lines
+                .get(member_idx)
+                .map_or(member_hunk.lines.len(), |l| l.len());
+        }
+    }
+
+    DiffRow::HunkHeader {
+        hunk_index: hunk_idx,
+        hunk_id: hunk.id.clone(),
+        lane,
+        header: hunk.header.clone(),
+        additions,
+        deletions,
+        mechanical_reason,
+        finding_count: total_findings,
+        comment_count: total_comments,
+        collapsed,
+        hidden_line_count: total_hidden_lines,
+        expanded_label: expansion.map(|e| e.label.clone()),
+        grouped_member_count: member_indices.len(),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Appends inline separators and hunk bodies for grouped orphan-delimiter member hunks"
+)]
+fn append_grouped_member_bodies(
+    primary_hunk_idx: usize,
+    member_indices: &[usize],
+    file_analysis: &FileAnalysis,
+    file_diff: &FileDiff,
+    effective_lines: &[Cow<'_, [DiffLine]>],
+    file_hunk_comments: &[HunkComments],
+    expanded_contexts: &HashMap<HunkId, HunkContextExpansion>,
+    expanded_reindented_blocks: &HashSet<(HunkId, usize)>,
+    findings: &[Finding],
+    rows: &mut Vec<DiffRow>,
+    max_old_line_no: &mut u32,
+    max_new_line_no: &mut u32,
+) {
+    let primary_analysis = file_analysis.hunks.get(primary_hunk_idx);
+    for &member_idx in member_indices {
+        let Some(member_hunk) = file_diff.hunks.get(member_idx) else {
+            continue;
+        };
+        let member_analysis = file_analysis.hunks.get(member_idx);
+        rows.push(DiffRow::GroupedHunkSeparator {
+            primary_hunk_index: primary_hunk_idx,
+            member_hunk_index: member_idx,
+            header: member_hunk.header.clone(),
+            enclosing_kind: member_analysis
+                .and_then(|h| h.group_enclosing_kind.clone())
+                .or_else(|| primary_analysis.and_then(|h| h.group_enclosing_kind.clone())),
+        });
+        let member_reindented: &[ReindentedBlock] =
+            member_analysis.map_or(&[], |h| h.reindented_blocks.as_slice());
+        let member_findings: &[usize] =
+            member_analysis.map_or(&[], |h| h.finding_indices.as_slice());
+        let member_expansion = expanded_contexts.get(&member_hunk.id);
+        append_expanded_hunk_body(
+            member_idx,
+            member_hunk,
+            &effective_lines[member_idx],
+            member_reindented,
+            expanded_reindented_blocks,
+            member_findings,
+            findings,
+            &file_hunk_comments[member_idx],
+            member_expansion,
+            rows,
+            max_old_line_no,
+            max_new_line_no,
+        );
+    }
+}
+
+fn push_cursor_row_anchors(
+    row: &DiffRow,
+    path: &Path,
+    file_diff: Option<&FileDiff>,
+    findings: &[Finding],
+    options: &mut Vec<CommentAnchor>,
+) {
+    match row {
+        DiffRow::DiffLine {
+            hunk_index,
+            old_line_no,
+            new_line_no,
+            ..
+        }
+        | DiffRow::ExpandedContext {
+            hunk_index,
+            old_line_no,
+            new_line_no,
+            ..
+        }
+        | DiffRow::ReindentedLine {
+            hunk_index,
+            old_line_no,
+            new_line_no,
+            ..
+        } => {
+            if let Some(line_no) = new_line_no.or(*old_line_no) {
+                push_unique_anchor(
+                    options,
+                    CommentAnchor::LineRange {
+                        path: path.to_path_buf(),
+                        line_start: line_no,
+                        line_end: line_no,
+                    },
+                );
+            }
+            if let Some(hunk_anchor) =
+                file_diff.and_then(|fd| build_hunk_anchor(path, fd, *hunk_index))
+            {
+                push_unique_anchor(options, hunk_anchor);
+            }
+        }
+        DiffRow::CollapsedReindented {
+            hunk_index,
+            old_line_span,
+            new_line_span,
+            ..
+        } => {
+            if let Some((line_start, line_end)) = new_line_span.or(*old_line_span) {
+                push_unique_anchor(
+                    options,
+                    CommentAnchor::LineRange {
+                        path: path.to_path_buf(),
+                        line_start,
+                        line_end,
+                    },
+                );
+            }
+            if let Some(hunk_anchor) =
+                file_diff.and_then(|fd| build_hunk_anchor(path, fd, *hunk_index))
+            {
+                push_unique_anchor(options, hunk_anchor);
+            }
+        }
+        DiffRow::GroupedHunkSeparator {
+            member_hunk_index, ..
+        } => {
+            if let Some(hunk_anchor) =
+                file_diff.and_then(|fd| build_hunk_anchor(path, fd, *member_hunk_index))
+            {
+                push_unique_anchor(options, hunk_anchor);
+            }
+        }
+        DiffRow::InlineFinding {
+            hunk_index,
+            finding_index,
+        } => {
+            if let Some(finding) = findings.get(*finding_index) {
+                push_unique_anchor(
+                    options,
+                    CommentAnchor::LineRange {
+                        path: finding.path.clone(),
+                        line_start: finding.line_start,
+                        line_end: finding.line_end,
+                    },
+                );
+            }
+            if let Some(h_idx) = hunk_index {
+                if let Some(hunk_anchor) =
+                    file_diff.and_then(|fd| build_hunk_anchor(path, fd, *h_idx))
+                {
+                    push_unique_anchor(options, hunk_anchor);
+                }
+            }
+        }
+        DiffRow::HunkHeader { hunk_index, .. } => {
+            if let Some(hunk_anchor) =
+                file_diff.and_then(|fd| build_hunk_anchor(path, fd, *hunk_index))
+            {
+                push_unique_anchor(options, hunk_anchor);
+            }
+        }
+        DiffRow::InlineComment { .. } | DiffRow::Notice(_) => {}
+    }
 }
 
 fn push_unique_anchor(options: &mut Vec<CommentAnchor>, candidate: CommentAnchor) {
@@ -4073,7 +5127,14 @@ fn row_belongs_to_hunk(row: &DiffRow, target_hunk: usize) -> bool {
     match row {
         DiffRow::HunkHeader { hunk_index, .. }
         | DiffRow::DiffLine { hunk_index, .. }
-        | DiffRow::ExpandedContext { hunk_index, .. } => *hunk_index == target_hunk,
+        | DiffRow::ExpandedContext { hunk_index, .. }
+        | DiffRow::CollapsedReindented { hunk_index, .. }
+        | DiffRow::ReindentedLine { hunk_index, .. } => *hunk_index == target_hunk,
+        DiffRow::GroupedHunkSeparator {
+            primary_hunk_index,
+            member_hunk_index,
+            ..
+        } => *primary_hunk_index == target_hunk || *member_hunk_index == target_hunk,
         DiffRow::InlineFinding { hunk_index, .. } | DiffRow::InlineComment { hunk_index, .. } => {
             *hunk_index == Some(target_hunk)
         }
@@ -4083,7 +5144,9 @@ fn row_belongs_to_hunk(row: &DiffRow, target_hunk: usize) -> bool {
 
 fn format_diff_row_for_editor(row: &DiffRow) -> Option<String> {
     match row {
-        DiffRow::HunkHeader { header, .. } => Some(header.clone()),
+        DiffRow::HunkHeader { header, .. } | DiffRow::GroupedHunkSeparator { header, .. } => {
+            Some(header.clone())
+        }
         DiffRow::DiffLine {
             kind,
             old_line_no,
@@ -4106,11 +5169,23 @@ fn format_diff_row_for_editor(row: &DiffRow) -> Option<String> {
             new_line_no,
             content,
             ..
+        }
+        | DiffRow::ReindentedLine {
+            old_line_no,
+            new_line_no,
+            content,
+            ..
         } => {
             let line_no = new_line_no
                 .or(*old_line_no)
                 .map_or_else(|| "    ".to_owned(), |n| format!("{n:>4}"));
             Some(format!("{line_no} |  {content}"))
+        }
+        DiffRow::CollapsedReindented { line_count, .. } => {
+            let noun = if *line_count == 1 { "line" } else { "lines" };
+            Some(format!(
+                "     | ⋯ {line_count} unchanged re-indented {noun}"
+            ))
         }
         DiffRow::InlineFinding { .. } | DiffRow::InlineComment { .. } | DiffRow::Notice(_) => None,
     }
@@ -4139,10 +5214,12 @@ fn format_hunk_editor_context(hunk: &Hunk, max_lines: usize) -> Vec<String> {
 
 fn row_code_content(row: &DiffRow) -> Option<&str> {
     match row {
-        DiffRow::DiffLine { content, .. } | DiffRow::ExpandedContext { content, .. } => {
-            Some(content.as_str())
-        }
+        DiffRow::DiffLine { content, .. }
+        | DiffRow::ExpandedContext { content, .. }
+        | DiffRow::ReindentedLine { content, .. } => Some(content.as_str()),
         DiffRow::HunkHeader { .. }
+        | DiffRow::GroupedHunkSeparator { .. }
+        | DiffRow::CollapsedReindented { .. }
         | DiffRow::InlineFinding { .. }
         | DiffRow::InlineComment { .. }
         | DiffRow::Notice(_) => None,

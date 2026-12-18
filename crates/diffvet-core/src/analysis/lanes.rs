@@ -19,7 +19,10 @@ use crate::rules::tier2::match_symbols;
 use crate::rules::{AstDiffSet, AstFileDiff, Finding, HeuristicRegistry, RuleCategory};
 
 use super::mechanical::{FileMechanicalState, MechanicalClassifier};
-use super::{AnalysisReport, FileAnalysis, FlagReason, HunkAnalysis, ReviewBudget, ReviewLane};
+use super::{
+    AnalysisReport, FileAnalysis, FlagReason, HunkAnalysis, HunkSliderShift, ReindentedBlock,
+    ReindentedLinePair, ReviewBudget, ReviewLane,
+};
 
 /// Classifies every [`FileDiff`] and [`Hunk`] in `diff` into [`ReviewLane`] buckets,
 /// orders files by review risk and module proximity, and computes [`ReviewBudget`] metrics.
@@ -108,6 +111,7 @@ pub fn build_analysis_report_with_analyzers(
             heuristics,
             &language_overrides,
             &mechanical,
+            &config.mechanical,
             file_has_breaking_api,
             &breaking_api_hunks,
         );
@@ -142,6 +146,7 @@ fn classify_file(
     heuristics: &HeuristicRegistry,
     language_overrides: &crate::config::CompiledLanguageOverrides,
     mechanical: &MechanicalClassifier,
+    mechanical_config: &crate::config::MechanicalConfig,
     file_has_breaking_api: bool,
     breaking_api_hunks: &HashSet<&HunkId>,
 ) -> FileAnalysis {
@@ -190,6 +195,7 @@ fn classify_file(
         profile,
         file_is_test,
         file_mechanical_state: &file_mechanical_state,
+        mechanical_config,
         unanchored_flag_reasons: &unanchored_file_flag_reasons,
         cfg_test_start,
         ast_file,
@@ -295,6 +301,7 @@ struct HunkClassificationContext<'a> {
     profile: Option<&'a crate::rules::LanguageHeuristics>,
     file_is_test: bool,
     file_mechanical_state: &'a FileMechanicalState,
+    mechanical_config: &'a crate::config::MechanicalConfig,
     unanchored_flag_reasons: &'a [FlagReason],
     cfg_test_start: Option<u32>,
     ast_file: Option<&'a AstFileDiff>,
@@ -352,6 +359,8 @@ fn classify_hunk(
         ReviewLane::CoreLogic
     };
 
+    let grouping = extract_hunk_grouping_metadata(hunk_index, ctx.ast_file, ctx.mechanical_config);
+
     HunkAnalysis {
         hunk_index,
         hunk_id: hunk.id.clone(),
@@ -362,6 +371,107 @@ fn classify_hunk(
         max_severity,
         additions: hunk.additions(),
         deletions: hunk.deletions(),
+        grouped_with_hunk_index: grouping.grouped_with_hunk_index,
+        grouped_member_hunk_indices: grouping.grouped_member_hunk_indices,
+        group_enclosing_kind: grouping.group_enclosing_kind,
+        slider_shifts: grouping.slider_shifts,
+        reindented_blocks: grouping.reindented_blocks,
+    }
+}
+
+#[derive(Default)]
+struct HunkGroupingMetadata {
+    grouped_with_hunk_index: Option<usize>,
+    grouped_member_hunk_indices: Vec<usize>,
+    group_enclosing_kind: Option<String>,
+    slider_shifts: Vec<HunkSliderShift>,
+    reindented_blocks: Vec<ReindentedBlock>,
+}
+
+fn extract_hunk_grouping_metadata(
+    hunk_index: usize,
+    ast_file: Option<&AstFileDiff>,
+    mechanical_config: &crate::config::MechanicalConfig,
+) -> HunkGroupingMetadata {
+    let Some(grouping) = ast_file.map(|af| &af.hunk_grouping) else {
+        return HunkGroupingMetadata::default();
+    };
+
+    let (grouped_with_hunk_index, grouped_member_hunk_indices, group_enclosing_kind) =
+        if mechanical_config.group_delimiter_hunks {
+            if let Some(group) = grouping.primary_for_member(hunk_index) {
+                (
+                    Some(group.primary_hunk_index),
+                    Vec::new(),
+                    Some(group.enclosing_node_kind.to_owned()),
+                )
+            } else if let Some(group) = grouping.group_for_primary(hunk_index) {
+                (
+                    None,
+                    group.member_hunk_indices.clone(),
+                    Some(group.enclosing_node_kind.to_owned()),
+                )
+            } else {
+                (None, Vec::new(), None)
+            }
+        } else {
+            (None, Vec::new(), None)
+        };
+
+    let Some(hunk_info) = grouping.hunks.get(hunk_index) else {
+        return HunkGroupingMetadata {
+            grouped_with_hunk_index,
+            grouped_member_hunk_indices,
+            group_enclosing_kind,
+            slider_shifts: Vec::new(),
+            reindented_blocks: Vec::new(),
+        };
+    };
+
+    let slider_shifts =
+        if mechanical_config.group_delimiter_hunks || mechanical_config.collapse_reindented_lines {
+            hunk_info
+                .slider_shifts
+                .iter()
+                .map(|s| HunkSliderShift {
+                    original_start: s.original_start,
+                    original_end: s.original_end,
+                    delta: s.delta,
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+    let reindented_blocks = if mechanical_config.collapse_reindented_lines {
+        hunk_info
+            .reindented_blocks
+            .iter()
+            .map(|b| ReindentedBlock {
+                lines: b
+                    .lines
+                    .iter()
+                    .map(|p| ReindentedLinePair {
+                        removed_line_index: p.removed_line_index,
+                        added_line_index: p.added_line_index,
+                        old_line_no: p.old_line_no,
+                        new_line_no: p.new_line_no,
+                    })
+                    .collect(),
+                old_line_span: b.old_line_span,
+                new_line_span: b.new_line_span,
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    HunkGroupingMetadata {
+        grouped_with_hunk_index,
+        grouped_member_hunk_indices,
+        group_enclosing_kind,
+        slider_shifts,
+        reindented_blocks,
     }
 }
 

@@ -15,8 +15,9 @@ pub mod prompt;
 pub mod rules;
 
 pub use analysis::{
-    AnalysisReport, FileAnalysis, FlagReason, HunkAnalysis, MechanicalReason, ReviewBudget,
-    ReviewLane, build_analysis_report, build_analysis_report_with_analyzers,
+    AnalysisReport, FileAnalysis, FlagReason, HunkAnalysis, HunkSliderShift, MechanicalReason,
+    ReindentedBlock, ReindentedLinePair, ReviewBudget, ReviewLane, apply_slider_shifts,
+    build_analysis_report, build_analysis_report_with_analyzers,
 };
 pub use analyzer::{
     AnalyzeFileRequest, AnalyzeHunkRequest, AnalyzeRequest, AnalyzerDiagnostic,

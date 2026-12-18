@@ -287,6 +287,10 @@ impl Keymap {
                 KeyAction::ToggleLineNumbers,
                 "Cycle line-number gutter mode",
             ),
+            (
+                KeyAction::ToggleRawDiff,
+                "Toggle raw uncollapsed unified diff",
+            ),
             (KeyAction::ExpandContext, "Expand surrounding diff context"),
             (KeyAction::Help, "Toggle this keybindings help overlay"),
             (KeyAction::Quit, "Quit review session"),
@@ -505,6 +509,10 @@ impl Keymap {
         hints.push(FooterHint {
             keys: self.binding_label(KeyAction::ToggleSidebar),
             label: "sidebar",
+        });
+        hints.push(FooterHint {
+            keys: self.binding_label(KeyAction::ToggleRawDiff),
+            label: "raw",
         });
 
         hints
