@@ -91,6 +91,8 @@ pub enum KeyAction {
     ToggleDiffLayout,
     /// Toggle raw uncollapsed unified diff view (`R`).
     ToggleRawDiff,
+    /// Toggle opt-in structural tree-diff view (`T`).
+    ToggleStructuralDiff,
     /// Expand surrounding diff/AST context (`e`).
     ExpandContext,
     /// Open the Gate Verdict screen (`v`).
@@ -144,6 +146,7 @@ impl KeyAction {
         Self::ToggleLineNumbers,
         Self::ToggleDiffLayout,
         Self::ToggleRawDiff,
+        Self::ToggleStructuralDiff,
         Self::ExpandContext,
         Self::GateVerdict,
         Self::Help,
@@ -194,6 +197,7 @@ impl KeyAction {
             Self::ToggleLineNumbers => "toggle_line_numbers",
             Self::ToggleDiffLayout => "toggle_diff_layout",
             Self::ToggleRawDiff => "toggle_raw_diff",
+            Self::ToggleStructuralDiff => "toggle_structural_diff",
             Self::ExpandContext => "expand_context",
             Self::GateVerdict => "gate_verdict",
             Self::Help => "help",
@@ -245,6 +249,7 @@ impl KeyAction {
             Self::ToggleLineNumbers => "#",
             Self::ToggleDiffLayout => "S",
             Self::ToggleRawDiff => "R",
+            Self::ToggleStructuralDiff => "T",
             Self::ExpandContext => "e",
             Self::GateVerdict => "v",
             Self::Help => "?",
@@ -298,6 +303,7 @@ impl FromStr for KeyAction {
             "toggle_line_numbers" => Ok(Self::ToggleLineNumbers),
             "toggle_diff_layout" => Ok(Self::ToggleDiffLayout),
             "toggle_raw_diff" => Ok(Self::ToggleRawDiff),
+            "toggle_structural_diff" => Ok(Self::ToggleStructuralDiff),
             "expand_context" => Ok(Self::ExpandContext),
             "gate_verdict" => Ok(Self::GateVerdict),
             "help" => Ok(Self::Help),
@@ -904,6 +910,7 @@ mod tests {
         assert_eq!(config.get(KeyAction::SidebarShrink).to_string(), "<");
         assert_eq!(config.get(KeyAction::ToggleLineNumbers).to_string(), "#");
         assert_eq!(config.get(KeyAction::ToggleDiffLayout).to_string(), "S");
+        assert_eq!(config.get(KeyAction::ToggleStructuralDiff).to_string(), "T");
         assert_eq!(
             "toggle_sidebar".parse::<KeyAction>(),
             Ok(KeyAction::ToggleSidebar)
@@ -923,6 +930,10 @@ mod tests {
         assert_eq!(
             "toggle_diff_layout".parse::<KeyAction>(),
             Ok(KeyAction::ToggleDiffLayout)
+        );
+        assert_eq!(
+            "toggle_structural_diff".parse::<KeyAction>(),
+            Ok(KeyAction::ToggleStructuralDiff)
         );
         assert_eq!(
             "next_symbol".parse::<KeyAction>(),

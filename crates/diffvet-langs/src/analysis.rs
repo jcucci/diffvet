@@ -23,6 +23,9 @@ use crate::highlight::{
 };
 use crate::moved::{MoveBlock, MoveFingerprintOptions, extract_move_blocks};
 use crate::queries::{CaptureKind, SymbolKind};
+use crate::structural::{
+    StructuralDiff, StructuralDiffOptions, StructuralFallbackReason, diff_parsed_files,
+};
 use crate::support::{LanguageSemantics, LanguageTier};
 
 /// 1-based line and byte span of an AST node within a source file.
@@ -710,6 +713,20 @@ impl<'a> ParsedFile<'a> {
             hunks,
             options,
         )
+    }
+
+    /// Computes an opt-in Difftastic-style structural Tree-diff comparing this parsed file
+    /// (`before`) against `after`, enforcing strict `graph_limit`, `parse_error_limit`, and
+    /// `max_file_bytes` safety valves.
+    ///
+    /// # Errors
+    /// Returns [`StructuralFallbackReason`] when any configured safety limit is exceeded.
+    pub fn structural_diff_against(
+        &self,
+        after: &ParsedFile<'_>,
+        options: StructuralDiffOptions,
+    ) -> Result<StructuralDiff, StructuralFallbackReason> {
+        diff_parsed_files(self, after, options)
     }
 }
 

@@ -143,7 +143,8 @@ fn prepare_review_session(
         (diff, report, None)
     };
 
-    let mut session = diffvet_tui::ReviewSessionInput::new(diff, report, loaded.config);
+    let mut session = diffvet_tui::ReviewSessionInput::new(diff, report, loaded.config)
+        .with_structural_mode(args.structural);
     if let Some(resolution) = checkpoint_resolution {
         session = session.with_checkpoint_resolution(resolution);
     }
@@ -427,6 +428,7 @@ mod tests {
                 output: None,
                 trust_analyzers: false,
                 ignore_comments: false,
+                structural: false,
             }),
             &temp_non_git,
             true,
@@ -449,6 +451,7 @@ mod tests {
                 output: Some("bogus".to_owned()),
                 trust_analyzers: false,
                 ignore_comments: false,
+                structural: false,
             }),
             Path::new("."),
             true,
@@ -523,6 +526,7 @@ mod tests {
             output: None,
             trust_analyzers: false,
             ignore_comments: false,
+            structural: false,
         };
 
         let hist_session = super::prepare_review_session(&args, &repo, true).unwrap();
@@ -620,6 +624,40 @@ mod tests {
             file.mechanical_reason,
             Some(diffvet_core::MechanicalReason::CommentOnly)
         );
+
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn prepare_review_session_honors_structural_flag_and_diff_limits() {
+        let repo = init_comment_repo(
+            "structural-flag",
+            "fn add(a: i32, b: i32) -> i32 { a + b }\n",
+            "fn add(\n    a: i32,\n    b: i32,\n) -> i32 {\n    a + b\n}\n",
+        );
+        std::fs::write(
+            repo.join(".diffvet.toml"),
+            "[diff]\nstructural_graph_limit = 75000\nstructural_parse_error_limit = 2\nstructural_max_file_bytes = 262144\n",
+        )
+        .unwrap();
+
+        let default_session =
+            super::prepare_review_session(&ReviewArgs::default(), &repo, true).unwrap();
+        assert!(!default_session.structural_mode);
+        assert_eq!(default_session.config.diff.structural_graph_limit, 75_000);
+        assert_eq!(default_session.config.diff.structural_parse_error_limit, 2);
+        assert_eq!(
+            default_session.config.diff.structural_max_file_bytes,
+            262_144
+        );
+
+        let structural_args = ReviewArgs {
+            structural: true,
+            ..ReviewArgs::default()
+        };
+        let structural_session =
+            super::prepare_review_session(&structural_args, &repo, true).unwrap();
+        assert!(structural_session.structural_mode);
 
         let _ = std::fs::remove_dir_all(&repo);
     }

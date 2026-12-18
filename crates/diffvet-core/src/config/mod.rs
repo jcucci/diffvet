@@ -35,7 +35,10 @@ pub use analyzers::{
     AnalyzerConfig, AnalyzerConfigLayer, AnalyzerTrustStatus, DEFAULT_ANALYZER_TIMEOUT_MS,
 };
 pub use custom_rules::{CustomRuleConfig, CustomRuleMatchMode, MAX_CUSTOM_QUERY_FILE_BYTES};
-pub use diff::{DiffAlgorithm, DiffConfig};
+pub use diff::{
+    DEFAULT_STRUCTURAL_GRAPH_LIMIT, DEFAULT_STRUCTURAL_MAX_FILE_BYTES,
+    DEFAULT_STRUCTURAL_PARSE_ERROR_LIMIT, DiffAlgorithm, DiffConfig,
+};
 pub use error::{ConfigError, ConfigSource, KeyConflictKind};
 pub use keybindings::{KeyAction, KeyChord, KeyCode, KeyModifiers, KeyStroke, KeybindingsConfig};
 pub use languages::{CompiledLanguageOverrides, LanguagesConfig, suggest_language_id};
@@ -803,6 +806,9 @@ approve_prompt = "Code review approved via diffvet. Proceed with committing thes
 #
 # [diff]
 # algorithm = "histogram"      # histogram | patience | myers
+# structural_graph_limit = 300000
+# structural_parse_error_limit = 5
+# structural_max_file_bytes = 1048576
 #
 # [aidlc]
 # Optional command hook executed with the compiled prompt on stdin (user config only):

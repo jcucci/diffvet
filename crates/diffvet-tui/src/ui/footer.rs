@@ -154,6 +154,13 @@ fn build_normal_status_row(state: &AppState, width: usize) -> Vec<Span<'static>>
             None => format!("{} hunks", file.hunks.len()),
         };
         let mut pos_text = format!("Row {row_pos}/{total_rows} · {hunk_info}");
+        if state.is_structural_diff_mode() && !state.is_raw_diff_mode() {
+            if state.selected_file_structural_fallback().is_some() {
+                pos_text.push_str(" · TREE:fallback");
+            } else {
+                pos_text.push_str(" · TREE");
+            }
+        }
         let hscroll = state.diff_view().horizontal_scroll;
         if hscroll > 0 {
             let _ = write!(pos_text, " · Col +{hscroll}");

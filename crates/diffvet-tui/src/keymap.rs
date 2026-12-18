@@ -297,6 +297,10 @@ impl Keymap {
                 KeyAction::ToggleRawDiff,
                 "Toggle raw uncollapsed unified diff",
             ),
+            (
+                KeyAction::ToggleStructuralDiff,
+                "Toggle structural tree-diff view",
+            ),
             (KeyAction::ExpandContext, "Expand surrounding diff context"),
             (KeyAction::Help, "Toggle this keybindings help overlay"),
             (KeyAction::Quit, "Quit review session"),
@@ -471,6 +475,7 @@ impl Keymap {
             self.single_hint(KeyAction::ToggleSidebar, "sidebar"),
             self.single_hint(KeyAction::ToggleDiffLayout, "split"),
             self.single_hint(KeyAction::ToggleRawDiff, "raw"),
+            self.single_hint(KeyAction::ToggleStructuralDiff, "tree"),
             self.pair_hint(KeyAction::NextSymbol, KeyAction::PrevSymbol, "symbol"),
         ]
     }

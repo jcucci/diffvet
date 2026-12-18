@@ -19,6 +19,7 @@ pub mod moved;
 pub mod packs;
 pub mod queries;
 pub mod registry;
+pub mod structural;
 pub mod support;
 
 pub use analysis::{EnclosingSymbol, ParsedFile, SemanticCapture, TextSpan};
@@ -51,6 +52,13 @@ pub use moved::{
 };
 pub use queries::{CaptureKind, HighlightKind, QueryPack, SymbolKind};
 pub use registry::{LanguageRegistry, extract_shebang_interpreter};
+pub use structural::{
+    AtomKind, DEFAULT_STRUCTURAL_GRAPH_LIMIT, DEFAULT_STRUCTURAL_MAX_FILE_BYTES,
+    DEFAULT_STRUCTURAL_PARSE_ERROR_LIMIT, NodeChange, StructuralDiff, StructuralDiffOptions,
+    StructuralFallbackReason, StructuralLineSpan, StructuralStats, StructuralTokenChange, SyntaxId,
+    SyntaxKind, SyntaxNode, SyntaxTree, diff_parsed_files, diff_renamed_sources_with_registry,
+    diff_sources_with_registry, diff_trees,
+};
 pub use support::{
     LanguageSemantics, LanguageSupport, LanguageTier, VisibilityLevel, VisibilityModel,
 };
