@@ -27,6 +27,7 @@ default = [
     "lang-swift",
     "lang-data",
     "lang-infra",
+    "lang-extra",
 ]
 lang-data = [
     "lang-json",
@@ -40,6 +41,17 @@ lang-infra = [
     "lang-hcl",
     "lang-bash",
 ]
+# Wave 2 polyglot ecosystem packs. Included in `default` and `--all-features` so standard
+# builds cover all built-in languages; select individual `lang-*` features (or omit
+# `lang-extra` with `--no-default-features`) for leaner custom builds.
+lang-extra = [
+    "lang-fsharp",
+    "lang-scala",
+    "lang-elixir",
+    "lang-dart",
+    "lang-zig",
+    "lang-lua",
+]
 lang-csharp = ["dep:tree-sitter-c-sharp"]
 lang-typescript = ["dep:tree-sitter-typescript"]
 lang-rust = ["dep:tree-sitter-rust"]
@@ -51,6 +63,12 @@ lang-cpp = ["dep:tree-sitter-c", "dep:tree-sitter-cpp"]
 lang-ruby = ["dep:tree-sitter-ruby"]
 lang-php = ["dep:tree-sitter-php"]
 lang-swift = ["dep:tree-sitter-swift"]
+lang-fsharp = ["dep:tree-sitter-fsharp"]
+lang-scala = ["dep:tree-sitter-scala"]
+lang-elixir = ["dep:tree-sitter-elixir"]
+lang-dart = ["dep:tree-sitter-dart"]
+lang-zig = ["dep:tree-sitter-zig"]
+lang-lua = ["dep:tree-sitter-lua"]
 lang-json = ["dep:tree-sitter-json"]
 lang-yaml = ["dep:tree-sitter-yaml"]
 lang-toml = ["dep:tree-sitter-toml-ng"]
@@ -68,21 +86,27 @@ tree-sitter-c = { workspace = true, optional = true }
 tree-sitter-c-sharp = { workspace = true, optional = true }
 tree-sitter-cpp = { workspace = true, optional = true }
 tree-sitter-css = { workspace = true, optional = true }
+tree-sitter-dart = { workspace = true, optional = true }
+tree-sitter-elixir = { workspace = true, optional = true }
+tree-sitter-fsharp = { workspace = true, optional = true }
 tree-sitter-go = { workspace = true, optional = true }
 tree-sitter-hcl = { workspace = true, optional = true }
 tree-sitter-html = { workspace = true, optional = true }
 tree-sitter-java = { workspace = true, optional = true }
 tree-sitter-json = { workspace = true, optional = true }
 tree-sitter-kotlin-ng = { workspace = true, optional = true }
+tree-sitter-lua = { workspace = true, optional = true }
 tree-sitter-php = { workspace = true, optional = true }
 tree-sitter-python = { workspace = true, optional = true }
 tree-sitter-ruby = { workspace = true, optional = true }
 tree-sitter-rust = { workspace = true, optional = true }
+tree-sitter-scala = { workspace = true, optional = true }
 tree-sitter-sequel = { workspace = true, optional = true }
 tree-sitter-swift = { workspace = true, optional = true }
 tree-sitter-toml-ng = { workspace = true, optional = true }
 tree-sitter-typescript = { workspace = true, optional = true }
 tree-sitter-yaml = { workspace = true, optional = true }
+tree-sitter-zig = { workspace = true, optional = true }
 
 [lints]
 workspace = true

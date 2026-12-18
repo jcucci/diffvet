@@ -287,9 +287,9 @@ pub enum SyntaxHook {
 /// Declarative Tier 1 heuristic profile for a single language or language family.
 ///
 /// Built-in profiles cover `csharp`, `typescript`, `rust`, `go`, `python`, `bash`, `java`,
-/// `kotlin`, `cpp`, `ruby`, `php`, `swift`, and `jvm` (Scala). Additional languages can be
-/// registered at runtime via [`HeuristicRegistry::register_language`] or
-/// [`crate::RuleEngine::register_language`].
+/// `kotlin`, `cpp`, `ruby`, `php`, `swift`, `fsharp`, `scala`, `elixir`, `dart`, `zig`, and
+/// `lua`. Additional languages can be registered at runtime via
+/// [`HeuristicRegistry::register_language`] or [`crate::RuleEngine::register_language`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LanguageHeuristics {
     /// Stable lowercase identifier (matching `diffvet-langs` `LanguageSupport::id`, e.g., `"rust"`).
@@ -515,7 +515,7 @@ impl HeuristicRegistry {
 
     /// Creates a [`HeuristicRegistry`] pre-populated with all built-in Tier 1 language profiles
     /// (`csharp`, `typescript`, `rust`, `go`, `python`, `bash`, `java`, `kotlin`, `cpp`, `ruby`,
-    /// `php`, `swift`, `jvm`) and lockfile specs.
+    /// `php`, `swift`, `fsharp`, `scala`, `elixir`, `dart`, `zig`, `lua`) and lockfile specs.
     #[must_use]
     pub fn with_builtin_defaults() -> Self {
         let mut registry = Self::new();
@@ -624,7 +624,7 @@ impl HeuristicRegistry {
     }
 }
 
-/// Built-in Tier 1 language profiles aligned with `diffvet-langs` packs plus Scala (`jvm`).
+/// Built-in Tier 1 language profiles aligned with all `diffvet-langs` programming packs.
 #[must_use]
 pub fn builtin_language_heuristics() -> Vec<LanguageHeuristics> {
     vec![
@@ -640,108 +640,147 @@ pub fn builtin_language_heuristics() -> Vec<LanguageHeuristics> {
         ruby_heuristics(),
         PHP_HEURISTICS,
         SWIFT_HEURISTICS,
-        jvm_heuristics(),
+        fsharp_heuristics(),
+        scala_heuristics(),
+        elixir_heuristics(),
+        dart_heuristics(),
+        zig_heuristics(),
+        lua_heuristics(),
     ]
 }
 
-/// Built-in dependency lockfile ↔ manifest pairings from `PRD.md` section 4.3 and Wave 1 packs.
+const BUILTIN_LOCKFILE_SPECS: &[LockfileSpec] = &[
+    LockfileSpec {
+        lockfile_name: "Cargo.lock",
+        expected_manifests_description: "`Cargo.toml`",
+        manifest_names: &["Cargo.toml"],
+        manifest_extensions: &[],
+        ancestor_manifests: &[],
+        allow_descendant_manifests: true,
+    },
+    LockfileSpec {
+        lockfile_name: "package-lock.json",
+        expected_manifests_description: "`package.json`",
+        manifest_names: &["package.json"],
+        manifest_extensions: &[],
+        ancestor_manifests: &[],
+        allow_descendant_manifests: true,
+    },
+    LockfileSpec {
+        lockfile_name: "pnpm-lock.yaml",
+        expected_manifests_description: "`package.json` or `pnpm-workspace.yaml`",
+        manifest_names: &["package.json", "pnpm-workspace.yaml"],
+        manifest_extensions: &[],
+        ancestor_manifests: &[],
+        allow_descendant_manifests: true,
+    },
+    LockfileSpec {
+        lockfile_name: "packages.lock.json",
+        expected_manifests_description: "`.csproj`/`Directory.Packages.props`",
+        manifest_names: &["packages.config"],
+        manifest_extensions: &["csproj", "fsproj", "vbproj"],
+        ancestor_manifests: &["Directory.Packages.props", "Directory.Build.props"],
+        allow_descendant_manifests: true,
+    },
+    LockfileSpec {
+        lockfile_name: "poetry.lock",
+        expected_manifests_description: "`pyproject.toml`",
+        manifest_names: &["pyproject.toml"],
+        manifest_extensions: &[],
+        ancestor_manifests: &[],
+        allow_descendant_manifests: true,
+    },
+    LockfileSpec {
+        lockfile_name: "go.sum",
+        expected_manifests_description: "`go.mod`",
+        manifest_names: &["go.mod"],
+        manifest_extensions: &[],
+        ancestor_manifests: &[],
+        allow_descendant_manifests: false,
+    },
+    LockfileSpec {
+        lockfile_name: "gradle.lockfile",
+        expected_manifests_description: "`build.gradle`, `build.gradle.kts`, `libs.versions.toml`, or `pom.xml`",
+        manifest_names: &[
+            "build.gradle",
+            "build.gradle.kts",
+            "settings.gradle",
+            "settings.gradle.kts",
+            "gradle.properties",
+            "libs.versions.toml",
+            "pom.xml",
+        ],
+        manifest_extensions: &["gradle"],
+        ancestor_manifests: &[
+            "settings.gradle",
+            "settings.gradle.kts",
+            "libs.versions.toml",
+            "pom.xml",
+        ],
+        allow_descendant_manifests: true,
+    },
+    LockfileSpec {
+        lockfile_name: "Gemfile.lock",
+        expected_manifests_description: "`Gemfile` or `*.gemspec`",
+        manifest_names: &["Gemfile"],
+        manifest_extensions: &["gemspec"],
+        ancestor_manifests: &[],
+        allow_descendant_manifests: true,
+    },
+    LockfileSpec {
+        lockfile_name: "composer.lock",
+        expected_manifests_description: "`composer.json`",
+        manifest_names: &["composer.json"],
+        manifest_extensions: &[],
+        ancestor_manifests: &[],
+        allow_descendant_manifests: true,
+    },
+    LockfileSpec {
+        lockfile_name: "Package.resolved",
+        expected_manifests_description: "`Package.swift`",
+        manifest_names: &["Package.swift"],
+        manifest_extensions: &[],
+        ancestor_manifests: &["Package.swift"],
+        allow_descendant_manifests: true,
+    },
+    LockfileSpec {
+        lockfile_name: "paket.lock",
+        expected_manifests_description: "`paket.dependencies`, `paket.references`, or `.fsproj`/`.csproj`",
+        manifest_names: &["paket.dependencies", "paket.references"],
+        manifest_extensions: &["fsproj", "csproj", "vbproj"],
+        ancestor_manifests: &["paket.dependencies"],
+        allow_descendant_manifests: true,
+    },
+    LockfileSpec {
+        lockfile_name: "mix.lock",
+        expected_manifests_description: "`mix.exs`",
+        manifest_names: &["mix.exs"],
+        manifest_extensions: &[],
+        ancestor_manifests: &[],
+        allow_descendant_manifests: true,
+    },
+    LockfileSpec {
+        lockfile_name: "pubspec.lock",
+        expected_manifests_description: "`pubspec.yaml`",
+        manifest_names: &["pubspec.yaml"],
+        manifest_extensions: &[],
+        ancestor_manifests: &[],
+        allow_descendant_manifests: true,
+    },
+    LockfileSpec {
+        lockfile_name: "build.zig.zon",
+        expected_manifests_description: "`build.zig`",
+        manifest_names: &["build.zig"],
+        manifest_extensions: &[],
+        ancestor_manifests: &[],
+        allow_descendant_manifests: true,
+    },
+];
+
+/// Built-in dependency lockfile ↔ manifest pairings from `PRD.md` section 4.3, Wave 1, and Wave 2 packs.
 #[must_use]
 pub const fn builtin_lockfile_specs() -> &'static [LockfileSpec] {
-    &[
-        LockfileSpec {
-            lockfile_name: "Cargo.lock",
-            expected_manifests_description: "`Cargo.toml`",
-            manifest_names: &["Cargo.toml"],
-            manifest_extensions: &[],
-            ancestor_manifests: &[],
-            allow_descendant_manifests: true,
-        },
-        LockfileSpec {
-            lockfile_name: "package-lock.json",
-            expected_manifests_description: "`package.json`",
-            manifest_names: &["package.json"],
-            manifest_extensions: &[],
-            ancestor_manifests: &[],
-            allow_descendant_manifests: true,
-        },
-        LockfileSpec {
-            lockfile_name: "pnpm-lock.yaml",
-            expected_manifests_description: "`package.json` or `pnpm-workspace.yaml`",
-            manifest_names: &["package.json", "pnpm-workspace.yaml"],
-            manifest_extensions: &[],
-            ancestor_manifests: &[],
-            allow_descendant_manifests: true,
-        },
-        LockfileSpec {
-            lockfile_name: "packages.lock.json",
-            expected_manifests_description: "`.csproj`/`Directory.Packages.props`",
-            manifest_names: &["packages.config"],
-            manifest_extensions: &["csproj", "fsproj", "vbproj"],
-            ancestor_manifests: &["Directory.Packages.props", "Directory.Build.props"],
-            allow_descendant_manifests: true,
-        },
-        LockfileSpec {
-            lockfile_name: "poetry.lock",
-            expected_manifests_description: "`pyproject.toml`",
-            manifest_names: &["pyproject.toml"],
-            manifest_extensions: &[],
-            ancestor_manifests: &[],
-            allow_descendant_manifests: true,
-        },
-        LockfileSpec {
-            lockfile_name: "go.sum",
-            expected_manifests_description: "`go.mod`",
-            manifest_names: &["go.mod"],
-            manifest_extensions: &[],
-            ancestor_manifests: &[],
-            allow_descendant_manifests: false,
-        },
-        LockfileSpec {
-            lockfile_name: "gradle.lockfile",
-            expected_manifests_description: "`build.gradle`, `build.gradle.kts`, `libs.versions.toml`, or `pom.xml`",
-            manifest_names: &[
-                "build.gradle",
-                "build.gradle.kts",
-                "settings.gradle",
-                "settings.gradle.kts",
-                "gradle.properties",
-                "libs.versions.toml",
-                "pom.xml",
-            ],
-            manifest_extensions: &["gradle"],
-            ancestor_manifests: &[
-                "settings.gradle",
-                "settings.gradle.kts",
-                "libs.versions.toml",
-                "pom.xml",
-            ],
-            allow_descendant_manifests: true,
-        },
-        LockfileSpec {
-            lockfile_name: "Gemfile.lock",
-            expected_manifests_description: "`Gemfile` or `*.gemspec`",
-            manifest_names: &["Gemfile"],
-            manifest_extensions: &["gemspec"],
-            ancestor_manifests: &[],
-            allow_descendant_manifests: true,
-        },
-        LockfileSpec {
-            lockfile_name: "composer.lock",
-            expected_manifests_description: "`composer.json`",
-            manifest_names: &["composer.json"],
-            manifest_extensions: &[],
-            ancestor_manifests: &[],
-            allow_descendant_manifests: true,
-        },
-        LockfileSpec {
-            lockfile_name: "Package.resolved",
-            expected_manifests_description: "`Package.swift`",
-            manifest_names: &["Package.swift"],
-            manifest_extensions: &[],
-            ancestor_manifests: &["Package.swift"],
-            allow_descendant_manifests: true,
-        },
-    ]
+    BUILTIN_LOCKFILE_SPECS
 }
 
 const CSHARP_STRUCTURED_LOGS: &[CodePattern] = &[
@@ -779,7 +818,7 @@ const CSHARP_HOOKS: &[SyntaxHook] = &[
 ];
 
 const fn csharp_heuristics() -> LanguageHeuristics {
-    LanguageHeuristics::new("csharp", &["cs", "csx", "fs"])
+    LanguageHeuristics::new("csharp", &["cs", "csx"])
         .with_structured_logs(CSHARP_STRUCTURED_LOGS)
         .with_debug_logs(CSHARP_DEBUG_LOGS)
         .with_stubs(CSHARP_STUBS)
@@ -1072,38 +1111,269 @@ const fn kotlin_heuristics() -> LanguageHeuristics {
         .with_hooks(KOTLIN_HOOKS)
 }
 
-const JVM_DEBUG_LOGS: &[CodePattern] = &[CodePattern::leading(
-    "System.out.println",
-    "System.out.println(",
-)];
+const FSHARP_DEBUG_LOGS: &[CodePattern] = &[
+    CodePattern::leading("printfn", "printfn "),
+    CodePattern::leading("printf", "printf "),
+    CodePattern::leading("eprintfn", "eprintfn "),
+    CodePattern::leading("eprintf", "eprintf "),
+    CodePattern::leading("Debug.WriteLine", "Debug.WriteLine("),
+    CodePattern::leading("Debug.Write", "Debug.Write("),
+    CodePattern::leading("Trace.WriteLine", "Trace.WriteLine("),
+];
 
-const JVM_CODE_SUPPRESSIONS: &[CodePattern] = &[
+const FSHARP_COMMENT_SUPPRESSIONS: &[CommentDirective] = &[
+    CommentDirective::leading("#nowarn", "#", "nowarn"),
+    CommentDirective::contains("fsharplint:disable", "fsharplint:disable"),
+    CommentDirective::contains("NOSONAR", "NOSONAR"),
+];
+
+const FSHARP_SLEEPS: &[CodePattern] = &[
+    CodePattern::leading("Async.Sleep", "Async.Sleep"),
+    CodePattern::leading("Task.Delay", "Task.Delay("),
+    CodePattern::leading("Thread.Sleep", "Thread.Sleep("),
+];
+
+const FSHARP_TEST_SKIPS: &[CodePattern] = &[
+    CodePattern::substring("[<Ignore", "[<Ignore"),
+    CodePattern::leading("ptestCase", "ptestCase"),
+    CodePattern::leading("ptestList", "ptestList"),
+    CodePattern::leading("ptestAsync", "ptestAsync"),
+    CodePattern::leading("ptestTask", "ptestTask"),
+];
+
+const fn fsharp_heuristics() -> LanguageHeuristics {
+    LanguageHeuristics::new("fsharp", &["fs", "fsi", "fsx"])
+        .with_single_quote_mode(SingleQuoteMode::CharOrLifetime)
+        .with_structured_logs(CSHARP_STRUCTURED_LOGS)
+        .with_debug_logs(FSHARP_DEBUG_LOGS)
+        .with_comment_suppressions(FSHARP_COMMENT_SUPPRESSIONS)
+        .with_stubs(CSHARP_STUBS)
+        .with_sleeps(FSHARP_SLEEPS)
+        .with_test_skips(FSHARP_TEST_SKIPS)
+        .with_hooks(CSHARP_HOOKS)
+}
+
+const SCALA_DEBUG_LOGS: &[CodePattern] = &[
+    CodePattern::leading("println", "println("),
+    CodePattern::leading("Console.println", "Console.println("),
+    CodePattern::leading("System.out.println", "System.out.println("),
+];
+
+const SCALA_COMMENT_SUPPRESSIONS: &[CommentDirective] = &[
+    CommentDirective::contains("scalafix:off", "scalafix:off"),
+    CommentDirective::contains("scalastyle:off", "scalastyle:off"),
+    CommentDirective::contains("wartremover:Suppress", "wartremover:Suppress"),
+    CommentDirective::contains("NOSONAR", "NOSONAR"),
+];
+
+const SCALA_CODE_SUPPRESSIONS: &[CodePattern] = &[
+    CodePattern::word("@nowarn", "@nowarn"),
     CodePattern::leading("@SuppressWarnings", "@SuppressWarnings("),
     CodePattern::leading("@Suppress", "@Suppress("),
 ];
 
-const JVM_STUBS: &[CodePattern] = &[CodePattern::word(
-    "UnsupportedOperationException",
-    "UnsupportedOperationException",
-)];
-
-const JVM_SLEEPS: &[CodePattern] = &[CodePattern::leading("Thread.sleep", "Thread.sleep(")];
-
-const JVM_TEST_SKIPS: &[CodePattern] = &[
-    CodePattern::word("@Disabled", "@Disabled"),
-    CodePattern::word("@Ignore", "@Ignore"),
+const SCALA_STUBS: &[CodePattern] = &[
+    CodePattern::leading("???", "???"),
+    CodePattern::word("NotImplementedError", "NotImplementedError"),
+    CodePattern::word(
+        "UnsupportedOperationException",
+        "UnsupportedOperationException",
+    ),
 ];
 
-const JVM_HOOKS: &[SyntaxHook] = &[SyntaxHook::PascalCaseTestSuffixes];
+const SCALA_SLEEPS: &[CodePattern] = &[CodePattern::leading("Thread.sleep", "Thread.sleep(")];
 
-const fn jvm_heuristics() -> LanguageHeuristics {
-    LanguageHeuristics::new("jvm", &["scala"])
-        .with_debug_logs(JVM_DEBUG_LOGS)
-        .with_code_suppressions(JVM_CODE_SUPPRESSIONS)
-        .with_stubs(JVM_STUBS)
-        .with_sleeps(JVM_SLEEPS)
-        .with_test_skips(JVM_TEST_SKIPS)
-        .with_hooks(JVM_HOOKS)
+const SCALA_TEST_SKIPS: &[CodePattern] = &[
+    CodePattern::word("@Disabled", "@Disabled"),
+    CodePattern::word("@Ignore", "@Ignore"),
+    CodePattern::leading("ignore(", "ignore(\""),
+    CodePattern::substring(".ignore)", ".ignore)"),
+];
+
+const SCALA_HOOKS: &[SyntaxHook] = &[
+    SyntaxHook::PascalCaseTestSuffixes,
+    SyntaxHook::BarePrintCall,
+];
+
+const fn scala_heuristics() -> LanguageHeuristics {
+    LanguageHeuristics::new("scala", &["scala", "sc", "sbt"])
+        .with_single_quote_mode(SingleQuoteMode::CharOrLifetime)
+        .with_structured_logs(JAVA_STRUCTURED_LOGS)
+        .with_debug_logs(SCALA_DEBUG_LOGS)
+        .with_comment_suppressions(SCALA_COMMENT_SUPPRESSIONS)
+        .with_code_suppressions(SCALA_CODE_SUPPRESSIONS)
+        .with_stubs(SCALA_STUBS)
+        .with_sleeps(SCALA_SLEEPS)
+        .with_test_skips(SCALA_TEST_SKIPS)
+        .with_hooks(SCALA_HOOKS)
+}
+
+const ELIXIR_STRUCTURED_LOGS: &[CodePattern] = &[
+    CodePattern::leading("Logger.debug", "Logger.debug "),
+    CodePattern::leading("Logger.info", "Logger.info "),
+    CodePattern::leading("Logger.notice", "Logger.notice "),
+    CodePattern::leading("Logger.notice", "Logger.notice("),
+    CodePattern::leading("Logger.warning", "Logger.warning "),
+    CodePattern::leading("Logger.warn", "Logger.warn "),
+    CodePattern::leading("Logger.error", "Logger.error "),
+    CodePattern::leading("Logger.critical", "Logger.critical "),
+    CodePattern::leading("Logger.alert", "Logger.alert "),
+    CodePattern::leading("Logger.alert", "Logger.alert("),
+    CodePattern::leading("Logger.emergency", "Logger.emergency "),
+    CodePattern::leading("Logger.emergency", "Logger.emergency("),
+];
+
+const ELIXIR_DEBUG_LOGS: &[CodePattern] = &[
+    CodePattern::leading("IO.inspect", "IO.inspect("),
+    CodePattern::leading("IO.inspect", "IO.inspect "),
+    CodePattern::leading("IO.puts", "IO.puts("),
+    CodePattern::leading("IO.puts", "IO.puts "),
+    CodePattern::leading("dbg", "dbg("),
+    CodePattern::leading("dbg", "dbg "),
+    CodePattern::leading("IEx.pry", "IEx.pry("),
+];
+
+const ELIXIR_COMMENT_SUPPRESSIONS: &[CommentDirective] = &[
+    CommentDirective::contains("credo:disable", "credo:disable"),
+    CommentDirective::contains("NOSONAR", "NOSONAR"),
+];
+
+const ELIXIR_CODE_SUPPRESSIONS: &[CodePattern] = &[
+    CodePattern::leading("@dialyzer {:nowarn", "@dialyzer {:nowarn"),
+    CodePattern::leading("@dialyzer nowarn_function:", "@dialyzer nowarn_function:"),
+    CodePattern::leading("@dialyzer [nowarn_function:", "@dialyzer [nowarn_function:"),
+];
+
+const ELIXIR_SLEEPS: &[CodePattern] = &[
+    CodePattern::leading("Process.sleep", "Process.sleep("),
+    CodePattern::leading(":timer.sleep", ":timer.sleep("),
+];
+
+const ELIXIR_TEST_SKIPS: &[CodePattern] = &[
+    CodePattern::leading("@tag :skip", "@tag :skip"),
+    CodePattern::leading("@tag skip:", "@tag skip:"),
+    CodePattern::leading("@moduletag :skip", "@moduletag :skip"),
+    CodePattern::leading("@moduletag skip:", "@moduletag skip:"),
+];
+
+const fn elixir_heuristics() -> LanguageHeuristics {
+    LanguageHeuristics::new("elixir", &["ex", "exs"])
+        .with_structured_logs(ELIXIR_STRUCTURED_LOGS)
+        .with_debug_logs(ELIXIR_DEBUG_LOGS)
+        .with_comment_suppressions(ELIXIR_COMMENT_SUPPRESSIONS)
+        .with_code_suppressions(ELIXIR_CODE_SUPPRESSIONS)
+        .with_sleeps(ELIXIR_SLEEPS)
+        .with_test_skips(ELIXIR_TEST_SKIPS)
+}
+
+const DART_STRUCTURED_LOGS: &[CodePattern] = &[
+    CodePattern::leading("developer.log", "developer.log("),
+    CodePattern::substring(".fine(", ".fine("),
+    CodePattern::substring(".finer(", ".finer("),
+    CodePattern::substring(".finest(", ".finest("),
+    CodePattern::substring(".severe(", ".severe("),
+    CodePattern::substring(".shout(", ".shout("),
+];
+
+const DART_DEBUG_LOGS: &[CodePattern] = &[CodePattern::leading("debugPrint", "debugPrint(")];
+
+const DART_COMMENT_SUPPRESSIONS: &[CommentDirective] = &[
+    CommentDirective::contains("// ignore:", "// ignore:"),
+    CommentDirective::contains("// ignore_for_file:", "// ignore_for_file:"),
+    CommentDirective::contains("NOSONAR", "NOSONAR"),
+];
+
+const DART_STUBS: &[CodePattern] = &[
+    CodePattern::word("UnimplementedError", "UnimplementedError"),
+    CodePattern::word("UnsupportedError", "UnsupportedError"),
+];
+
+const DART_SLEEPS: &[CodePattern] = &[CodePattern::leading("Future.delayed", "Future.delayed(")];
+
+const DART_TEST_SKIPS: &[CodePattern] = &[
+    CodePattern::leading("skip: true", "skip: true"),
+    CodePattern::leading("skip:", "skip: '"),
+    CodePattern::leading("skip:", "skip: \""),
+    CodePattern::substring("@Skip(", "@Skip("),
+];
+
+const DART_HOOKS: &[SyntaxHook] = &[SyntaxHook::BarePrintCall];
+
+const fn dart_heuristics() -> LanguageHeuristics {
+    LanguageHeuristics::new("dart", &["dart"])
+        .with_structured_logs(DART_STRUCTURED_LOGS)
+        .with_debug_logs(DART_DEBUG_LOGS)
+        .with_comment_suppressions(DART_COMMENT_SUPPRESSIONS)
+        .with_stubs(DART_STUBS)
+        .with_sleeps(DART_SLEEPS)
+        .with_test_skips(DART_TEST_SKIPS)
+        .with_hooks(DART_HOOKS)
+}
+
+const ZIG_DEBUG_LOGS: &[CodePattern] =
+    &[CodePattern::leading("std.debug.print", "std.debug.print(")];
+
+const ZIG_COMMENT_SUPPRESSIONS: &[CommentDirective] = &[
+    CommentDirective::contains("zig-lint:disable", "zig-lint:disable"),
+    CommentDirective::leading("//nolint", "//", "nolint"),
+];
+
+const ZIG_STUBS: &[CodePattern] = &[
+    CodePattern::substring("error.NotImplemented", "error.NotImplemented"),
+    CodePattern::leading("@panic(\"TODO", "@panic(\"TODO"),
+];
+
+const ZIG_SLEEPS: &[CodePattern] = &[
+    CodePattern::leading("std.time.sleep", "std.time.sleep("),
+    CodePattern::leading("std.Thread.sleep", "std.Thread.sleep("),
+];
+
+const ZIG_TEST_SKIPS: &[CodePattern] = &[CodePattern::substring(
+    "error.SkipZigTest",
+    "error.SkipZigTest",
+)];
+
+const fn zig_heuristics() -> LanguageHeuristics {
+    LanguageHeuristics::new("zig", &["zig"])
+        .with_single_quote_mode(SingleQuoteMode::CharOrLifetime)
+        .with_debug_logs(ZIG_DEBUG_LOGS)
+        .with_comment_suppressions(ZIG_COMMENT_SUPPRESSIONS)
+        .with_stubs(ZIG_STUBS)
+        .with_sleeps(ZIG_SLEEPS)
+        .with_test_skips(ZIG_TEST_SKIPS)
+}
+
+const LUA_STRUCTURED_LOGS: &[CodePattern] = &[
+    CodePattern::leading("ngx.log", "ngx.log("),
+    CodePattern::leading("vim.notify", "vim.notify("),
+];
+
+const LUA_COMMENT_SUPPRESSIONS: &[CommentDirective] = &[
+    CommentDirective::contains("@diagnostic disable", "@diagnostic disable"),
+    CommentDirective::contains("luacheck: ignore", "luacheck: ignore"),
+    CommentDirective::contains("selene: allow", "selene: allow"),
+];
+
+const LUA_SLEEPS: &[CodePattern] = &[
+    CodePattern::leading("socket.sleep", "socket.sleep("),
+    CodePattern::leading("ngx.sleep", "ngx.sleep("),
+    CodePattern::leading("vim.uv.sleep", "vim.uv.sleep("),
+];
+
+const LUA_TEST_SKIPS: &[CodePattern] = &[
+    CodePattern::leading("pending(", "pending(\""),
+    CodePattern::leading("pending(", "pending('"),
+];
+
+const LUA_HOOKS: &[SyntaxHook] = &[SyntaxHook::BarePrintCall];
+
+const fn lua_heuristics() -> LanguageHeuristics {
+    LanguageHeuristics::new("lua", &["lua"])
+        .with_structured_logs(LUA_STRUCTURED_LOGS)
+        .with_comment_suppressions(LUA_COMMENT_SUPPRESSIONS)
+        .with_sleeps(LUA_SLEEPS)
+        .with_test_skips(LUA_TEST_SKIPS)
+        .with_hooks(LUA_HOOKS)
 }
 
 const CPP_STRUCTURED_LOGS: &[CodePattern] = &[

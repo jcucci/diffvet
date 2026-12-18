@@ -590,16 +590,26 @@ fn extract_gtest_macro_test_name(node: Node<'_>, source: &str) -> Option<String>
 }
 
 fn extract_call_test_name(node: Node<'_>, source: &str) -> Option<String> {
-    let args = node
+    if let Some(args) = node
         .child_by_field_name("arguments")
-        .or_else(|| find_direct_child_by_kind(node, &["arguments", "argument_list"]))?;
-
-    let mut cursor = args.walk();
-    for child in args.named_children(&mut cursor) {
-        if let Some(label) = extract_string_literal_value(child, source) {
-            return Some(label);
+        .or_else(|| find_direct_child_by_kind(node, &["arguments", "argument_list"]))
+    {
+        let mut cursor = args.walk();
+        for child in args.named_children(&mut cursor) {
+            if let Some(label) = extract_string_literal_value(child, source) {
+                return Some(label);
+            }
         }
     }
+
+    // Handle curried test calls such as Scala `test("name") { ... }` where the string label
+    // lives on the inner `call_expression` in `function:`.
+    if let Some(inner_fn) = node.child_by_field_name("function") {
+        if inner_fn.kind() == "call_expression" {
+            return extract_call_test_name(inner_fn, source);
+        }
+    }
+
     None
 }
 
@@ -663,10 +673,16 @@ fn classify_catch_block(
 
     let body = locate_catch_body(node);
     let (body_kind, has_rethrow) = match body {
-        Some(body_node) => analyze_catch_body(body_node, source, semantics, has_logging),
-        // Grammars like Ruby `rescue` and Swift `catch_block` omit their body/statements node
-        // entirely when the handler contains no executable statements.
-        None if matches!(node.kind(), "rescue" | "catch_block") => (CatchBodyKind::Empty, false),
+        Some(body_node) => analyze_catch_body(node, body_node, source, semantics, has_logging),
+        // Grammars like Ruby `rescue`, Swift `catch_block`, Lua empty `if_statement`,
+        // and Elixir empty `stab_clause` omit their body/statements node when empty.
+        None if matches!(
+            node.kind(),
+            "rescue" | "catch_block" | "if_statement" | "stab_clause"
+        ) =>
+        {
+            (CatchBodyKind::Empty, false)
+        }
         None => (CatchBodyKind::Handled, false),
     };
 
@@ -682,6 +698,48 @@ fn classify_catch_block(
 }
 
 fn locate_catch_body(node: Node<'_>) -> Option<Node<'_>> {
+    // Dart captures the handler `(block)` directly under `try_statement`.
+    if node.kind() == "block"
+        && node
+            .parent()
+            .is_some_and(|parent| parent.kind() == "try_statement")
+    {
+        return Some(node);
+    }
+
+    // F# `rule` (`| pattern -> block`) exposes its handler body via `block`.
+    if node.kind() == "rule" {
+        return node.child_by_field_name("block");
+    }
+
+    // Elixir `stab_clause` (`pattern -> body`) exposes its handler body via `right`.
+    if node.kind() == "stab_clause" {
+        return node.child_by_field_name("right");
+    }
+
+    // Zig `catch_expression` (`lhs "catch" payload? rhs`): locate the handler node after `"catch"`
+    // (including unnamed keyword expressions such as `unreachable`, `null`, or `undefined`).
+    if node.kind() == "catch_expression" {
+        let mut cursor = node.walk();
+        let mut saw_catch = false;
+        for child in node.children(&mut cursor) {
+            if child.is_extra() || is_comment_node(child) {
+                continue;
+            }
+            if !saw_catch {
+                if !child.is_named() && child.kind() == "catch" {
+                    saw_catch = true;
+                }
+                continue;
+            }
+            if child.kind() == "payload" {
+                continue;
+            }
+            return Some(child);
+        }
+        return None;
+    }
+
     if let Some(body) = node
         .child_by_field_name("body")
         .or_else(|| node.child_by_field_name("consequence"))
@@ -783,6 +841,35 @@ fn is_broad_catch_handler(node: Node<'_>, source: &str, semantics: LanguageSeman
     // Ruby `rescue` clause (`rescue`, `rescue => e`, `rescue StandardError, FooError => e`).
     if kind == "rescue" {
         return ruby_rescue_is_broad(node, source, semantics.broad_catch_types);
+    }
+
+    // F# `rule` inside `try ... with | pattern -> ...`.
+    if kind == "rule" {
+        return fsharp_rule_is_broad(node, source, semantics.broad_catch_types);
+    }
+
+    // Scala `case_clause` inside `catch { case ... => ... }`.
+    if kind == "case_clause" {
+        return scala_case_clause_is_broad(node, source, semantics.broad_catch_types);
+    }
+
+    // Elixir `stab_clause` inside `rescue` / `catch`.
+    if kind == "stab_clause" {
+        return elixir_stab_clause_is_broad(node, source, semantics.broad_catch_types);
+    }
+
+    // Dart handler `(block)` directly under `try_statement`.
+    if kind == "block"
+        && node
+            .parent()
+            .is_some_and(|parent| parent.kind() == "try_statement")
+    {
+        return dart_catch_block_is_broad(node, source, semantics.broad_catch_types);
+    }
+
+    // Zig `catch_expression` catches every error in the error union.
+    if kind == "catch_expression" {
+        return true;
     }
 
     // Python `except_clause`: optional type / `as_pattern` / `tuple` before `block`.
@@ -977,7 +1064,118 @@ fn ruby_rescue_is_broad(node: Node<'_>, source: &str, broad_types: &[&str]) -> b
     !any_child
 }
 
+fn is_plain_binding_ident(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed == "_" {
+        return true;
+    }
+    let Some(first) = trimmed.bytes().next() else {
+        return false;
+    };
+    (first.is_ascii_lowercase() || first == b'_')
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+fn fsharp_rule_is_broad(node: Node<'_>, source: &str, broad_types: &[&str]) -> bool {
+    if node.child_by_field_name("guard").is_some() {
+        return false;
+    }
+    let Some(pattern) = node.child_by_field_name("pattern") else {
+        return false;
+    };
+    if pattern.kind() == "wildcard_pattern" {
+        return true;
+    }
+    let raw = node_text(pattern, source).unwrap_or("").trim();
+    if is_plain_binding_ident(raw) {
+        return true;
+    }
+    // `:? Exception` or `:? System.Exception as ex`
+    if let Some(after_colon) = raw.strip_prefix(":?") {
+        let type_part = after_colon
+            .split(" as ")
+            .next()
+            .unwrap_or(after_colon)
+            .trim();
+        return broad_types.contains(&type_part);
+    }
+    false
+}
+
+fn scala_case_clause_is_broad(node: Node<'_>, source: &str, broad_types: &[&str]) -> bool {
+    if has_direct_child_kind(node, &["guard"]) {
+        return false;
+    }
+    let Some(pattern) = node.child_by_field_name("pattern") else {
+        return false;
+    };
+    match pattern.kind() {
+        "wildcard" | "identifier" => true,
+        "typed_pattern" | "case_class_pattern" => pattern
+            .child_by_field_name("type")
+            .is_some_and(|ty| node_matches_broad_type(ty, source, broad_types)),
+        _ => {
+            let raw = node_text(pattern, source).unwrap_or("").trim();
+            is_plain_binding_ident(raw)
+        }
+    }
+}
+
+fn elixir_stab_clause_is_broad(node: Node<'_>, source: &str, broad_types: &[&str]) -> bool {
+    let Some(left) = node.child_by_field_name("left") else {
+        return true;
+    };
+    let raw = node_text(left, source).unwrap_or("").trim();
+    if raw.contains(" when ") {
+        return false;
+    }
+    if is_plain_binding_ident(raw) {
+        return true;
+    }
+    // `catch :error, _` or `catch _, _`
+    if let Some((_, rhs)) = raw.split_once(',') {
+        let rhs_trimmed = rhs.trim();
+        if is_plain_binding_ident(rhs_trimmed) {
+            let lhs = raw.split(',').next().unwrap_or("").trim();
+            if is_plain_binding_ident(lhs) || matches!(lhs, ":error" | ":exit" | ":throw") {
+                return true;
+            }
+        }
+    }
+    // `e in RuntimeError` / `e in [RuntimeError, KeyError]` / `%RuntimeError{}`
+    if let Some((_, rhs)) = raw.split_once(" in ") {
+        let cleaned = rhs.trim().trim_matches(|c| matches!(c, '[' | ']'));
+        return cleaned
+            .split(',')
+            .any(|part| broad_types.contains(&part.trim()));
+    }
+    if let Some(struct_part) = raw.strip_prefix('%') {
+        let type_name = struct_part.split('{').next().unwrap_or("").trim();
+        return broad_types.contains(&type_name);
+    }
+    false
+}
+
+fn dart_catch_block_is_broad(node: Node<'_>, source: &str, broad_types: &[&str]) -> bool {
+    let mut prev = node.prev_named_sibling();
+    while let Some(sib) = prev {
+        if sib.is_extra() || is_comment_node(sib) || sib.kind() == "catch_clause" {
+            prev = sib.prev_named_sibling();
+            continue;
+        }
+        if sib.kind() == "type" {
+            return node_matches_broad_type(sib, source, broad_types);
+        }
+        break;
+    }
+    // Bare `catch (e) { ... }` without an `on <Type>` filter catches every thrown Object.
+    true
+}
+
 fn analyze_catch_body(
+    catch_node: Node<'_>,
     body: Node<'_>,
     source: &str,
     semantics: LanguageSemantics,
@@ -992,7 +1190,7 @@ fn analyze_catch_body(
         return (CatchBodyKind::Empty, false);
     }
 
-    let has_rethrow = subtree_has_rethrow(body, source);
+    let has_rethrow = subtree_has_rethrow(catch_node, body, source);
     if has_logging || has_rethrow || statements.len() != 1 {
         return (CatchBodyKind::Handled, has_rethrow);
     }
@@ -1057,7 +1255,12 @@ fn is_noop_statement(node: Node<'_>, source: &str, semantics: LanguageSemantics)
             .filter(|c| !c.is_extra() && !is_comment_node(*c))
             .collect();
         if named.is_empty() {
-            return true;
+            // In `tree-sitter-zig`, `unreachable;` parses as an `expression_statement`
+            // whose expression is the unnamed `"unreachable"` token rather than a named node.
+            let mut raw_cursor = node.walk();
+            return !node
+                .children(&mut raw_cursor)
+                .any(|c| !c.is_named() && c.kind() == "unreachable");
         }
         if named.len() == 1 {
             let inner = named[0];
@@ -1088,14 +1291,24 @@ fn is_empty_unit_expression(node: Node<'_>, source: &str) -> bool {
         || node_text(unwrapped, source).is_some_and(|text| text.trim() == "()")
 }
 
-fn subtree_has_rethrow(root: Node<'_>, source: &str) -> bool {
+fn subtree_has_rethrow(catch_node: Node<'_>, root: Node<'_>, source: &str) -> bool {
+    let zig_payload = (catch_node.kind() == "catch_expression")
+        .then(|| extract_zig_catch_payload_ident(catch_node, source))
+        .flatten();
+
     let mut stack = vec![root];
     while let Some(node) = stack.pop() {
         let kind = node.kind();
         if matches!(
             kind,
-            "throw_statement" | "throw_expression" | "raise_statement" | "try_expression"
+            "throw_statement" | "throw_expression" | "rethrow_statement" | "raise_statement"
         ) {
+            return true;
+        }
+        // Rust `expr?` and Zig `try expr` parse as `try_expression` without block-level
+        // `body`/`rules`/`catch_clause`/`finally_clause` children (unlike F#/Scala/Kotlin
+        // `try ... catch/with/finally` blocks).
+        if kind == "try_expression" && is_error_propagation_try_expr(node) {
             return true;
         }
         // Swift `control_transfer_statement` (`throw err`)
@@ -1105,8 +1318,44 @@ fn subtree_has_rethrow(root: Node<'_>, source: &str) -> bool {
         {
             return true;
         }
-        // Ruby `raise` / `fail` calls or bare re-raise statement inside a rescue block
-        if kind == "call" && is_ruby_rethrow_call(node, source) {
+        // Ruby `raise` / `fail` and Elixir `raise` / `reraise` / `throw` calls
+        if kind == "call"
+            && (is_ruby_rethrow_call(node, source) || is_elixir_rethrow_call(node, source))
+        {
+            return true;
+        }
+        // Lua `error(...)` call
+        if kind == "function_call"
+            && node
+                .child_by_field_name("name")
+                .and_then(|n| node_text(n, source))
+                .is_some_and(|t| t.trim() == "error")
+        {
+            return true;
+        }
+        // F# `raise ex` / `reraise ()` / `failwith "..."` / `failwithf "..."`
+        if kind == "application_expression"
+            && first_named_child(node)
+                .and_then(|n| node_text(n, source))
+                .is_some_and(|t| matches!(t.trim(), "raise" | "reraise" | "failwith" | "failwithf"))
+        {
+            return true;
+        }
+        // Zig `@panic(...)`, `unreachable`, or `return err` / `return error.Foo`
+        if kind == "builtin_function"
+            && find_direct_child_by_kind(node, &["builtin_identifier"])
+                .and_then(|n| node_text(n, source))
+                .is_some_and(|t| t.trim() == "@panic")
+        {
+            return true;
+        }
+        if kind == "return_expression" && zig_return_propagates_error(node, source, zig_payload) {
+            return true;
+        }
+        if (!node.is_named() && kind == "unreachable")
+            || (kind == "primary_type_expression"
+                && node_text(node, source).is_some_and(|t| t.trim() == "unreachable"))
+        {
             return true;
         }
         if kind == "identifier"
@@ -1140,11 +1389,54 @@ fn subtree_has_rethrow(root: Node<'_>, source: &str) -> bool {
         }
 
         let mut cursor = node.walk();
-        for child in node.named_children(&mut cursor) {
-            stack.push(child);
+        for child in node.children(&mut cursor) {
+            if child.is_named() {
+                stack.push(child);
+            } else if child.kind() == "unreachable" {
+                return true;
+            }
         }
     }
     false
+}
+
+fn is_error_propagation_try_expr(node: Node<'_>) -> bool {
+    if node.child_by_field_name("body").is_some()
+        || has_direct_child_kind(
+            node,
+            &["rules", "catch_clause", "catch_block", "finally_clause"],
+        )
+    {
+        return false;
+    }
+    let mut cursor = node.walk();
+    !node
+        .children(&mut cursor)
+        .any(|c| !c.is_named() && matches!(c.kind(), "with" | "catch" | "finally"))
+}
+
+fn is_elixir_rethrow_call(node: Node<'_>, source: &str) -> bool {
+    node.child_by_field_name("target")
+        .filter(|t| t.kind() == "identifier")
+        .and_then(|t| node_text(t, source))
+        .is_some_and(|t| matches!(t.trim(), "raise" | "reraise" | "throw"))
+}
+
+fn extract_zig_catch_payload_ident<'a>(catch_node: Node<'_>, source: &'a str) -> Option<&'a str> {
+    let payload = find_direct_child_by_kind(catch_node, &["payload"])?;
+    let ident = find_direct_child_by_kind(payload, &["identifier"])?;
+    let name = node_text(ident, source)?.trim();
+    (name != "_" && !name.is_empty()).then_some(name)
+}
+
+fn zig_return_propagates_error(node: Node<'_>, source: &str, payload: Option<&str>) -> bool {
+    let Some(val) = first_non_comment_named_child(node) else {
+        return false;
+    };
+    let Some(text) = node_text(val, source).map(str::trim) else {
+        return false;
+    };
+    text.starts_with("error.") || payload.is_some_and(|err_name| text == err_name)
 }
 
 fn is_ruby_rethrow_call(node: Node<'_>, source: &str) -> bool {
@@ -1294,9 +1586,22 @@ fn is_silent_default_text(text: &str) -> bool {
             | "\"\".to_string()"
             | "\"\".to_owned()"
             | "[]"
+            | "[||]"
             | "[:]"
             | "{}"
+            | "%{}"
             | "()"
+            | ":ok"
+            | "Nil"
+            | "Ok ()"
+            | "Right(())"
+            | "List.empty"
+            | "Map.empty"
+            | "Set.empty"
+            | "Seq.empty"
+            | "Array.empty"
+            | "Vector.empty"
+            | "Option.empty"
             | "array()"
             | "vec![]"
             | "Vec::new()"
@@ -1415,7 +1720,11 @@ fn compute_symbol_header_span(
                 | "class_specifier"
                 | "class"
                 | "module"
+                | "named_module"
+                | "module_defn"
+                | "namespace"
                 | "object_declaration"
+                | "object_definition"
                 | "companion_object"
                 | "struct_declaration"
                 | "struct_specifier"
@@ -1423,7 +1732,13 @@ fn compute_symbol_header_span(
                 | "interface_declaration"
                 | "protocol_declaration"
                 | "trait_declaration"
+                | "trait_definition"
                 | "trait_item"
+                | "mixin_declaration"
+                | "extension_declaration"
+                | "extension_type_declaration"
+                | "enum_definition"
+                | "call"
                 | "mod_item"
         ),
     };
@@ -1436,14 +1751,19 @@ fn compute_symbol_header_span(
             node,
             &[
                 "block",
+                "indented_block",
                 "statement_block",
                 "compound_statement",
                 "function_body",
                 "body_statement",
+                "do_block",
                 "suite",
                 "declaration_list",
                 "field_declaration_list",
                 "class_body",
+                "template_body",
+                "extension_body",
+                "enum_body",
                 "enum_class_body",
                 "protocol_body",
                 "statements",
@@ -1565,11 +1885,17 @@ impl ModifierFlags {
             || compact == "package"
             || compact == "file"
             || (compact.starts_with("pub(") && compact != "pub(self)")
+            || (compact.starts_with("private[") && compact != "private[this]")
         {
             self.set(VisibilityLevel::Internal);
-        } else if compact == "protected" {
+        } else if compact == "protected" || compact.starts_with("protected[") {
             self.set(VisibilityLevel::Protected);
-        } else if compact == "private" || compact == "fileprivate" || compact == "pub(self)" {
+        } else if compact == "private"
+            || compact == "private[this]"
+            || compact == "fileprivate"
+            || compact == "pub(self)"
+            || compact == "local"
+        {
             self.set(VisibilityLevel::Private);
         }
     }
@@ -1585,36 +1911,24 @@ fn classify_modifier_based_visibility(
     default_top_level: VisibilityLevel,
     default_member: VisibilityLevel,
 ) -> VisibilityLevel {
-    let mut flags = ModifierFlags::default();
-
-    let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
-        match child.kind() {
-            "modifier" | "visibility_modifier" | "accessibility_modifier" => {
-                if let Some(text) = node_text(child, source) {
-                    flags.record(text);
-                }
-            }
-            // C/C++ file-local `static` function/declaration storage class.
-            "storage_class_specifier" => {
-                if node_text(child, source).is_some_and(|t| t.trim() == "static") {
-                    flags.set(VisibilityLevel::Private);
-                }
-            }
-            // Java / Kotlin / Swift container `modifiers` node holding keyword tokens or `visibility_modifier`.
-            "modifiers" => {
-                let mut mod_cursor = child.walk();
-                for mod_child in child.children(&mut mod_cursor) {
-                    if mod_child.kind() == "visibility_modifier" || !mod_child.is_named() {
-                        if let Some(text) = node_text(mod_child, source) {
-                            flags.record(text);
-                        }
-                    }
-                }
-            }
-            _ => {}
+    // Elixir `def`/`defmacro`/`defguard`/`defn` (public) vs `defp`/`defmacrop`/`defguardp`/`defnp` (private).
+    if node.kind() == "call" {
+        if let Some(level) = classify_elixir_def_visibility(node, source) {
+            return level;
         }
     }
+
+    // Lua `local f = function() ... end` wraps `assignment_statement` in `variable_declaration`.
+    if node.kind() == "assignment_statement"
+        && node
+            .parent()
+            .is_some_and(|parent| parent.kind() == "variable_declaration")
+    {
+        return VisibilityLevel::Private;
+    }
+
+    let mut flags = ModifierFlags::default();
+    collect_direct_visibility_modifiers(node, source, &mut flags);
 
     if let Some(level) = flags.resolve() {
         return level;
@@ -1632,6 +1946,66 @@ fn classify_modifier_based_visibility(
         return level;
     }
 
+    classify_default_visibility_by_ancestor(node, default_top_level, default_member)
+}
+
+fn collect_direct_visibility_modifiers(node: Node<'_>, source: &str, flags: &mut ModifierFlags) {
+    let mut cursor = node.walk();
+    for child in node.children(&mut cursor) {
+        if !child.is_named() {
+            // Zig `"pub"` and Lua `"local"` are unnamed keyword children on declarations.
+            if matches!(child.kind(), "pub" | "local") {
+                flags.record(child.kind());
+            }
+            continue;
+        }
+        match child.kind() {
+            "modifier" | "visibility_modifier" | "accessibility_modifier" | "access_modifier" => {
+                if let Some(text) = node_text(child, source) {
+                    flags.record(text);
+                }
+            }
+            // C/C++ file-local `static` function/declaration storage class.
+            "storage_class_specifier" => {
+                if node_text(child, source).is_some_and(|t| t.trim() == "static") {
+                    flags.set(VisibilityLevel::Private);
+                }
+            }
+            // Java / Kotlin / Swift / Scala container `modifiers` node holding keyword tokens or access/visibility modifiers.
+            "modifiers" => {
+                let mut mod_cursor = child.walk();
+                for mod_child in child.children(&mut mod_cursor) {
+                    if matches!(mod_child.kind(), "visibility_modifier" | "access_modifier")
+                        || !mod_child.is_named()
+                    {
+                        if let Some(text) = node_text(mod_child, source) {
+                            flags.record(text);
+                        }
+                    }
+                }
+            }
+            // F# `let private f x = ...`, `member private this.M()`, `type internal T = ...`
+            "function_or_value_defn"
+            | "type_declaration"
+            | "record_type_defn"
+            | "union_type_defn"
+            | "interface_type_defn"
+            | "enum_type_defn"
+            | "type_abbrev_defn"
+            | "delegate_type_defn"
+            | "anon_type_defn" => {
+                collect_fsharp_nested_access_modifier(child, source, flags);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn classify_default_visibility_by_ancestor(
+    node: Node<'_>,
+    default_top_level: VisibilityLevel,
+    default_member: VisibilityLevel,
+) -> VisibilityLevel {
     // No explicit access modifier: distinguish interface/trait members vs type members vs top-level.
     let mut ancestor = node.parent();
     while let Some(parent) = ancestor {
@@ -1643,10 +2017,12 @@ fn classify_modifier_based_visibility(
                 // Anonymous C++ `namespace { ... }` gives internal linkage.
                 return VisibilityLevel::Private;
             }
-            "class_declaration" | "struct_declaration" | "record_declaration"
-            | "enum_declaration" | "impl_item" | "struct_item" | "enum_item"
-            | "object_declaration" | "companion_object" | "trait_declaration" | "class"
-            | "module" | "class_body" | "enum_class_body" | "declaration_list" => {
+            "class_declaration" | "class_definition" | "struct_declaration"
+            | "record_declaration" | "enum_declaration" | "enum_definition" | "impl_item"
+            | "struct_item" | "enum_item" | "object_declaration" | "object_definition"
+            | "companion_object" | "trait_declaration" | "trait_definition" | "class"
+            | "module" | "class_body" | "template_body" | "enum_body" | "enum_class_body"
+            | "declaration_list" => {
                 // Keep walking past `declaration_list` to distinguish namespace vs class/interface.
                 if parent.kind() != "declaration_list" {
                     return default_member;
@@ -1658,6 +2034,12 @@ fn classify_modifier_based_visibility(
             | "source_file"
             | "translation_unit"
             | "program"
+            | "file"
+            | "chunk"
+            | "named_module"
+            | "namespace"
+            | "module_defn"
+            | "package_clause"
             | "mod_item" => return default_top_level,
             _ => {}
         }
@@ -1665,6 +2047,42 @@ fn classify_modifier_based_visibility(
     }
 
     default_top_level
+}
+
+fn classify_elixir_def_visibility(node: Node<'_>, source: &str) -> Option<VisibilityLevel> {
+    let target = node
+        .child_by_field_name("target")
+        .filter(|t| t.kind() == "identifier")?;
+    match node_text(target, source)?.trim() {
+        "defp" | "defmacrop" | "defguardp" | "defnp" => Some(VisibilityLevel::Private),
+        "def" | "defmacro" | "defguard" | "defn" | "defdelegate" | "defmodule" | "defprotocol"
+        | "defimpl" => Some(VisibilityLevel::Public),
+        _ => None,
+    }
+}
+
+fn collect_fsharp_nested_access_modifier(
+    container: Node<'_>,
+    source: &str,
+    flags: &mut ModifierFlags,
+) {
+    let mut cursor = container.walk();
+    for child in container.named_children(&mut cursor) {
+        if child.kind() == "access_modifier" {
+            if let Some(text) = node_text(child, source) {
+                flags.record(text);
+            }
+        } else if matches!(
+            child.kind(),
+            "function_declaration_left" | "value_declaration_left" | "type_name"
+        ) {
+            if let Some(access) = find_direct_child_by_kind(child, &["access_modifier"]) {
+                if let Some(text) = node_text(access, source) {
+                    flags.record(text);
+                }
+            }
+        }
+    }
 }
 
 fn parse_ruby_visibility_keyword(raw: &str) -> Option<VisibilityLevel> {
@@ -1858,12 +2276,34 @@ fn has_cfg_test_attribute(mod_node: Node<'_>, source: &str) -> bool {
 // ---------------------------------------------------------------------------
 
 fn find_function_body(node: Node<'_>) -> Option<Node<'_>> {
+    // F# `declaration_expression` / `value_declaration` wrap `function_or_value_defn` (field `body`).
+    if matches!(node.kind(), "declaration_expression" | "value_declaration") {
+        if let Some(defn) = find_direct_child_by_kind(node, &["function_or_value_defn"]) {
+            if let Some(body) = defn.child_by_field_name("body") {
+                return Some(body);
+            }
+        }
+    }
+    // F# `member_defn` wraps `method_or_prop_defn` (field `body` or `block`).
+    if node.kind() == "member_defn" {
+        if let Some(method) = find_direct_child_by_kind(node, &["method_or_prop_defn"]) {
+            if let Some(body) = method
+                .child_by_field_name("body")
+                .or_else(|| method.child_by_field_name("block"))
+            {
+                return Some(body);
+            }
+        }
+    }
+
     let raw = node.child_by_field_name("body").or_else(|| {
         find_direct_child_by_kind(
             node,
             &[
                 "function_body",
                 "block",
+                "indented_block",
+                "do_block",
                 "compound_statement",
                 "body_statement",
                 "statements",
@@ -1872,7 +2312,7 @@ fn find_function_body(node: Node<'_>) -> Option<Node<'_>> {
             ],
         )
     })?;
-    // Unwrap wrapper `function_body` nodes (Kotlin / Swift) to their inner block/statements when present.
+    // Unwrap wrapper `function_body` nodes (Kotlin / Swift / Dart) to their inner block/statements when present.
     if raw.kind() == "function_body" {
         if let Some(inner) = find_direct_child_by_kind(raw, &["block", "statements"]) {
             return Some(inner);
@@ -1923,8 +2363,8 @@ fn measure_body_complexity(body: Node<'_>, owner_fn_id: usize, source: &str) -> 
         }
 
         let mut next_depth = depth;
-        if node.id() != body.id() {
-            if is_nesting_construct(node) {
+        if node.id() != owner_fn_id {
+            if is_nesting_construct(node, source) {
                 next_depth = depth.saturating_add(1);
                 if next_depth > max_nesting {
                     max_nesting = next_depth;
@@ -1965,6 +2405,10 @@ fn is_nested_function_boundary(kind: &str) -> bool {
             | "init_declaration"
             | "deinit_declaration"
             | "local_function_statement"
+            | "local_function_declaration"
+            | "getter_declaration"
+            | "setter_declaration"
+            | "fun_expression"
             | "arrow_function"
             | "closure_expression"
             | "lambda_expression"
@@ -1975,11 +2419,14 @@ fn is_nested_function_boundary(kind: &str) -> bool {
     )
 }
 
-fn is_nesting_construct(node: Node<'_>) -> bool {
+fn is_nesting_construct(node: Node<'_>, source: &str) -> bool {
     let kind = node.kind();
     if matches!(kind, "if_statement" | "if_expression" | "if") {
         // `else if` chains stay at the same nesting level as the parent `if`.
         return !is_else_if_branch(node);
+    }
+    if kind == "call" {
+        return is_elixir_control_flow_call(node, source);
     }
     matches!(
         kind,
@@ -1997,6 +2444,8 @@ fn is_nesting_construct(node: Node<'_>) -> bool {
             | "until"
             | "do_statement"
             | "do_while_statement"
+            | "do_while_expression"
+            | "repeat_statement"
             | "repeat_while_statement"
             | "loop_expression"
             | "switch_statement"
@@ -2023,6 +2472,18 @@ fn is_nesting_construct(node: Node<'_>) -> bool {
             | "fixed_statement"
             | "checked_statement"
     )
+}
+
+fn is_elixir_control_flow_call(node: Node<'_>, source: &str) -> bool {
+    node.child_by_field_name("target")
+        .filter(|t| t.kind() == "identifier")
+        .and_then(|t| node_text(t, source))
+        .is_some_and(|kw| {
+            matches!(
+                kw.trim(),
+                "if" | "unless" | "case" | "cond" | "with" | "try" | "for" | "receive"
+            )
+        })
 }
 
 fn is_else_if_branch(node: Node<'_>) -> bool {
@@ -2053,69 +2514,95 @@ fn is_else_if_branch(node: Node<'_>) -> bool {
     false
 }
 
-fn is_cyclomatic_decision(node: Node<'_>, source: &str) -> bool {
-    match node.kind() {
+fn is_unconditional_cyclomatic_node(kind: &str) -> bool {
+    matches!(
+        kind,
         "if_statement"
-        | "if_expression"
-        | "if"
-        | "elif_clause"
-        | "elsif"
-        | "else_if_clause"
-        | "if_modifier"
-        | "unless"
-        | "unless_modifier"
-        | "guard_statement"
-        | "for_statement"
-        | "for_in_statement"
-        | "for_each_statement"
-        | "foreach_statement"
-        | "enhanced_for_statement"
-        | "for_range_loop"
-        | "for_expression"
-        | "for"
-        | "while_statement"
-        | "while_expression"
-        | "while"
-        | "while_modifier"
-        | "until"
-        | "until_modifier"
-        | "do_statement"
-        | "do_while_statement"
-        | "repeat_while_statement"
-        | "loop_expression"
-        | "catch_clause"
-        | "catch_block"
-        | "except_clause"
-        | "seh_except_clause"
-        | "rescue"
-        | "rescue_modifier"
-        | "conditional_expression"
-        | "conditional"
-        | "ternary_expression"
-        | "switch_case"
-        | "case_clause"
-        | "expression_case"
-        | "type_case"
-        | "communication_case"
-        | "when"
-        | "in_clause"
-        | "match_conditional_expression"
-        | "conjunction_expression"
-        | "disjunction_expression"
-        | "nil_coalescing_expression" => true,
-        "case_statement" => {
-            // Skip `default:` in C/C++/PHP switches.
-            !node_text(node, source).is_some_and(|t| starts_with_keyword(t, "default"))
-        }
-        "switch_block_statement_group" | "switch_rule" | "switch_entry" => {
-            !node_text(node, source).is_some_and(|t| starts_with_keyword(t, "default"))
-        }
-        "when_entry" => {
-            // Skip Kotlin `else ->` branch in `when` expressions.
+            | "if_expression"
+            | "if"
+            | "elif_clause"
+            | "elif_expression"
+            | "elsif"
+            | "else_if_clause"
+            | "elseif_statement"
+            | "if_modifier"
+            | "unless"
+            | "unless_modifier"
+            | "guard_statement"
+            | "for_statement"
+            | "for_in_statement"
+            | "for_each_statement"
+            | "foreach_statement"
+            | "enhanced_for_statement"
+            | "for_range_loop"
+            | "for_expression"
+            | "for"
+            | "while_statement"
+            | "while_expression"
+            | "while"
+            | "while_modifier"
+            | "until"
+            | "until_modifier"
+            | "do_statement"
+            | "do_while_statement"
+            | "do_while_expression"
+            | "repeat_statement"
+            | "repeat_while_statement"
+            | "loop_expression"
+            | "catch_clause"
+            | "catch_block"
+            | "catch_expression"
+            | "except_clause"
+            | "seh_except_clause"
+            | "rescue"
+            | "rescue_modifier"
+            | "conditional_expression"
+            | "conditional"
+            | "ternary_expression"
+            | "switch_statement_case"
+            | "switch_expression_case"
+            | "expression_case"
+            | "type_case"
+            | "communication_case"
+            | "when"
+            | "in_clause"
+            | "match_conditional_expression"
+            | "conjunction_expression"
+            | "disjunction_expression"
+            | "logical_and_expression"
+            | "logical_or_expression"
+            | "if_null_expression"
+            | "nil_coalescing_expression"
+    )
+}
+
+fn is_cyclomatic_decision(node: Node<'_>, source: &str) -> bool {
+    let kind = node.kind();
+    if is_unconditional_cyclomatic_node(kind) {
+        return true;
+    }
+    match kind {
+        "call" => is_elixir_control_flow_call(node, source),
+        "switch_case" | "when_entry" => {
+            // Skip Zig `else =>` and Kotlin `else ->` catch-all arms.
             !node_text(node, source).is_some_and(|t| starts_with_keyword(t, "else"))
         }
+        "case_statement" | "switch_block_statement_group" | "switch_rule" | "switch_entry" => {
+            !node_text(node, source).is_some_and(|t| starts_with_keyword(t, "default"))
+        }
+        "case_clause" => !is_unguarded_wildcard_arm(node, source, &["guard"]),
+        "rule" => {
+            !(node.child_by_field_name("guard").is_none()
+                && node
+                    .child_by_field_name("pattern")
+                    .and_then(|p| node_text(p, source))
+                    .is_some_and(|t| t.trim() == "_"))
+        }
+        "stab_clause" => !node
+            .child_by_field_name("left")
+            .and_then(|l| node_text(l, source))
+            .is_some_and(|t| matches!(t.trim(), "_" | "true")),
         "match_arm" => {
-            // Skip unguarded wildcard `_ =>` catch-all arms (analogous to `default:` in switches).
             if let Some(pattern) = node.child_by_field_name("pattern") {
                 if pattern.child_by_field_name("condition").is_none()
                     && !has_guard_keyword(pattern, source)
@@ -2127,28 +2614,36 @@ fn is_cyclomatic_decision(node: Node<'_>, source: &str) -> bool {
             true
         }
         "switch_section" => {
-            // Skip `default:` sections in C# switches.
             let mut cursor = node.walk();
             !node
                 .named_children(&mut cursor)
                 .any(|child| child.kind() == "default_switch_label")
         }
-        "binary_expression" | "boolean_operator" | "binary" => {
-            if let Some(op) = node.child_by_field_name("operator") {
-                return node_text(op, source)
-                    .is_some_and(|t| matches!(t.trim(), "&&" | "||" | "??" | "?:" | "and" | "or"));
-            }
-            // Fallback for grammars without an `operator` field name on binary expressions.
-            let mut cursor = node.walk();
-            node.children(&mut cursor).any(|child| {
-                !child.is_named()
-                    && node_text(child, source).is_some_and(|t| {
-                        matches!(t.trim(), "&&" | "||" | "??" | "?:" | "and" | "or")
-                    })
-            })
-        }
+        "binary_expression" | "boolean_operator" | "binary" | "infix_expression"
+        | "binary_operator" => is_short_circuit_logical_op(node, source),
         _ => false,
     }
+}
+
+fn is_unguarded_wildcard_arm(node: Node<'_>, source: &str, guard_kinds: &[&str]) -> bool {
+    !has_direct_child_kind(node, guard_kinds)
+        && node
+            .child_by_field_name("pattern")
+            .and_then(|p| node_text(p, source))
+            .is_some_and(|t| t.trim() == "_")
+}
+
+fn is_short_circuit_logical_op(node: Node<'_>, source: &str) -> bool {
+    if let Some(op) = node.child_by_field_name("operator") {
+        return node_text(op, source)
+            .is_some_and(|t| matches!(t.trim(), "&&" | "||" | "??" | "?:" | "and" | "or"));
+    }
+    let mut cursor = node.walk();
+    node.children(&mut cursor).any(|child| {
+        (!child.is_named() || child.kind() == "infix_op")
+            && node_text(child, source)
+                .is_some_and(|t| matches!(t.trim(), "&&" | "||" | "??" | "?:" | "and" | "or"))
+    })
 }
 
 fn starts_with_keyword(text: &str, keyword: &str) -> bool {
@@ -2368,6 +2863,14 @@ fn is_string_literal_kind(kind: &str) -> bool {
             | "bare_string"
             | "concatenated_string"
             | "template_string"
+            | "triple_quoted_string"
+            | "verbatim_string"
+            | "format_string"
+            | "format_triple_quoted_string"
+            | "multiline_string"
+            | "char"
+            | "character"
+            | "charlist"
             | "char_literal"
             | "character_literal"
     )
@@ -2384,12 +2887,26 @@ fn is_number_literal_kind(kind: &str) -> bool {
             | "binary_integer_literal"
             | "decimal_floating_point_literal"
             | "hex_floating_point_literal"
+            | "floating_point_literal"
             | "float"
             | "float_literal"
             | "number"
             | "number_literal"
             | "real_literal"
             | "int_literal"
+            | "xint"
+            | "int"
+            | "int16"
+            | "uint16"
+            | "int32"
+            | "uint32"
+            | "int64"
+            | "uint64"
+            | "nativeint"
+            | "unativeint"
+            | "ieee32"
+            | "ieee64"
+            | "decimal"
             | "hex_literal"
             | "oct_literal"
             | "bin_literal"
@@ -2402,8 +2919,10 @@ fn is_preserved_literal_kind(kind: &str) -> bool {
         kind,
         "true"
             | "false"
+            | "bool"
             | "boolean"
             | "boolean_literal"
+            | "unit"
             | "null"
             | "null_literal"
             | "nil"
@@ -2440,9 +2959,13 @@ fn is_member_or_type_name(node: Node<'_>) -> bool {
                 | "nullsafe_member_call_expression"
                 | "scoped_call_expression"
                 | "function_call_expression"
+                | "function_call"
                 | "method_invocation"
                 | "field_access"
                 | "field_expression"
+                | "dot"
+                | "dot_index_expression"
+                | "method_index_expression"
                 | "selector_expression"
                 | "attribute"
                 | "scoped_identifier"
@@ -2454,10 +2977,13 @@ fn is_member_or_type_name(node: Node<'_>) -> bool {
             for field in [
                 "name",
                 "field",
+                "member",
+                "right",
                 "property",
                 "attribute",
                 "function",
                 "method",
+                "target",
                 "macro",
             ] {
                 if parent
@@ -2547,7 +3073,14 @@ fn node_text<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
 fn is_comment_node(node: Node<'_>) -> bool {
     matches!(
         node.kind(),
-        "comment" | "line_comment" | "block_comment" | "multiline_comment" | "doc_comment"
+        "comment"
+            | "line_comment"
+            | "block_comment"
+            | "multiline_comment"
+            | "doc_comment"
+            | "xml_doc"
+            | "documentation_comment"
+            | "documentation_block_comment"
     )
 }
 
@@ -2555,12 +3088,15 @@ fn is_block_node_kind(kind: &str) -> bool {
     matches!(
         kind,
         "block"
+            | "indented_block"
             | "statement_block"
             | "compound_statement"
             | "constructor_body"
             | "body_statement"
             | "then"
             | "do"
+            | "do_block"
+            | "body"
             | "block_body"
             | "colon_block"
             | "statements"

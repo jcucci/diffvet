@@ -8,6 +8,12 @@ pub mod cpp;
 pub mod csharp;
 #[cfg(feature = "lang-css")]
 pub mod css;
+#[cfg(feature = "lang-dart")]
+pub mod dart;
+#[cfg(feature = "lang-elixir")]
+pub mod elixir;
+#[cfg(feature = "lang-fsharp")]
+pub mod fsharp;
 #[cfg(feature = "lang-go")]
 pub mod go;
 #[cfg(feature = "lang-hcl")]
@@ -20,6 +26,8 @@ pub mod java;
 pub mod json;
 #[cfg(feature = "lang-kotlin")]
 pub mod kotlin;
+#[cfg(feature = "lang-lua")]
+pub mod lua;
 #[cfg(feature = "lang-php")]
 pub mod php;
 #[cfg(feature = "lang-python")]
@@ -28,6 +36,8 @@ pub mod python;
 pub mod ruby;
 #[cfg(feature = "lang-rust")]
 pub mod rust;
+#[cfg(feature = "lang-scala")]
+pub mod scala;
 #[cfg(feature = "lang-sql")]
 pub mod sql;
 #[cfg(feature = "lang-swift")]
@@ -38,6 +48,8 @@ pub mod toml;
 pub mod typescript;
 #[cfg(feature = "lang-yaml")]
 pub mod yaml;
+#[cfg(feature = "lang-zig")]
+pub mod zig;
 
 use crate::support::LanguageSupport;
 
@@ -67,6 +79,18 @@ pub(crate) fn builtin_packs() -> Vec<Box<dyn LanguageSupport>> {
         Box::new(php::PhpLanguage),
         #[cfg(feature = "lang-swift")]
         Box::new(swift::SwiftLanguage),
+        #[cfg(feature = "lang-fsharp")]
+        Box::new(fsharp::FSharpLanguage),
+        #[cfg(feature = "lang-scala")]
+        Box::new(scala::ScalaLanguage),
+        #[cfg(feature = "lang-elixir")]
+        Box::new(elixir::ElixirLanguage),
+        #[cfg(feature = "lang-dart")]
+        Box::new(dart::DartLanguage),
+        #[cfg(feature = "lang-zig")]
+        Box::new(zig::ZigLanguage),
+        #[cfg(feature = "lang-lua")]
+        Box::new(lua::LuaLanguage),
         #[cfg(feature = "lang-json")]
         Box::new(json::JsonLanguage),
         #[cfg(feature = "lang-yaml")]

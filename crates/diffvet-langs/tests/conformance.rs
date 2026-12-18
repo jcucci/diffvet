@@ -1402,3 +1402,428 @@ public class Service {
         }
     );
 }
+
+#[cfg(feature = "lang-fsharp")]
+mod fsharp_conformance {
+    use std::path::Path;
+
+    use diffvet_langs::{CaptureKind, HighlightKind, LanguageRegistry};
+
+    use crate::common::ProgrammingPackConformance;
+
+    programming_pack_conformance_test!(
+        fsharp_pack_meets_conformance,
+        ProgrammingPackConformance {
+            id: "fsharp",
+            sample_path: "src/Service.fs",
+            sample_source: r#"module App.Service
+
+open System
+
+// Service logic
+#nowarn "0044"
+
+type Billing() =
+    member this.Compute(x: int) =
+        try
+            printfn "start %d" x
+            x + 1
+        with
+        | :? Exception -> 0
+
+let private helper x = x + 1
+
+[<Fact>]
+let computesValue () =
+    Assert.Equal(2, helper 1)
+"#,
+            expected_captures: &[
+                CaptureKind::CatchBlock,
+                CaptureKind::TestFn,
+                CaptureKind::Assertion,
+                CaptureKind::LogCall,
+                CaptureKind::Visibility,
+                CaptureKind::FunctionDef,
+                CaptureKind::Suppression,
+            ],
+            symbol_line: 11,
+            expected_highlights: &[
+                HighlightKind::Comment,
+                HighlightKind::Keyword,
+                HighlightKind::Function,
+                HighlightKind::Type,
+                HighlightKind::String,
+                HighlightKind::Number,
+                HighlightKind::Operator,
+            ],
+            format_before: "module M\nlet add a b = a + b\n",
+            format_after: "module M\n\nlet add a b =\n    a + b\n",
+            semantic_after: "module M\nlet add a b = a - b\n",
+        }
+    );
+
+    #[test]
+    fn fsi_signature_dialect_parses_symbols_visibility_and_highlights_cleanly() {
+        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let src = r#"module App.Service
+
+open System
+
+// Public contract
+#nowarn "0044"
+
+type Billing =
+    new: unit -> Billing
+    member Compute: x: int -> int
+
+val private helper: int -> int
+"#;
+        let parsed = registry
+            .parse_for_path(Path::new("src/Service.fsi"), src)
+            .expect("parse succeeds")
+            .expect("fsi resolves to fsharp pack");
+        assert_eq!(parsed.language_id(), "fsharp");
+        assert!(!parsed.has_syntax_errors());
+
+        let captures = parsed.semantic_captures();
+        for expected in [
+            CaptureKind::Visibility,
+            CaptureKind::FunctionDef,
+            CaptureKind::Suppression,
+        ] {
+            assert!(
+                captures.iter().any(|c| c.kind == expected),
+                "F# signature dialect missing capture {expected}"
+            );
+        }
+        assert_eq!(
+            parsed
+                .enclosing_type(10)
+                .and_then(|s| s.name.as_deref().map(str::to_owned)),
+            Some("Billing".to_owned())
+        );
+        assert!(
+            !parsed.highlight_spans().is_empty(),
+            "expected non-empty F# signature highlight spans"
+        );
+    }
+}
+
+#[cfg(feature = "lang-scala")]
+mod scala_conformance {
+    use diffvet_langs::{CaptureKind, HighlightKind};
+
+    use crate::common::ProgrammingPackConformance;
+
+    programming_pack_conformance_test!(
+        scala_pack_meets_conformance,
+        ProgrammingPackConformance {
+            id: "scala",
+            sample_path: "src/Service.scala",
+            sample_source: r#"import scala.util.Try
+
+// Service logic
+class Service {
+  @nowarn
+  private def helper(x: Int): Int = x + 1
+
+  def compute(x: Int): Int = {
+    try {
+      println("start")
+      helper(x)
+    } catch {
+      case _: Exception => 0
+    }
+  }
+}
+
+class ServiceSpec {
+  test("computes value") {
+    assertEquals(2, new Service().compute(1))
+  }
+}
+"#,
+            expected_captures: &[
+                CaptureKind::CatchBlock,
+                CaptureKind::TestFn,
+                CaptureKind::Assertion,
+                CaptureKind::LogCall,
+                CaptureKind::Visibility,
+                CaptureKind::FunctionDef,
+                CaptureKind::Suppression,
+            ],
+            symbol_line: 10,
+            expected_highlights: &[
+                HighlightKind::Comment,
+                HighlightKind::Keyword,
+                HighlightKind::Function,
+                HighlightKind::Type,
+                HighlightKind::String,
+                HighlightKind::Number,
+                HighlightKind::Operator,
+            ],
+            format_before: "object M { def add(a: Int, b: Int): Int = { a + b } }\n",
+            format_after: "object M {\n  def add(\n    a: Int,\n    b: Int\n  ): Int = {\n    a + b\n  }\n}\n",
+            semantic_after: "object M { def add(a: Int, b: Int): Int = { a - b } }\n",
+        }
+    );
+}
+
+#[cfg(feature = "lang-elixir")]
+mod elixir_conformance {
+    use diffvet_langs::{CaptureKind, HighlightKind};
+
+    use crate::common::ProgrammingPackConformance;
+
+    programming_pack_conformance_test!(
+        elixir_pack_meets_conformance,
+        ProgrammingPackConformance {
+            id: "elixir",
+            sample_path: "lib/service.ex",
+            sample_source: r#"defmodule App.Service do
+  require Logger
+
+  # Service logic
+  # credo:disable-for-next-line
+  def compute(x) do
+    try do
+      Logger.info("start")
+      helper(x)
+    rescue
+      _ -> 0
+    end
+  end
+
+  defp helper(x), do: x + 1
+
+  test "computes value" do
+    assert compute(1) == 2
+  end
+end
+"#,
+            expected_captures: &[
+                CaptureKind::CatchBlock,
+                CaptureKind::TestFn,
+                CaptureKind::Assertion,
+                CaptureKind::LogCall,
+                CaptureKind::Visibility,
+                CaptureKind::FunctionDef,
+                CaptureKind::Suppression,
+            ],
+            symbol_line: 8,
+            expected_highlights: &[
+                HighlightKind::Comment,
+                HighlightKind::Keyword,
+                HighlightKind::Function,
+                HighlightKind::Type,
+                HighlightKind::String,
+                HighlightKind::Number,
+                HighlightKind::Operator,
+            ],
+            format_before: "defmodule M do\n  def add(a, b) do\n    a + b\n  end\nend\n",
+            format_after: "defmodule M do\n  def add(\n        a,\n        b\n      ) do\n    a + b\n  end\nend\n",
+            semantic_after: "defmodule M do\n  def add(a, b) do\n    a - b\n  end\nend\n",
+        }
+    );
+}
+
+#[cfg(feature = "lang-dart")]
+mod dart_conformance {
+    use diffvet_langs::{CaptureKind, HighlightKind};
+
+    use crate::common::ProgrammingPackConformance;
+
+    programming_pack_conformance_test!(
+        dart_pack_meets_conformance,
+        ProgrammingPackConformance {
+            id: "dart",
+            sample_path: "lib/service.dart",
+            sample_source: r"import 'dart:developer' as developer;
+
+// Service logic
+class Service {
+  int compute(int x) {
+    // ignore: avoid_print
+    try {
+      print('start');
+      return x + 1;
+    } catch (e) {
+      return 0;
+    }
+  }
+}
+
+void main() {
+  test('computes value', () {
+    expect(Service().compute(1), 2);
+  });
+}
+",
+            expected_captures: &[
+                CaptureKind::CatchBlock,
+                CaptureKind::TestFn,
+                CaptureKind::Assertion,
+                CaptureKind::LogCall,
+                CaptureKind::Visibility,
+                CaptureKind::FunctionDef,
+                CaptureKind::Suppression,
+            ],
+            symbol_line: 8,
+            expected_highlights: &[
+                HighlightKind::Comment,
+                HighlightKind::Keyword,
+                HighlightKind::Function,
+                HighlightKind::Type,
+                HighlightKind::String,
+                HighlightKind::Number,
+                HighlightKind::Operator,
+            ],
+            format_before: "int add(int a, int b) { return a + b; }\n",
+            format_after: "int add(\n  int a,\n  int b,\n) {\n  return a + b;\n}\n",
+            semantic_after: "int add(int a, int b) { return a - b; }\n",
+        }
+    );
+}
+
+#[cfg(feature = "lang-zig")]
+mod zig_conformance {
+    use diffvet_langs::{CaptureKind, HighlightKind};
+
+    use crate::common::ProgrammingPackConformance;
+
+    programming_pack_conformance_test!(
+        zig_pack_meets_conformance,
+        ProgrammingPackConformance {
+            id: "zig",
+            sample_path: "src/service.zig",
+            sample_source: r#"const std = @import("std");
+
+// Service logic
+pub const Service = struct {
+    pub fn compute(x: i32) i32 {
+        // zig-lint:disable
+        std.debug.print("start {d}\n", .{x});
+        const v = parse(x) catch 0;
+        return v + 1;
+    }
+};
+
+fn parse(x: i32) !i32 {
+    return x;
+}
+
+test "computes value" {
+    try std.testing.expectEqual(@as(i32, 2), Service.compute(1));
+}
+"#,
+            expected_captures: &[
+                CaptureKind::CatchBlock,
+                CaptureKind::TestFn,
+                CaptureKind::Assertion,
+                CaptureKind::LogCall,
+                CaptureKind::Visibility,
+                CaptureKind::FunctionDef,
+                CaptureKind::Suppression,
+            ],
+            symbol_line: 7,
+            expected_highlights: &[
+                HighlightKind::Comment,
+                HighlightKind::Keyword,
+                HighlightKind::Function,
+                HighlightKind::Type,
+                HighlightKind::String,
+                HighlightKind::Number,
+                HighlightKind::Operator,
+            ],
+            format_before: "pub fn add(a: i32, b: i32) i32 { return a + b; }\n",
+            format_after: "pub fn add(\n    a: i32,\n    b: i32,\n) i32 {\n    return a + b;\n}\n",
+            semantic_after: "pub fn add(a: i32, b: i32) i32 { return a - b; }\n",
+        }
+    );
+}
+
+#[cfg(feature = "lang-lua")]
+mod lua_conformance {
+    use std::path::Path;
+
+    use diffvet_langs::{CaptureKind, HighlightKind, LanguageRegistry};
+
+    use crate::common::ProgrammingPackConformance;
+
+    programming_pack_conformance_test!(
+        lua_pack_meets_conformance,
+        ProgrammingPackConformance {
+            id: "lua",
+            sample_path: "lua/service.lua",
+            sample_source: r#"local M = {}
+
+-- Service logic
+---@diagnostic disable-next-line: unused-local
+local function helper(x)
+  return x + 1
+end
+
+function M.compute(x)
+  print("start")
+  local ok, result = pcall(helper, x)
+  if not ok then
+    return 0
+  end
+  return result
+end
+
+it("computes value", function()
+  assert.are.equal(2, M.compute(1))
+end)
+
+return M
+"#,
+            expected_captures: &[
+                CaptureKind::CatchBlock,
+                CaptureKind::TestFn,
+                CaptureKind::Assertion,
+                CaptureKind::LogCall,
+                CaptureKind::Visibility,
+                CaptureKind::FunctionDef,
+                CaptureKind::Suppression,
+            ],
+            symbol_line: 10,
+            expected_highlights: &[
+                HighlightKind::Comment,
+                HighlightKind::Keyword,
+                HighlightKind::Function,
+                HighlightKind::String,
+                HighlightKind::Number,
+                HighlightKind::Operator,
+            ],
+            format_before: "local function add(a, b) return a + b end\n",
+            format_after: "local function add(\n  a,\n  b\n)\n  return a + b\nend\n",
+            semantic_after: "local function add(a, b) return a - b end\n",
+        }
+    );
+
+    #[test]
+    fn sniffs_extensionless_lua_and_luajit_scripts() {
+        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let path = Path::new("bin/script");
+        for shebang in [
+            "#!/usr/bin/env lua",
+            "#!/usr/bin/env lua5.4",
+            "#!/usr/bin/env luajit",
+        ] {
+            let src = format!("{shebang}\nlocal function run()\n  return 1\nend\n");
+            let parsed = registry
+                .parse_for_path(path, &src)
+                .expect("parse succeeds")
+                .expect("lua shebang resolves");
+            assert_eq!(parsed.language_id(), "lua");
+            assert!(!parsed.has_syntax_errors());
+            assert_eq!(
+                parsed
+                    .enclosing_function(3)
+                    .and_then(|s| s.name.as_deref().map(str::to_owned)),
+                Some("run".to_owned())
+            );
+        }
+    }
+}

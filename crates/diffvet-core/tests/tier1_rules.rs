@@ -2071,3 +2071,265 @@ fn wave1_lockfiles_flag_unpaired_and_collapse_when_manifest_is_present() {
         );
     }
 }
+
+#[test]
+fn wave2_fsharp_scala_and_elixir_heuristics_detect_suppressions_skips_stubs_sleeps_and_logs() {
+    let patch = [
+        build_file_diff(
+            "src/Billing.fs",
+            &[(
+                1,
+                1,
+                "",
+                &[
+                    "-logger.LogError(\"charge failed\")",
+                    "+#nowarn \"0044\"",
+                    "+[<SuppressMessage(\"Category\", \"Rule\")>]",
+                    "+printfn \"step 1\"",
+                    "+printfn \"step 2\"",
+                    "+eprintfn \"step 3\"",
+                    "+Async.Sleep 500 |> ignore",
+                ],
+            )],
+        ),
+        build_file_diff(
+            "tests/BillingTests.fs",
+            &[(
+                1,
+                1,
+                "",
+                &[
+                    "+[<Fact(Skip = \"flaky\")>]",
+                    "+[<Ignore(\"wip\")>]",
+                    "+ptestCase \"skipped\" <| fun () -> ()",
+                ],
+            )],
+        ),
+        build_file_diff(
+            "src/Billing.scala",
+            &[(
+                1,
+                1,
+                "",
+                &[
+                    "-logger.error(\"charge failed\")",
+                    "+@nowarn",
+                    "+val x = 1 // scalafix:off",
+                    "+println(\"s1\")",
+                    "+println(\"s2\")",
+                    "+print(\"s3\")",
+                    "+def todoImpl: Int = ???",
+                    "+Thread.sleep(200)",
+                ],
+            )],
+        ),
+        build_file_diff(
+            "src/BillingSpec.scala",
+            &[(1, 1, "", &["+ignore(\"flaky test\") {}"])],
+        ),
+        build_file_diff(
+            "lib/billing.ex",
+            &[(
+                1,
+                1,
+                "",
+                &[
+                    "-Logger.error(\"charge failed\")",
+                    "+# credo:disable-for-next-line",
+                    "+@dialyzer {:nowarn_function, charge: 1}",
+                    "+IO.inspect(amount)",
+                    "+IO.puts(\"step\")",
+                    "+dbg(result)",
+                    "+Process.sleep(100)",
+                ],
+            )],
+        ),
+        build_file_diff("test/billing_test.exs", &[(1, 1, "", &["+@tag :skip"])]),
+    ]
+    .concat();
+
+    let findings = analyze_patch(&patch, &Config::default());
+    assert_eq!(findings_for(&findings, RuleId::LogRemovedLogging).len(), 3);
+    assert_eq!(findings_for(&findings, RuleId::LogVerboseDebug).len(), 3);
+    assert_eq!(
+        findings_for(&findings, RuleId::LintSuppressionAdded).len(),
+        6
+    );
+    assert_eq!(findings_for(&findings, RuleId::CodeStubOrSleep).len(), 4);
+    assert_eq!(
+        findings_for(&findings, RuleId::TestSkippedOrDisabled).len(),
+        5
+    );
+}
+
+#[test]
+fn wave2_dart_zig_and_lua_heuristics_detect_suppressions_skips_stubs_sleeps_and_logs() {
+    let patch = [
+        build_file_diff(
+            "lib/billing.dart",
+            &[(
+                1,
+                1,
+                "",
+                &[
+                    "-developer.log('charge failed');",
+                    "+// ignore: avoid_print",
+                    "+print('d1');",
+                    "+print('d2');",
+                    "+debugPrint('d3');",
+                    "+throw UnimplementedError();",
+                    "+await Future.delayed(Duration(seconds: 1));",
+                ],
+            )],
+        ),
+        build_file_diff(
+            "test/billing_test.dart",
+            &[(1, 1, "", &["+test('flaky', () {}, skip: true);"])],
+        ),
+        build_file_diff(
+            "src/billing.zig",
+            &[(
+                1,
+                1,
+                "",
+                &[
+                    "-std.log.err(\"charge failed\", .{});",
+                    "+// zig-lint:disable",
+                    "+std.debug.print(\"z1\", .{});",
+                    "+std.debug.print(\"z2\", .{});",
+                    "+std.debug.print(\"z3\", .{});",
+                    "+return error.NotImplemented;",
+                    "+std.Thread.sleep(100);",
+                ],
+            )],
+        ),
+        build_file_diff(
+            "src/billing_test.zig",
+            &[(1, 1, "", &["+return error.SkipZigTest;"])],
+        ),
+        build_file_diff(
+            "lua/billing.lua",
+            &[(
+                1,
+                1,
+                "",
+                &[
+                    "-ngx.log(ngx.ERR, 'failed')",
+                    "+---@diagnostic disable-next-line: unused-local",
+                    "+print('l1')",
+                    "+print('l2')",
+                    "+print('l3')",
+                    "+socket.sleep(0.5)",
+                ],
+            )],
+        ),
+        build_file_diff(
+            "spec/billing_spec.lua",
+            &[(1, 1, "", &["+pending('flaky lua test', function() end)"])],
+        ),
+    ]
+    .concat();
+
+    let findings = analyze_patch(&patch, &Config::default());
+    assert_eq!(findings_for(&findings, RuleId::LogRemovedLogging).len(), 3);
+    assert_eq!(findings_for(&findings, RuleId::LogVerboseDebug).len(), 3);
+    assert_eq!(
+        findings_for(&findings, RuleId::LintSuppressionAdded).len(),
+        3
+    );
+    assert_eq!(findings_for(&findings, RuleId::CodeStubOrSleep).len(), 5);
+    assert_eq!(
+        findings_for(&findings, RuleId::TestSkippedOrDisabled).len(),
+        3
+    );
+}
+
+#[test]
+fn wave2_heuristics_avoid_false_positives_on_clean_code() {
+    let patch = [
+        build_file_diff(
+            "src/Clean.fs",
+            &[(
+                1,
+                1,
+                "",
+                &[
+                    "+let identity (x: 'a) = x // safe generic type parameter",
+                    "+let skip = 10",
+                ],
+            )],
+        ),
+        build_file_diff(
+            "lib/clean.dart",
+            &[(
+                1,
+                1,
+                "",
+                &[
+                    "+// ignore this edge case in prose",
+                    "+// List of keys to ignore: foo, bar",
+                    "+obj.print(1);",
+                ],
+            )],
+        ),
+        build_file_diff(
+            "lib/clean.ex",
+            &[(1, 1, "", &["+def nowarn_function(x), do: x"])],
+        ),
+        build_file_diff(
+            "lua/clean.lua",
+            &[(
+                1,
+                1,
+                "",
+                &[
+                    "+-- plain lua comment",
+                    "+local pending = 0",
+                    "+obj.print('not bare')",
+                ],
+            )],
+        ),
+    ]
+    .concat();
+
+    let findings = analyze_patch(&patch, &Config::default());
+    assert_eq!(
+        findings,
+        Vec::<Finding>::new(),
+        "clean Wave 2 code must not produce false positives: {findings:?}"
+    );
+}
+
+#[test]
+fn wave2_lockfiles_flag_unpaired_and_collapse_when_manifest_is_present() {
+    let cases = [
+        ("paket.lock", "paket.dependencies"),
+        ("paket.lock", "src/App.fsproj"),
+        ("packages.lock.json", "src/App.fsproj"),
+        ("mix.lock", "mix.exs"),
+        ("pubspec.lock", "pubspec.yaml"),
+        ("build.zig.zon", "build.zig"),
+    ];
+
+    for (lockfile, manifest) in cases {
+        let unpaired_patch = build_file_diff(lockfile, &[(1, 1, "", &[" old", "+new"])]);
+        let unpaired = analyze_patch(&unpaired_patch, &Config::default());
+        assert_eq!(
+            findings_for(&unpaired, RuleId::DepsUnexpectedLockfile).len(),
+            1,
+            "unpaired `{lockfile}` should fire deps.unexpected-lockfile"
+        );
+
+        let paired_patch = [
+            build_file_diff(lockfile, &[(1, 1, "", &[" old", "+new"])]),
+            build_file_diff(manifest, &[(1, 1, "", &[" dep1", "+dep2"])]),
+        ]
+        .concat();
+        let paired = analyze_patch(&paired_patch, &Config::default());
+        assert_eq!(
+            findings_for(&paired, RuleId::DepsUnexpectedLockfile).len(),
+            0,
+            "`{lockfile}` paired with `{manifest}` should not fire"
+        );
+    }
+}
