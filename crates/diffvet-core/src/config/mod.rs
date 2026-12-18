@@ -9,6 +9,7 @@
 pub mod aidlc;
 pub mod analyzer_presets;
 pub mod analyzers;
+pub mod custom_rules;
 pub mod diff;
 pub mod error;
 pub(crate) mod glob;
@@ -33,6 +34,7 @@ pub use analyzer_presets::{AnalyzerPreset, install_hint_for_command};
 pub use analyzers::{
     AnalyzerConfig, AnalyzerConfigLayer, AnalyzerTrustStatus, DEFAULT_ANALYZER_TIMEOUT_MS,
 };
+pub use custom_rules::{CustomRuleConfig, CustomRuleMatchMode, MAX_CUSTOM_QUERY_FILE_BYTES};
 pub use diff::{DiffAlgorithm, DiffConfig};
 pub use error::{ConfigError, ConfigSource, KeyConflictKind};
 pub use keybindings::{KeyAction, KeyChord, KeyCode, KeyModifiers, KeyStroke, KeybindingsConfig};
@@ -48,6 +50,7 @@ pub use ui::{BorderStyle, EditorMode, LineNumberMode, MIN_SIDEBAR_WIDTH, UiConfi
 
 use aidlc::RawAidlcConfig;
 use analyzers::{RawAnalyzerConfig, merge_raw_analyzers};
+use custom_rules::{CustomRulePathContext, RawCustomRuleConfig, merge_raw_custom_rules};
 use diff::RawDiffConfig;
 use keybindings::KeybindingsBuilder;
 use languages::RawLanguagesConfig;
@@ -85,6 +88,9 @@ pub struct Config {
     /// Optional out-of-process Deep Analyzer sidecars (`[[analyzers]]`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub analyzers: Vec<AnalyzerConfig>,
+    /// Optional user-defined deterministic Tree-sitter `.scm` smell rules (`[[custom_rules]]`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_rules: Vec<CustomRuleConfig>,
     /// Glob-to-language-ID detection overrides (`[languages.overrides]`).
     #[serde(default, skip_serializing_if = "LanguagesConfig::is_empty")]
     pub languages: LanguagesConfig,
@@ -184,6 +190,8 @@ struct RawConfig {
     keybindings: Option<BTreeMap<String, String>>,
     #[serde(default)]
     analyzers: Option<Vec<RawAnalyzerConfig>>,
+    #[serde(default)]
+    custom_rules: Option<Vec<RawCustomRuleConfig>>,
     #[serde(default)]
     languages: Option<RawLanguagesConfig>,
 }
@@ -344,15 +352,42 @@ fn apply_toml_str(
     if let Some(diff) = raw.diff {
         config.diff.merge_raw(diff, &source)?;
     }
-    // Merge `[[analyzers]]` before `[rules]` so `<analyzer>.*` overrides in `[rules]`
-    // recognize analyzers declared in this file or lower layers.
+    // Merge `[[analyzers]]` and `[[custom_rules]]` before `[rules]` so `<analyzer>.*` and
+    // custom rule overrides in `[rules]` recognize rules declared in this file or lower layers.
     if let Some(analyzers) = raw.analyzers {
         let trust_commands = matches!(layer, ConfigLayer::User);
         merge_raw_analyzers(&mut config.analyzers, analyzers, &source, trust_commands)?;
     }
+    if let Some(custom_rules) = raw.custom_rules {
+        let config_dir = path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map_or_else(|| resolve_start_dir(Path::new(".")), resolve_start_dir);
+        let confinement_root = match layer {
+            ConfigLayer::Repo => {
+                Some(find_repo_root(&config_dir).unwrap_or_else(|| config_dir.clone()))
+            }
+            ConfigLayer::User => None,
+        };
+        let path_ctx = CustomRulePathContext {
+            config_dir: &config_dir,
+            confinement_root: confinement_root.as_deref(),
+        };
+        merge_raw_custom_rules(
+            &mut config.custom_rules,
+            &mut config.rules,
+            custom_rules,
+            &path_ctx,
+            &source,
+        )?;
+    }
     if let Some(rules) = raw.rules {
         let analyzer_names: Vec<&str> = config.analyzers.iter().map(|a| a.name.as_str()).collect();
-        config.rules.merge_raw(rules, &analyzer_names, &source)?;
+        let custom_rule_ids: Vec<&str> =
+            config.custom_rules.iter().map(|r| r.id.as_str()).collect();
+        config
+            .rules
+            .merge_raw(rules, &analyzer_names, &custom_rule_ids, &source)?;
     }
     if let Some(mechanical) = raw.mechanical {
         config.mechanical.merge_raw(mechanical, &source)?;
@@ -418,10 +453,15 @@ fn apply_cli_overrides(config: &mut Config, cli: &CliOverrides) -> Result<(), Co
         }
     }
     let analyzer_names: Vec<&str> = config.analyzers.iter().map(|a| a.name.as_str()).collect();
+    let custom_rule_ids: Vec<&str> = config.custom_rules.iter().map(|r| r.id.as_str()).collect();
     for (rule_id, severity) in &cli.rules {
-        config
-            .rules
-            .apply_severity_override(rule_id, severity, &analyzer_names, &source)?;
+        config.rules.apply_severity_override(
+            rule_id,
+            severity,
+            &analyzer_names,
+            &custom_rule_ids,
+            &source,
+        )?;
     }
     Ok(())
 }
@@ -710,6 +750,17 @@ collapse_paired_lockfiles = true
 request_changes_header = "Please address the following code review findings from diffvet:"
 request_changes_footer = "Fix each item cleanly, ensure builds and tests pass, and leave unrelated files untouched."
 approve_prompt = "Code review approved via diffvet. Proceed with committing these changes and opening a PR."
+
+# Optional custom Tree-sitter `.scm` smell rules (capture findings with `@match`):
+# [[custom_rules]]
+# id = "custom.no-raw-sql"
+# languages = ["csharp"]
+# severity = "error"
+# category = "security"
+# title = "Raw SQL invocation detected"
+# remediation_hint = "Use parameterized queries instead of raw SQL strings."
+# query_file = ".diffvet/rules/no-raw-sql.scm"
+# match_mode = "added"         # added | changed_hunk
 
 # Optional out-of-process Deep Analyzer sidecars (see docs/DEEP_ANALYZERS.md):
 # [[analyzers]]

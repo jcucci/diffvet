@@ -191,20 +191,30 @@ fn build_external_rule_descriptor(
 ) -> SarifReportingDescriptor {
     let id = finding.rule_id.as_str().to_owned();
     let name = unique_external_rule_sarif_name(&id, used_names);
-    let analyzer_label = finding.analyzer.as_deref().unwrap_or("deep-analyzer");
+    let analyzer_label = finding.analyzer.as_deref();
+    let default_category = if analyzer_label.is_some() {
+        "Deep Analysis"
+    } else {
+        "Custom Rule"
+    };
     let category = finding
         .effective_category()
-        .map_or("Deep Analysis", |cat| cat.as_str());
+        .map_or(default_category, |cat| cat.as_str());
     let raw_short_desc = if finding.title.trim().is_empty() {
-        format!("Deep analyzer rule `{id}` from `{analyzer_label}`")
+        match analyzer_label {
+            Some(label) => format!("Deep analyzer rule `{id}` from `{label}`"),
+            None => format!("Custom Tree-sitter rule `{id}`"),
+        }
     } else {
         finding.title.trim().to_owned()
     };
     let short_desc = truncate_sarif_text(&raw_short_desc, MAX_SARIF_SHORT_DESCRIPTION_CHARS);
-    let full_desc = if finding.explanation.trim().is_empty() {
-        raw_short_desc
-    } else {
+    // Keep custom rule descriptors rule-scoped (avoid leaking the first finding's per-line
+    // auto-generated snippet into `tool.driver.rules[].fullDescription` / `help`).
+    let full_desc = if analyzer_label.is_some() && !finding.explanation.trim().is_empty() {
         finding.explanation.trim().to_owned()
+    } else {
+        raw_short_desc
     };
     let hint = finding.remediation_hint.trim();
     let help_text = if hint.is_empty() {
@@ -212,17 +222,26 @@ fn build_external_rule_descriptor(
     } else {
         format!("{full_desc} Remediation: {hint}")
     };
+    let header_line = match analyzer_label {
+        Some(label) => format!("**Analyzer:** `{label}`"),
+        None => format!("**Category:** {category}"),
+    };
     let help_markdown = if hint.is_empty() {
-        format!("**Analyzer:** `{analyzer_label}`\n\n{full_desc}")
+        format!("{header_line}\n\n{full_desc}")
     } else {
-        format!("**Analyzer:** `{analyzer_label}`\n\n{full_desc}\n\n**Remediation:** {hint}")
+        format!("{header_line}\n\n{full_desc}\n\n**Remediation:** {hint}")
     };
 
-    let mut tags = vec![
-        "diffvet".to_owned(),
-        "deep-analyzer".to_owned(),
-        analyzer_label.to_owned(),
-    ];
+    let mut tags = vec!["diffvet".to_owned()];
+    match analyzer_label {
+        Some(label) => {
+            tags.push("deep-analyzer".to_owned());
+            tags.push(label.to_owned());
+        }
+        None => {
+            tags.push("custom-rule".to_owned());
+        }
+    }
     if let Some(cat) = finding.effective_category() {
         tags.push(cat.as_str().to_ascii_lowercase().replace(' ', "-"));
     }
@@ -317,9 +336,14 @@ fn build_result<'a>(
     rule_indices: &BTreeMap<String, usize>,
 ) -> SarifResult<'a> {
     let (start_line, end_line) = normalize_line_span(finding.line_start, finding.line_end);
+    let default_category = if finding.analyzer.is_some() {
+        "Deep Analysis"
+    } else {
+        "Custom Rule"
+    };
     let category = finding
         .effective_category()
-        .map_or("Deep Analysis", |cat| cat.as_str());
+        .map_or(default_category, |cat| cat.as_str());
 
     SarifResult {
         rule_id: finding.rule_id.as_str(),

@@ -424,10 +424,15 @@ impl RulesConfig {
         &self.entries
     }
 
-    /// Returns the optional global `[rules]` override configured for an external sidecar rule ID.
+    /// Returns the optional global `[rules]` override configured for an external sidecar or custom rule ID.
     #[must_use]
     pub fn external(&self, rule_id: &str) -> Option<&ExternalRuleConfig> {
         self.external.get(rule_id)
+    }
+
+    /// Returns a mutable reference to an existing global `[rules]` override entry, if present.
+    pub(crate) fn external_mut(&mut self, rule_id: &str) -> Option<&mut ExternalRuleConfig> {
+        self.external.get_mut(rule_id)
     }
 
     /// Returns the map of external sidecar rule overrides configured under `[rules]`.
@@ -437,11 +442,13 @@ impl RulesConfig {
     }
 
     /// Applies a partial `[rules]` TOML table onto this configuration, allowing `<analyzer>.*`
-    /// rule overrides for any analyzer listed in `analyzer_names`.
+    /// rule overrides for any analyzer listed in `analyzer_names` and overrides for any custom
+    /// rule ID listed in `custom_rule_ids`.
     pub(crate) fn merge_raw(
         &mut self,
         raw: BTreeMap<String, RawRuleEntry>,
         analyzer_names: &[&str],
+        custom_rule_ids: &[&str],
         source: &ConfigSource,
     ) -> Result<(), ConfigError> {
         for (raw_id, entry) in raw {
@@ -451,7 +458,9 @@ impl RulesConfig {
                     .entry(rule_id)
                     .or_insert_with(|| RuleConfig::default_for(rule_id));
                 apply_rule_entry(rule_id, config, entry, source)?;
-            } else if matches_configured_analyzer_prefix(&raw_id, analyzer_names) {
+            } else if matches_configured_analyzer_prefix(&raw_id, analyzer_names)
+                || custom_rule_ids.contains(&raw_id.as_str())
+            {
                 let field = format!("rules.{raw_id}");
                 let config = self.external.entry(raw_id).or_default();
                 apply_rule_entry_as_external(config, entry, source, &field)?;
@@ -466,12 +475,13 @@ impl RulesConfig {
         Ok(())
     }
 
-    /// Applies a single CLI severity override for a built-in or configured analyzer rule ID string.
+    /// Applies a single CLI severity override for a built-in, custom, or configured analyzer rule ID.
     pub(crate) fn apply_severity_override(
         &mut self,
         raw_id: &str,
         raw_severity: &str,
         analyzer_names: &[&str],
+        custom_rule_ids: &[&str],
         source: &ConfigSource,
     ) -> Result<(), ConfigError> {
         let field = format!("rules.{raw_id}");
@@ -483,7 +493,9 @@ impl RulesConfig {
                 .or_insert_with(|| RuleConfig::default_for(rule_id));
             config.severity = severity;
             Ok(())
-        } else if matches_configured_analyzer_prefix(raw_id, analyzer_names) {
+        } else if matches_configured_analyzer_prefix(raw_id, analyzer_names)
+            || custom_rule_ids.contains(&raw_id)
+        {
             let severity = RuleSeverity::parse_with_context(raw_severity, source, &field)?;
             let config = self.external.entry(raw_id.to_owned()).or_default();
             config.severity = Some(severity);
@@ -534,7 +546,7 @@ fn apply_rule_entry_as_external(
                         origin: source.clone(),
                         field: format!("{base_field}.{opt_name}"),
                         message: format!(
-                            "threshold option `{opt_name}` is not supported for external analyzer rule `{base_field}`"
+                            "threshold option `{opt_name}` is not supported for custom or external rule `{base_field}`"
                         ),
                     });
                 }
