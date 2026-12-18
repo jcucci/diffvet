@@ -87,15 +87,15 @@ pub enum HunkAstKind {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct CanonicalToken<'a> {
-    start_line: u32,
-    end_line: u32,
-    sort_byte: usize,
-    ancestor_hash: u128,
-    kind: &'static str,
-    text: Cow<'a, str>,
-    is_import: bool,
-    is_comment: bool,
+pub(crate) struct CanonicalToken<'a> {
+    pub(crate) start_line: u32,
+    pub(crate) end_line: u32,
+    pub(crate) sort_byte: usize,
+    pub(crate) ancestor_hash: u128,
+    pub(crate) kind: &'static str,
+    pub(crate) text: Cow<'a, str>,
+    pub(crate) is_import: bool,
+    pub(crate) is_comment: bool,
 }
 
 impl CanonicalToken<'_> {
@@ -298,7 +298,10 @@ fn token_iters_semantic_eq<'a>(
 }
 
 enum ExtractStep<'tree> {
-    Enter(Node<'tree>),
+    Enter {
+        node: Node<'tree>,
+        is_subtree_root: bool,
+    },
     Gap {
         start_byte: usize,
         end_byte: usize,
@@ -607,6 +610,25 @@ fn emit_literal_lines_for_slice<'a>(
     }
 }
 
+pub(crate) fn extract_subtree_canonical_tokens<'src>(
+    root: Node<'_>,
+    source: &'src str,
+    semantics: LanguageSemantics,
+    options: DiffEquivalenceOptions,
+) -> Vec<CanonicalToken<'src>> {
+    extract_canonical_tokens(
+        root,
+        source,
+        semantics,
+        options,
+        &[],
+        None,
+        None,
+        None,
+        FNV_OFFSET_BASIS,
+    )
+}
+
 #[expect(
     clippy::too_many_arguments,
     reason = "Internal canonical token extractor accepts optional embedded skip/window/mapping parameters"
@@ -645,7 +667,10 @@ fn extract_subtree_tokens<'src>(
     map_depth: usize,
     tokens: &mut Vec<CanonicalToken<'src>>,
 ) {
-    let mut stack = vec![ExtractStep::Enter(root)];
+    let mut stack = vec![ExtractStep::Enter {
+        node: root,
+        is_subtree_root: true,
+    }];
     while let Some(step) = stack.pop() {
         match step {
             ExtractStep::Exit {
@@ -727,8 +752,12 @@ fn extract_subtree_tokens<'src>(
                     }
                 }
             }
-            ExtractStep::Enter(node) => enter_ast_node(
+            ExtractStep::Enter {
                 node,
+                is_subtree_root,
+            } => enter_ast_node(
+                node,
+                is_subtree_root,
                 ctx,
                 &mut stack,
                 ancestor_hashes,
@@ -791,8 +820,13 @@ fn push_clipped_gap_token<'src>(
     });
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Internal AST walker passes traversal state by mutable reference without allocating a wrapper struct"
+)]
 fn enter_ast_node<'tree, 'src>(
     node: Node<'tree>,
+    is_subtree_root: bool,
     ctx: ExtractContext<'src, '_>,
     stack: &mut Vec<ExtractStep<'tree>>,
     ancestor_hashes: &mut Vec<u128>,
@@ -810,7 +844,9 @@ fn enter_ast_node<'tree, 'src>(
         return;
     }
 
-    if try_unwrap_transparent_container(node, ctx.semantics, stack) {
+    // Never peek at `node.parent()` outside an isolated subtree root (keeps standalone
+    // block/move fingerprinting independent of the enclosing parent context).
+    if !is_subtree_root && try_unwrap_transparent_container(node, ctx.semantics, stack) {
         return;
     }
 
@@ -1001,7 +1037,10 @@ fn push_children_skipping_outer_delimiters<'tree>(
         if idx == last_idx && !child.is_named() && child.kind() == close {
             continue;
         }
-        children.push(ExtractStep::Enter(child));
+        children.push(ExtractStep::Enter {
+            node: child,
+            is_subtree_root: false,
+        });
     }
     for step in children.into_iter().rev() {
         stack.push(step);
@@ -1689,7 +1728,10 @@ fn push_children_with_gaps<'tree>(
                     preserve_ws,
                 );
             }
-            child_steps.push(ExtractStep::Enter(child));
+            child_steps.push(ExtractStep::Enter {
+                node: child,
+                is_subtree_root: false,
+            });
             if child.end_byte() >= cursor_byte {
                 cursor_byte = child.end_byte();
                 cursor_line =

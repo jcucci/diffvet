@@ -207,6 +207,7 @@ mod tests {
             budget: empty_budget(0, 0, 0, 0),
             analyzer_metadata: Vec::new(),
             analyzer_diagnostics: Vec::new(),
+            moved_blocks: Vec::new(),
         };
         assert_eq!(format_github(&report), "");
     }
@@ -273,6 +274,7 @@ mod tests {
             budget: empty_budget(3, 1, 1, 1),
             analyzer_metadata: Vec::new(),
             analyzer_diagnostics: Vec::new(),
+            moved_blocks: Vec::new(),
         };
 
         let out = format_github(&report);

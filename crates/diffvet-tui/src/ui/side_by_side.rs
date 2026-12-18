@@ -496,6 +496,8 @@ pub(crate) fn render_split_line(
     intraline: Option<&FileIntralineDiff>,
     left_search: Option<SearchHighlightOverlay<'_>>,
     right_search: Option<SearchHighlightOverlay<'_>>,
+    left_dimmed: bool,
+    right_dimmed: bool,
     theme: &ResolvedTheme,
 ) -> Line<'static> {
     let is_cursor = row_idx == cursor_row;
@@ -526,6 +528,7 @@ pub(crate) fn render_split_line(
         layout.left_num_width,
         layout.left_content_width,
         left_search,
+        left_dimmed,
         shared,
     );
     spans.push(Span::styled("│", theme.gutter_divider_style(is_cursor)));
@@ -537,6 +540,7 @@ pub(crate) fn render_split_line(
         layout.right_num_width,
         layout.right_content_width,
         right_search,
+        right_dimmed,
         shared,
     );
     Line::from(spans)
@@ -568,6 +572,7 @@ fn append_split_half(
     num_width: usize,
     col_width: usize,
     search_overlay: Option<SearchHighlightOverlay<'_>>,
+    dimmed: bool,
     ctx: SplitColumnRenderCtx<'_>,
 ) {
     append_side_gutter_spans(
@@ -592,6 +597,7 @@ fn append_split_half(
         ctx.highlights,
         ctx.intraline,
         search_overlay,
+        dimmed,
         ctx.theme,
     );
 }
@@ -787,6 +793,7 @@ fn append_split_cell_spans(
     highlights: Option<&FileHighlights>,
     intraline: Option<&FileIntralineDiff>,
     search_overlay: Option<SearchHighlightOverlay<'_>>,
+    dimmed: bool,
     theme: &ResolvedTheme,
 ) {
     let Some(cell) = cell else {
@@ -801,10 +808,11 @@ fn append_split_cell_spans(
         DiffLineKind::Removed => "-",
         DiffLineKind::Context => " ",
     };
-    spans.push(Span::styled(
-        sign,
-        theme.diff_sign_style(cell.kind, is_cursor),
-    ));
+    let mut sign_style = theme.diff_sign_style(cell.kind, is_cursor);
+    if dimmed && !is_cursor {
+        sign_style = sign_style.add_modifier(Modifier::DIM);
+    }
+    spans.push(Span::styled(sign, sign_style));
 
     let (old_no, new_no) = match cell.kind {
         DiffLineKind::Removed => (cell.line_no, None),
@@ -816,7 +824,10 @@ fn append_split_cell_spans(
     let line_spans = highlights.map_or(&[][..], |h| {
         h.for_diff_line(hunk_index, cell.line_index, cell.kind, old_no, new_no)
     });
-    let base_code_style = theme.diff_code_base_style(cell.kind, is_cursor, syntax_active);
+    let mut base_code_style = theme.diff_code_base_style(cell.kind, is_cursor, syntax_active);
+    if dimmed && !is_cursor {
+        base_code_style = base_code_style.add_modifier(Modifier::DIM);
+    }
 
     let intraline_overlay = if cell.kind == DiffLineKind::Context {
         None
@@ -839,7 +850,14 @@ fn append_split_cell_spans(
         base_code_style,
         intraline_overlay,
         search_overlay,
-        |hk| theme.syntax_style(hk, cell.kind, is_cursor),
+        |hk| {
+            let style = theme.syntax_style(hk, cell.kind, is_cursor);
+            if dimmed && !is_cursor {
+                style.add_modifier(Modifier::DIM)
+            } else {
+                style
+            }
+        },
     );
     spans.extend(code_spans);
 

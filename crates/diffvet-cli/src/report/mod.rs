@@ -10,7 +10,8 @@ use std::fmt::Write as _;
 use diffvet_core::{
     AnalysisReport, AnalyzerDiagnostic, AnalyzerDiagnosticLevel, AnalyzerMetadata,
     CheckpointResolution, CommentAnchor, FileStatus, Finding, FindingRuleId, FlagReason, HunkId,
-    MechanicalReason, ResolutionStatus, ResolutionSummary, ReviewBudget, ReviewLane, RuleSeverity,
+    HunkMoveProvenance, MechanicalReason, MoveDirection, MoveKind, MovedBlockKind,
+    MovedBlockRecord, ResolutionStatus, ResolutionSummary, ReviewBudget, ReviewLane, RuleSeverity,
     format_line_anchor, normalize_display_path,
 };
 use serde::Serialize;
@@ -118,6 +119,10 @@ pub fn format_human(report: &AnalysisReport, resolution: Option<&CheckpointResol
         append_human_checkpoint_resolution(&mut out, res);
     }
 
+    if !report.moved_blocks.is_empty() {
+        append_human_moved_blocks(&mut out, &report.moved_blocks);
+    }
+
     if !report.analyzer_metadata.is_empty() {
         append_human_analyzer_metadata(&mut out, &report.analyzer_metadata);
     }
@@ -168,6 +173,11 @@ pub fn format_json(
                     max_severity: hunk.max_severity,
                     additions: hunk.additions,
                     deletions: hunk.deletions,
+                    move_provenance: hunk
+                        .move_provenance
+                        .iter()
+                        .map(build_json_hunk_move_provenance)
+                        .collect(),
                 })
                 .collect(),
         })
@@ -192,6 +202,11 @@ pub fn format_json(
         .collect();
 
     let checkpoint_resolution = resolution.map(build_json_checkpoint_resolution);
+    let moved_blocks: Vec<JsonMovedBlock<'_>> = report
+        .moved_blocks
+        .iter()
+        .map(build_json_moved_block)
+        .collect();
 
     let payload = CheckJsonReport {
         schema_version: CHECK_JSON_SCHEMA_VERSION,
@@ -201,6 +216,7 @@ pub fn format_json(
         budget: &report.budget,
         files,
         findings,
+        moved_blocks,
         analyzer_metadata: &report.analyzer_metadata,
         analyzer_diagnostics: &report.analyzer_diagnostics,
         checkpoint_resolution,
@@ -285,6 +301,10 @@ pub fn format_markdown(
 
     if let Some(res) = resolution {
         append_markdown_checkpoint_resolution(&mut out, res);
+    }
+
+    if !report.moved_blocks.is_empty() {
+        append_markdown_moved_blocks(&mut out, &report.moved_blocks);
     }
 
     if !report.analyzer_metadata.is_empty() {
@@ -479,6 +499,87 @@ fn append_markdown_checkpoint_resolution(out: &mut String, res: &CheckpointResol
     }
 }
 
+fn append_human_moved_blocks(out: &mut String, moved_blocks: &[MovedBlockRecord]) {
+    let _ = writeln!(out, "\nMoved Code ({}):", moved_blocks.len());
+    for item in moved_blocks {
+        let kind_tag = match item.kind {
+            MoveKind::Exact => "EXACT   ",
+            MoveKind::Modified => "MODIFIED",
+        };
+        let from = item.moved_from_anchor();
+        let to = item.moved_to_anchor();
+        let summary = item.edit_summary();
+        match &item.symbol_name {
+            Some(sym) => {
+                let _ = writeln!(out, "  [{kind_tag}]  {from} -> {to}  {sym} ({summary})");
+            }
+            None => {
+                let _ = writeln!(out, "  [{kind_tag}]  {from} -> {to}  ({summary})");
+            }
+        }
+    }
+}
+
+fn append_markdown_moved_blocks(out: &mut String, moved_blocks: &[MovedBlockRecord]) {
+    out.push_str("\n## Moved Code\n\n");
+    out.push_str("| Kind | Symbol | From | To | Edits |\n");
+    out.push_str("| :--- | :--- | :--- | :--- | :--- |\n");
+    for item in moved_blocks {
+        let kind = match item.kind {
+            MoveKind::Exact => "exact",
+            MoveKind::Modified => "modified",
+        };
+        let symbol = item.symbol_name.as_deref().map_or_else(
+            || format!("`{}`", item.block_kind.as_str()),
+            |name| format!("`{}`", escape_markdown_table_cell(name)),
+        );
+        let from = item.moved_from_anchor();
+        let to = item.moved_to_anchor();
+        let summary = item.edit_summary();
+        let _ = writeln!(
+            out,
+            "| `{kind}` | {symbol} | `{from}` | `{to}` | {summary} |"
+        );
+    }
+}
+
+fn build_json_moved_block(record: &MovedBlockRecord) -> JsonMovedBlock<'_> {
+    JsonMovedBlock {
+        kind: record.kind,
+        block_kind: record.block_kind,
+        is_cross_file: record.is_cross_file,
+        symbol_name: record.symbol_name.as_deref(),
+        moved_from: record.moved_from_anchor(),
+        moved_to: record.moved_to_anchor(),
+        similarity: record.similarity(),
+        edited_lines: record.edited_lines,
+    }
+}
+
+fn build_json_hunk_move_provenance(prov: &HunkMoveProvenance) -> JsonHunkMoveProvenance<'_> {
+    let anchor = prov.counterpart_anchor();
+    let (moved_from, moved_to) = match prov.direction {
+        MoveDirection::MovedFrom => (Some(anchor), None),
+        MoveDirection::MovedTo => (None, Some(anchor)),
+    };
+    JsonHunkMoveProvenance {
+        direction: prov.direction,
+        kind: prov.kind,
+        block_kind: prov.block_kind,
+        moved_from,
+        moved_to,
+        counterpart_path: normalize_display_path(&prov.counterpart_path),
+        counterpart_line_start: prov.counterpart_line_start,
+        counterpart_line_end: prov.counterpart_line_end,
+        local_line_start: prov.local_line_start,
+        local_line_end: prov.local_line_end,
+        symbol_name: prov.symbol_name.as_deref(),
+        similarity: prov.similarity(),
+        edited_lines: prov.edited_lines,
+        edited_local_lines: &prov.edited_local_lines,
+    }
+}
+
 fn append_human_analyzer_metadata(out: &mut String, metadata: &[AnalyzerMetadata]) {
     let _ = writeln!(out, "\nDeep Analyzer Impact ({}):", metadata.len());
     for item in metadata {
@@ -604,6 +705,8 @@ struct CheckJsonReport<'a> {
     budget: &'a ReviewBudget,
     files: Vec<JsonFileAnalysis<'a>>,
     findings: Vec<JsonFinding<'a>>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    moved_blocks: Vec<JsonMovedBlock<'a>>,
     #[serde(skip_serializing_if = "is_empty_slice")]
     analyzer_metadata: &'a [AnalyzerMetadata],
     #[serde(skip_serializing_if = "is_empty_slice")]
@@ -680,6 +783,43 @@ struct JsonHunkAnalysis<'a> {
     max_severity: Option<RuleSeverity>,
     additions: usize,
     deletions: usize,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    move_provenance: Vec<JsonHunkMoveProvenance<'a>>,
+}
+
+#[derive(Debug, Serialize)]
+struct JsonHunkMoveProvenance<'a> {
+    direction: MoveDirection,
+    kind: MoveKind,
+    block_kind: MovedBlockKind,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    moved_from: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    moved_to: Option<String>,
+    counterpart_path: String,
+    counterpart_line_start: u32,
+    counterpart_line_end: u32,
+    local_line_start: u32,
+    local_line_end: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    symbol_name: Option<&'a str>,
+    similarity: f64,
+    edited_lines: usize,
+    #[serde(skip_serializing_if = "is_empty_slice")]
+    edited_local_lines: &'a [u32],
+}
+
+#[derive(Debug, Serialize)]
+struct JsonMovedBlock<'a> {
+    kind: MoveKind,
+    block_kind: MovedBlockKind,
+    is_cross_file: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    symbol_name: Option<&'a str>,
+    moved_from: String,
+    moved_to: String,
+    similarity: f64,
+    edited_lines: usize,
 }
 
 #[derive(Debug, Serialize)]
@@ -765,6 +905,7 @@ mod tests {
             budget: empty_budget(1, 0, 1, 0),
             analyzer_metadata: Vec::new(),
             analyzer_diagnostics: Vec::new(),
+            moved_blocks: Vec::new(),
         };
 
         assert!(!exceeds_threshold(&report, None));

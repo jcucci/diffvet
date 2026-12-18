@@ -202,9 +202,9 @@ struct PartitionedCaptures<'tree> {
     function_defs: Vec<CapturedNode<'tree>>,
 }
 
-struct SymbolNode<'tree> {
-    symbol: EnclosingSymbol,
-    node: Node<'tree>,
+pub(crate) struct SymbolNode<'tree> {
+    pub(crate) symbol: EnclosingSymbol,
+    pub(crate) node: Node<'tree>,
 }
 
 pub(crate) fn analyze_parsed_file(
@@ -377,7 +377,7 @@ fn dedup_captured_nodes(items: &mut Vec<CapturedNode<'_>>) {
     });
 }
 
-fn collect_symbol_nodes<'tree>(
+pub(crate) fn collect_symbol_nodes<'tree>(
     root: Node<'tree>,
     source: &str,
     symbols_query: &Query,
@@ -453,7 +453,7 @@ fn span_contains(outer: TextSpan, inner: TextSpan) -> bool {
     outer.start_byte <= inner.start_byte && inner.end_byte <= outer.end_byte
 }
 
-fn enclosing_scope_names(
+pub(crate) fn enclosing_scope_names(
     target: TextSpan,
     symbol_nodes: &[SymbolNode<'_>],
     include_functions: bool,
@@ -481,7 +481,7 @@ fn enclosing_scope_names(
         .collect()
 }
 
-fn match_symbol_name_for_span(
+pub(crate) fn match_symbol_name_for_span(
     span: TextSpan,
     node: Node<'_>,
     symbol_nodes: &[SymbolNode<'_>],
@@ -1629,7 +1629,7 @@ fn is_silent_default_text(text: &str) -> bool {
     )
 }
 
-fn collapse_whitespace(input: &str) -> String {
+pub(crate) fn collapse_whitespace(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut prev_space = false;
     for ch in input.trim().chars() {
@@ -2275,7 +2275,7 @@ fn has_cfg_test_attribute(mod_node: Node<'_>, source: &str) -> bool {
 // 4. Function complexity metrics (`code.complexity-spike`)
 // ---------------------------------------------------------------------------
 
-fn find_function_body(node: Node<'_>) -> Option<Node<'_>> {
+pub(crate) fn find_function_body(node: Node<'_>) -> Option<Node<'_>> {
     // F# `declaration_expression` / `value_declaration` wrap `function_or_value_defn` (field `body`).
     if matches!(node.kind(), "declaration_expression" | "value_declaration") {
         if let Some(defn) = find_direct_child_by_kind(node, &["function_or_value_defn"]) {
@@ -3070,7 +3070,7 @@ fn node_text<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
     source.get(node.start_byte()..node.end_byte())
 }
 
-fn is_comment_node(node: Node<'_>) -> bool {
+pub(crate) fn is_comment_node(node: Node<'_>) -> bool {
     matches!(
         node.kind(),
         "comment"
@@ -3084,7 +3084,7 @@ fn is_comment_node(node: Node<'_>) -> bool {
     )
 }
 
-fn is_block_node_kind(kind: &str) -> bool {
+pub(crate) fn is_block_node_kind(kind: &str) -> bool {
     matches!(
         kind,
         "block"

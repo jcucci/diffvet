@@ -24,6 +24,7 @@ pub(crate) struct MechanicalClassifier {
     version_bump_globs: GlobSet,
     collapse_paired_lockfiles: bool,
     collapse_comment_only: bool,
+    collapse_moved_code: bool,
 }
 
 /// Precomputed per-file mechanical classification state built once per [`FileDiff`] so
@@ -36,6 +37,7 @@ pub(crate) struct FileMechanicalState {
     /// `after_content_utf8()` is unavailable or the file is not a JSON/TOML version-bump manifest).
     dep_lines_after: Vec<bool>,
     collapse_comment_only: bool,
+    collapse_moved_code: bool,
 }
 
 impl FileMechanicalState {
@@ -46,12 +48,14 @@ impl FileMechanicalState {
     }
 
     /// Classifies an individual `hunk` within the prepared file, checking file-level mechanical
-    /// status, manifest version-bump hunks, and language-agnostic Tree-sitter AST equivalence.
+    /// status, manifest version-bump hunks, language-agnostic Tree-sitter AST equivalence, and
+    /// pure unmodified moved code blocks.
     #[must_use]
     pub(crate) fn classify_hunk(
         &self,
         hunk: &Hunk,
         ast_file: Option<&AstFileDiff>,
+        is_pure_moved_hunk: bool,
     ) -> Option<MechanicalReason> {
         if self.file_level.is_some() {
             return self.file_level;
@@ -66,13 +70,19 @@ impl FileMechanicalState {
         }
 
         match ast_file.and_then(|af| af.hunk_ast_kind(&hunk.id)) {
-            Some(HunkAstKind::FormattingOnly) => Some(MechanicalReason::FormattingOnly),
+            Some(HunkAstKind::FormattingOnly) => return Some(MechanicalReason::FormattingOnly),
             Some(HunkAstKind::CommentOnly) if self.collapse_comment_only => {
-                Some(MechanicalReason::CommentOnly)
+                return Some(MechanicalReason::CommentOnly);
             }
-            Some(HunkAstKind::ImportOnly) => Some(MechanicalReason::ImportOnly),
-            Some(HunkAstKind::CommentOnly | HunkAstKind::SemanticChange) | None => None,
+            Some(HunkAstKind::ImportOnly) => return Some(MechanicalReason::ImportOnly),
+            Some(HunkAstKind::CommentOnly | HunkAstKind::SemanticChange) | None => {}
         }
+
+        if self.collapse_moved_code && is_pure_moved_hunk {
+            return Some(MechanicalReason::MovedCode);
+        }
+
+        None
     }
 }
 
@@ -85,6 +95,7 @@ impl MechanicalClassifier {
             version_bump_globs: GlobSet::compile(&config.version_bump_files),
             collapse_paired_lockfiles: config.collapse_paired_lockfiles,
             collapse_comment_only: config.collapse_comment_only,
+            collapse_moved_code: config.collapse_moved_code,
         }
     }
 
@@ -126,6 +137,7 @@ impl MechanicalClassifier {
             version_bump_format,
             dep_lines_after,
             collapse_comment_only: self.collapse_comment_only,
+            collapse_moved_code: self.collapse_moved_code,
         }
     }
 }

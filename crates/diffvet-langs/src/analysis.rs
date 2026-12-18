@@ -21,6 +21,7 @@ use crate::grouping::{
 use crate::highlight::{
     HighlightSpan, LineHighlightSpan, extract_highlight_line_ranges, extract_highlight_spans,
 };
+use crate::moved::{MoveBlock, MoveFingerprintOptions, extract_move_blocks};
 use crate::queries::{CaptureKind, SymbolKind};
 use crate::support::{LanguageSemantics, LanguageTier};
 
@@ -643,6 +644,52 @@ impl<'a> ParsedFile<'a> {
             preserve_uncovered_blank_lines: after.preserve_uncovered_blank_lines,
         };
         classify_hunks(before_input, after_input, hunks, options)
+    }
+
+    /// Extracts normalized AST move fingerprints for qualifying functions, types, and
+    /// substantial compound statement blocks in this parsed file.
+    ///
+    /// Returns an empty vector for [`LanguageTier::StructuredData`] packs or trees without
+    /// semantic/symbol support.
+    #[must_use]
+    pub fn move_blocks(&self, options: MoveFingerprintOptions) -> Vec<MoveBlock> {
+        if !self.tier.supports_semantic_analysis() {
+            return Vec::new();
+        }
+        extract_move_blocks(
+            self.language_id,
+            self.source,
+            self.tree.root_node(),
+            self.semantic_query,
+            self.symbols_query,
+            self.semantics,
+            options,
+            None,
+        )
+    }
+
+    /// Extracts normalized AST move fingerprints restricted to AST nodes overlapping at least
+    /// one inclusive 1-based `(start_line, end_line)` range in `line_ranges`, avoiding
+    /// tokenization work on untouched regions of large files.
+    #[must_use]
+    pub fn move_blocks_in_ranges(
+        &self,
+        options: MoveFingerprintOptions,
+        line_ranges: &[(u32, u32)],
+    ) -> Vec<MoveBlock> {
+        if !self.tier.supports_semantic_analysis() || line_ranges.is_empty() {
+            return Vec::new();
+        }
+        extract_move_blocks(
+            self.language_id,
+            self.source,
+            self.tree.root_node(),
+            self.semantic_query,
+            self.symbols_query,
+            self.semantics,
+            options,
+            Some(line_ranges),
+        )
     }
 
     /// Runs AST-aware slider boundary refinement, re-indented unchanged-interior collapsing,
