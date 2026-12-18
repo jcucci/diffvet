@@ -6,7 +6,7 @@
 //! 3. Additional surrounding source lines (`±10` lines per step),
 //! 4. Collapses back to the original hunk once the full available surrounding range is visible.
 
-use diffvet_core::{FileDiff, FileStatus, Hunk};
+use diffvet_core::{CompiledLanguageOverrides, FileDiff, FileStatus, Hunk, LanguagesConfig};
 use diffvet_langs::{EnclosingSymbol, LanguageRegistry, SymbolKind};
 
 /// Number of surrounding lines added per manual expansion step when outside/beyond AST scopes.
@@ -71,6 +71,45 @@ pub fn next_hunk_context_expansion(
     anchor_line: Option<u32>,
     current: Option<&HunkContextExpansion>,
 ) -> ContextExpansionOutcome {
+    next_hunk_context_expansion_with_languages(
+        file_diff,
+        hunk_index,
+        anchor_line,
+        current,
+        &LanguagesConfig::default(),
+    )
+}
+
+/// Computes the next progressive context expansion state for `file_diff.hunks[hunk_index]`,
+/// honoring configured `[languages.overrides]` glob mappings and `#!` shebang detection.
+#[must_use]
+pub fn next_hunk_context_expansion_with_languages(
+    file_diff: &FileDiff,
+    hunk_index: usize,
+    anchor_line: Option<u32>,
+    current: Option<&HunkContextExpansion>,
+    languages: &LanguagesConfig,
+) -> ContextExpansionOutcome {
+    let compiled = languages.compile_overrides();
+    next_hunk_context_expansion_with_compiled_overrides(
+        file_diff,
+        hunk_index,
+        anchor_line,
+        current,
+        &compiled,
+    )
+}
+
+/// Computes the next progressive context expansion state for `file_diff.hunks[hunk_index]`,
+/// honoring a precompiled [`CompiledLanguageOverrides`] matcher and `#!` shebang detection.
+#[must_use]
+pub fn next_hunk_context_expansion_with_compiled_overrides(
+    file_diff: &FileDiff,
+    hunk_index: usize,
+    anchor_line: Option<u32>,
+    current: Option<&HunkContextExpansion>,
+    overrides: &CompiledLanguageOverrides,
+) -> ContextExpansionOutcome {
     if file_diff.status == FileStatus::Binary {
         return ContextExpansionOutcome::Unavailable;
     }
@@ -115,7 +154,8 @@ pub fn next_hunk_context_expansion(
         .filter(|&line| line >= 1 && line <= total_lines)
         .unwrap_or_else(|| default_anchor_line(hunk, total_lines, use_before_side));
 
-    let symbol_scopes = collect_expanding_symbol_scopes(file_diff, source, target_line, bounds);
+    let symbol_scopes =
+        collect_expanding_symbol_scopes(file_diff, source, target_line, bounds, overrides);
 
     advance_expansion_stage(
         &source_lines,
@@ -340,13 +380,22 @@ fn collect_expanding_symbol_scopes(
     source: &str,
     target_line: u32,
     bounds: HunkBounds,
+    overrides: &CompiledLanguageOverrides,
 ) -> Vec<CandidateScope> {
     let Ok(registry) = LanguageRegistry::shared_defaults() else {
         return Vec::new();
     };
-    let Ok(symbols) = registry.enclosing_symbols_for_path(&file_diff.path, source, target_line)
-    else {
-        return Vec::new();
+    let symbols = if let Some(lang_id) = overrides.resolve(&file_diff.path) {
+        let Ok(parsed) = registry.parse_with_id_for_path(lang_id, &file_diff.path, source) else {
+            return Vec::new();
+        };
+        parsed.enclosing_symbols(target_line)
+    } else {
+        let Ok(symbols) = registry.enclosing_symbols_for_path(&file_diff.path, source, target_line)
+        else {
+            return Vec::new();
+        };
+        symbols
     };
 
     let mut scopes: Vec<CandidateScope> = Vec::new();

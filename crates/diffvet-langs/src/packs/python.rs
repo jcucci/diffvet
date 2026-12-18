@@ -26,6 +26,10 @@ impl LanguageSupport for PythonLanguage {
         &["py", "pyi"]
     }
 
+    fn shebang_interpreters(&self) -> &'static [&'static str] {
+        &["python", "python3", "python2"]
+    }
+
     fn language(&self) -> Language {
         Language::new(tree_sitter_python::LANGUAGE)
     }

@@ -42,6 +42,8 @@ pub enum Command {
     Checkpoint(CheckpointArgs),
     /// Generate a starter `.diffvet.toml` in the current repository.
     Init(InitArgs),
+    /// List compiled Tree-sitter language packs, glob overrides, and configured deep analyzers.
+    Languages(LanguagesArgs),
 }
 
 /// Arguments for `diffvet review`.
@@ -168,6 +170,23 @@ pub struct InitArgs {
     pub force: bool,
 }
 
+/// Arguments for `diffvet languages`.
+#[derive(Debug, Args, PartialEq, Eq)]
+pub struct LanguagesArgs {
+    /// Output format for the language inventory (`human` or `json`).
+    #[arg(long, value_enum, default_value_t = LanguagesFormat::Human)]
+    pub format: LanguagesFormat,
+}
+
+/// Supported output formats for `diffvet languages`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum LanguagesFormat {
+    /// Human-readable terminal summary.
+    Human,
+    /// Machine-readable JSON output.
+    Json,
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -175,8 +194,8 @@ mod tests {
     use clap::{CommandFactory, Parser, error::ErrorKind};
 
     use super::{
-        CheckArgs, CheckpointAction, CheckpointArgs, Cli, Command, InitArgs, OutputFormat,
-        PromptArgs, ReviewArgs, SeverityThreshold,
+        CheckArgs, CheckpointAction, CheckpointArgs, Cli, Command, InitArgs, LanguagesArgs,
+        LanguagesFormat, OutputFormat, PromptArgs, ReviewArgs, SeverityThreshold,
     };
 
     #[test]
@@ -428,5 +447,23 @@ mod tests {
             init_force.command,
             Some(Command::Init(InitArgs { force: true }))
         );
+
+        let langs_default = Cli::try_parse_from(["diffvet", "languages"]).unwrap();
+        assert_eq!(
+            langs_default.command,
+            Some(Command::Languages(LanguagesArgs {
+                format: LanguagesFormat::Human,
+            }))
+        );
+
+        let langs_json = Cli::try_parse_from(["diffvet", "languages", "--format", "json"]).unwrap();
+        assert_eq!(
+            langs_json.command,
+            Some(Command::Languages(LanguagesArgs {
+                format: LanguagesFormat::Json,
+            }))
+        );
+
+        assert!(Cli::try_parse_from(["diffvet", "languages", "--format", "sarif"]).is_err());
     }
 }

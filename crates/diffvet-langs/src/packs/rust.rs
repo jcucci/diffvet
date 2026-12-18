@@ -26,6 +26,10 @@ impl LanguageSupport for RustLanguage {
         &["rs"]
     }
 
+    fn shebang_interpreters(&self) -> &'static [&'static str] {
+        &["rust-script"]
+    }
+
     fn language(&self) -> Language {
         Language::new(tree_sitter_rust::LANGUAGE)
     }

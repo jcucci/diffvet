@@ -1,0 +1,606 @@
+//! Conformance, `LanguageTier`, and shebang/content-sniffing integration tests for `diffvet-langs`.
+
+#[macro_use]
+mod common;
+
+use diffvet_langs::extract_shebang_interpreter;
+
+#[test]
+fn extracts_shebang_interpreters_across_common_forms() {
+    assert_eq!(
+        extract_shebang_interpreter("#!/usr/bin/python3\nprint('hi')\n"),
+        Some("python3")
+    );
+    assert_eq!(
+        extract_shebang_interpreter("#!/usr/bin/env python3\nprint('hi')\n"),
+        Some("python3")
+    );
+    assert_eq!(
+        extract_shebang_interpreter("#!/usr/bin/env -S python3.12 -u\nprint('hi')\n"),
+        Some("python3.12")
+    );
+    assert_eq!(
+        extract_shebang_interpreter(
+            "#!/usr/bin/env -S NODE_ENV=production node --no-warnings\nconsole.log(1)\n"
+        ),
+        Some("node")
+    );
+    assert_eq!(
+        extract_shebang_interpreter("#!/usr/bin/env -u FOO -C /tmp deno run\n"),
+        Some("deno")
+    );
+    assert_eq!(
+        extract_shebang_interpreter("\u{feff}#! /usr/local/bin/tsx\r\nconst x = 1;\r\n"),
+        Some("tsx")
+    );
+    assert_eq!(
+        extract_shebang_interpreter("#!/c/Python311/python.exe\n"),
+        Some("python.exe")
+    );
+    assert_eq!(
+        extract_shebang_interpreter("#!/usr/bin/env -S \"python3 -u\"\n"),
+        Some("python3")
+    );
+    assert_eq!(
+        extract_shebang_interpreter("#!/usr/bin/env -S 'node --no-warnings'\n"),
+        Some("node")
+    );
+    assert_eq!(
+        extract_shebang_interpreter("#!/usr/bin/env -Spython3 -u\n"),
+        Some("python3")
+    );
+    assert_eq!(
+        extract_shebang_interpreter("#!/usr/bin/env --split-string=\"python3 -u\"\n"),
+        Some("python3")
+    );
+    assert_eq!(
+        extract_shebang_interpreter("#!/usr/bin/env -- python3\n"),
+        Some("python3")
+    );
+
+    // Negative cases
+    assert_eq!(extract_shebang_interpreter(""), None);
+    assert_eq!(extract_shebang_interpreter("# plain comment\n"), None);
+    assert_eq!(extract_shebang_interpreter("#!\n"), None);
+    assert_eq!(extract_shebang_interpreter("#!/usr/bin/env\n"), None);
+    assert_eq!(extract_shebang_interpreter("#!/usr/bin/env -S\n"), None);
+    assert_eq!(extract_shebang_interpreter("#!/\n"), None);
+}
+
+#[cfg(feature = "lang-python")]
+mod python_conformance {
+    use std::path::Path;
+
+    use diffvet_langs::{CaptureKind, HighlightKind, LanguageRegistry};
+
+    use crate::common::ProgrammingPackConformance;
+
+    programming_pack_conformance_test!(
+        python_pack_meets_conformance,
+        ProgrammingPackConformance {
+            id: "python",
+            sample_path: "app/service.py",
+            sample_source: r#"import logging
+
+# Compute total
+class Service:
+    def compute(self, x: int) -> int:
+        try:
+            logging.info("start")
+            return x + 1
+        except Exception:
+            return 0
+
+def test_compute():
+    assert Service().compute(1) == 2
+"#,
+            expected_captures: &[
+                CaptureKind::CatchBlock,
+                CaptureKind::TestFn,
+                CaptureKind::Assertion,
+                CaptureKind::LogCall,
+                CaptureKind::FunctionDef,
+            ],
+            symbol_line: 7,
+            expected_highlights: &[
+                HighlightKind::Comment,
+                HighlightKind::Keyword,
+                HighlightKind::Function,
+                HighlightKind::Type,
+                HighlightKind::String,
+                HighlightKind::Number,
+                HighlightKind::Operator,
+            ],
+            format_before: "def add(a, b):\n    return a + b\n",
+            format_after: "def add(\n    a,\n    b,\n):\n    return a + b\n",
+            semantic_after: "def add(a, b):\n    return a - b\n",
+        }
+    );
+
+    #[test]
+    fn sniffs_extensionless_python_scripts_including_versioned_shebangs() {
+        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let scripts = [
+            "#!/usr/bin/env python3\ndef run():\n    return 1\n",
+            "#!/usr/bin/python3.12\ndef run():\n    return 1\n",
+            "#!/usr/bin/env -S PYTHONUNBUFFERED=1 python -u\ndef run():\n    return 1\n",
+            "#!/c/Python311/python.exe\ndef run():\n    return 1\n",
+        ];
+
+        for src in scripts {
+            let path = Path::new("bin/deploy");
+            let pack = registry
+                .for_path_and_content(path, src)
+                .expect("shebang should match python");
+            assert_eq!(pack.id(), "python");
+
+            let parsed = registry
+                .parse_for_path(path, src)
+                .expect("parse should succeed")
+                .expect("extensionless python script should resolve");
+            assert_eq!(parsed.language_id(), "python");
+            assert!(!parsed.has_syntax_errors());
+            assert!(
+                parsed
+                    .enclosing_function(3)
+                    .is_some_and(|sym| sym.name.as_deref() == Some("run"))
+            );
+            assert!(
+                !parsed.highlight_spans().is_empty(),
+                "expected non-empty syntax highlight spans for shebang script"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "lang-typescript")]
+mod typescript_conformance {
+    use std::path::Path;
+
+    use diffvet_langs::{CaptureKind, HighlightKind, LanguageRegistry};
+
+    use crate::common::ProgrammingPackConformance;
+
+    programming_pack_conformance_test!(
+        typescript_pack_meets_conformance,
+        ProgrammingPackConformance {
+            id: "typescript",
+            sample_path: "src/service.ts",
+            sample_source: r#"// Service logic
+export function compute(x: number): number {
+    try {
+        console.info("start");
+        return x + 1;
+    } catch (err) {
+        return 0;
+    }
+}
+
+test("computes value", () => {
+    expect(compute(1)).toBe(2);
+});
+"#,
+            expected_captures: &[
+                CaptureKind::CatchBlock,
+                CaptureKind::TestFn,
+                CaptureKind::Assertion,
+                CaptureKind::LogCall,
+                CaptureKind::Visibility,
+                CaptureKind::FunctionDef,
+            ],
+            symbol_line: 4,
+            expected_highlights: &[
+                HighlightKind::Comment,
+                HighlightKind::Keyword,
+                HighlightKind::Function,
+                HighlightKind::Type,
+                HighlightKind::String,
+                HighlightKind::Number,
+                HighlightKind::Operator,
+            ],
+            format_before: "export function add(a: number, b: number): number { return a + b; }\n",
+            format_after: "export function add(\n  a: number,\n  b: number,\n): number {\n  return a + b;\n}\n",
+            semantic_after: "export function add(a: number, b: number): number { return a - b; }\n",
+        }
+    );
+
+    #[test]
+    fn sniffs_extensionless_node_and_deno_scripts() {
+        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        for shebang in [
+            "#!/usr/bin/env node",
+            "#!/usr/bin/env -S NODE_ENV=test deno",
+            "#!/usr/bin/env bun",
+            "#!/usr/bin/env tsx",
+        ] {
+            let src = format!("{shebang}\nfunction greet(name) {{\n  return \"hi \" + name;\n}}\n");
+            let path = Path::new("bin/cli-tool");
+            let pack = registry
+                .for_path_and_content(path, &src)
+                .expect("shebang should match typescript pack");
+            assert_eq!(pack.id(), "typescript");
+
+            let parsed = registry
+                .parse_for_path(path, &src)
+                .expect("parse should succeed")
+                .expect("script should resolve");
+            assert_eq!(parsed.language_id(), "typescript");
+            assert!(!parsed.has_syntax_errors());
+            assert!(
+                parsed
+                    .enclosing_function(3)
+                    .is_some_and(|sym| sym.name.as_deref() == Some("greet"))
+            );
+        }
+    }
+}
+
+#[cfg(feature = "lang-rust")]
+mod rust_conformance {
+    use std::path::Path;
+
+    use diffvet_langs::packs::rust::RustLanguage;
+    use diffvet_langs::{
+        CaptureKind, HighlightKind, LangError, LanguageRegistry, LanguageSupport, LanguageTier,
+        QueryPack,
+    };
+
+    use crate::common::{
+        ProgrammingPackConformance, StructuredDataPackConformance,
+        assert_structured_data_pack_conformance,
+    };
+
+    programming_pack_conformance_test!(
+        rust_pack_meets_conformance,
+        ProgrammingPackConformance {
+            id: "rust",
+            sample_path: "src/service.rs",
+            sample_source: r#"// Service logic
+#[allow(dead_code)]
+pub fn compute(x: i32) -> i32 {
+    println!("compute");
+    x + 1
+}
+
+#[test]
+fn tests_compute() {
+    assert_eq!(compute(1), 2);
+}
+"#,
+            expected_captures: &[
+                CaptureKind::TestFn,
+                CaptureKind::Assertion,
+                CaptureKind::LogCall,
+                CaptureKind::Visibility,
+                CaptureKind::FunctionDef,
+                CaptureKind::Suppression,
+            ],
+            symbol_line: 4,
+            expected_highlights: &[
+                HighlightKind::Comment,
+                HighlightKind::Keyword,
+                HighlightKind::Function,
+                HighlightKind::Type,
+                HighlightKind::String,
+                HighlightKind::Number,
+                HighlightKind::Operator,
+            ],
+            format_before: "pub fn add(a: i32, b: i32) -> i32 { a + b }\n",
+            format_after: "pub fn add(\n    a: i32,\n    b: i32,\n) -> i32 {\n    a + b\n}\n",
+            semantic_after: "pub fn add(a: i32, b: i32) -> i32 { a - b }\n",
+        }
+    );
+
+    #[derive(Debug)]
+    struct SyntheticStructuredDataPack {
+        with_symbols: bool,
+    }
+
+    impl LanguageSupport for SyntheticStructuredDataPack {
+        fn id(&self) -> &'static str {
+            if self.with_symbols {
+                "structured-with-symbols"
+            } else {
+                "structured-minimal"
+            }
+        }
+
+        fn display_name(&self) -> &'static str {
+            "Synthetic Structured Data"
+        }
+
+        fn tier(&self) -> LanguageTier {
+            LanguageTier::StructuredData
+        }
+
+        fn extensions(&self) -> &'static [&'static str] {
+            if self.with_symbols {
+                &["sdata"]
+            } else {
+                &["smin"]
+            }
+        }
+
+        fn filenames(&self) -> &'static [&'static str] {
+            if self.with_symbols {
+                &["Structuredfile"]
+            } else {
+                &[]
+            }
+        }
+
+        fn matches_content(&self, first_line: &str, _content: &str) -> bool {
+            !self.with_symbols && first_line.starts_with("// MAGIC_STRUCTURED_DATA")
+        }
+
+        fn language(&self) -> tree_sitter::Language {
+            RustLanguage.language()
+        }
+
+        fn queries(&self) -> QueryPack {
+            let base = QueryPack::structured_data(
+                r#"
+                (line_comment) @comment
+                (string_literal) @string
+                (integer_literal) @number
+                "struct" @keyword
+                (type_identifier) @type
+                "#,
+            );
+            if self.with_symbols {
+                base.with_symbols("(struct_item name: (type_identifier) @symbol.name) @symbol.type")
+            } else {
+                base
+            }
+        }
+    }
+
+    #[test]
+    fn structured_data_packs_compile_without_semantic_queries_and_pass_conformance() {
+        let mut registry = LanguageRegistry::new();
+        registry
+            .register(Box::new(SyntheticStructuredDataPack { with_symbols: true }))
+            .expect("structured-data pack with symbols should register without semantic.scm");
+        registry
+            .register(Box::new(SyntheticStructuredDataPack {
+                with_symbols: false,
+            }))
+            .expect("minimal structured-data pack should register without semantic or symbols");
+
+        let sample = "// Config schema\nstruct AppConfig { port: u16 }\n";
+        let format_before = "struct AppConfig { port: u16 }\n";
+        let format_after = "struct AppConfig {\n    port: u16,\n}\n";
+        let semantic_after = "struct AppConfig { host: u16 }\n";
+
+        assert_structured_data_pack_conformance(
+            &registry,
+            &StructuredDataPackConformance {
+                id: "structured-with-symbols",
+                sample_path: "config/app.sdata",
+                sample_source: sample,
+                expected_highlights: &[
+                    HighlightKind::Comment,
+                    HighlightKind::Keyword,
+                    HighlightKind::Type,
+                ],
+                expected_symbol: Some((2, "AppConfig")),
+                format_before,
+                format_after,
+                semantic_after,
+            },
+        );
+
+        assert_structured_data_pack_conformance(
+            &registry,
+            &StructuredDataPackConformance {
+                id: "structured-minimal",
+                sample_path: "config/app.smin",
+                sample_source: sample,
+                expected_highlights: &[
+                    HighlightKind::Comment,
+                    HighlightKind::Keyword,
+                    HighlightKind::Type,
+                ],
+                expected_symbol: None,
+                format_before,
+                format_after,
+                semantic_after,
+            },
+        );
+
+        // Content-sniffing hook resolves extensionless files without a shebang.
+        let magic_src = "// MAGIC_STRUCTURED_DATA\nstruct Magic { id: u32 }\n";
+        let sniffed = registry
+            .for_path_and_content(Path::new("config/MagicNoExt"), magic_src)
+            .expect("matches_content hook should resolve");
+        assert_eq!(sniffed.id(), "structured-minimal");
+    }
+
+    #[test]
+    fn programming_pack_missing_semantic_or_symbols_query_is_rejected() {
+        #[derive(Debug)]
+        struct MissingSemanticPack;
+
+        impl LanguageSupport for MissingSemanticPack {
+            fn id(&self) -> &'static str {
+                "missing-semantic"
+            }
+
+            fn display_name(&self) -> &'static str {
+                "Missing Semantic"
+            }
+
+            fn extensions(&self) -> &'static [&'static str] {
+                &["msem"]
+            }
+
+            fn language(&self) -> tree_sitter::Language {
+                RustLanguage.language()
+            }
+
+            fn queries(&self) -> QueryPack {
+                QueryPack::empty().with_symbols("")
+            }
+        }
+
+        #[derive(Debug)]
+        struct MissingSymbolsPack;
+
+        impl LanguageSupport for MissingSymbolsPack {
+            fn id(&self) -> &'static str {
+                "missing-symbols"
+            }
+
+            fn display_name(&self) -> &'static str {
+                "Missing Symbols"
+            }
+
+            fn extensions(&self) -> &'static [&'static str] {
+                &["msym"]
+            }
+
+            fn language(&self) -> tree_sitter::Language {
+                RustLanguage.language()
+            }
+
+            fn queries(&self) -> QueryPack {
+                QueryPack::empty().with_semantic("")
+            }
+        }
+
+        let mut registry = LanguageRegistry::new();
+        let semantic_err = registry
+            .register(Box::new(MissingSemanticPack))
+            .unwrap_err();
+        assert!(matches!(
+            semantic_err,
+            LangError::MissingQuery {
+                language_id: "missing-semantic",
+                query_name: "semantic",
+            }
+        ));
+
+        let symbols_err = registry.register(Box::new(MissingSymbolsPack)).unwrap_err();
+        assert!(matches!(
+            symbols_err,
+            LangError::MissingQuery {
+                language_id: "missing-symbols",
+                query_name: "symbols",
+            }
+        ));
+    }
+
+    #[cfg(feature = "lang-python")]
+    #[test]
+    fn extension_match_takes_precedence_over_shebang_sniffing() {
+        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        // A `.rs` file with a python shebang in a comment/header must still resolve to Rust.
+        let src = "#!/usr/bin/env python3\nfn main() {}\n";
+        let pack = registry
+            .for_path_and_content(Path::new("src/main.rs"), src)
+            .expect("path should resolve");
+        assert_eq!(pack.id(), "rust");
+    }
+}
+
+#[cfg(feature = "lang-csharp")]
+mod csharp_conformance {
+    use diffvet_langs::{CaptureKind, HighlightKind};
+
+    use crate::common::ProgrammingPackConformance;
+
+    programming_pack_conformance_test!(
+        csharp_pack_meets_conformance,
+        ProgrammingPackConformance {
+            id: "csharp",
+            sample_path: "src/Service.cs",
+            sample_source: r#"using System;
+// Service logic
+public class Service
+{
+    public int Compute(int x)
+    {
+        try
+        {
+            Console.WriteLine("start");
+            return x + 1;
+        }
+        catch (Exception)
+        {
+            return 0;
+        }
+    }
+}
+"#,
+            expected_captures: &[
+                CaptureKind::CatchBlock,
+                CaptureKind::LogCall,
+                CaptureKind::Visibility,
+                CaptureKind::FunctionDef,
+            ],
+            symbol_line: 9,
+            expected_highlights: &[
+                HighlightKind::Comment,
+                HighlightKind::Keyword,
+                HighlightKind::Function,
+                HighlightKind::Type,
+                HighlightKind::String,
+                HighlightKind::Number,
+                HighlightKind::Operator,
+            ],
+            format_before: "public class C { public int Add(int a, int b) { return a + b; } }\n",
+            format_after: "public class C\n{\n    public int Add(\n        int a,\n        int b)\n    {\n        return a + b;\n    }\n}\n",
+            semantic_after: "public class C { public int Add(int a, int b) { return a - b; } }\n",
+        }
+    );
+}
+
+#[cfg(feature = "lang-go")]
+mod go_conformance {
+    use diffvet_langs::{CaptureKind, HighlightKind};
+
+    use crate::common::ProgrammingPackConformance;
+
+    programming_pack_conformance_test!(
+        go_pack_meets_conformance,
+        ProgrammingPackConformance {
+            id: "go",
+            sample_path: "pkg/service.go",
+            sample_source: r#"package svc
+
+import "fmt"
+
+// Compute adds one.
+func Compute(x int) int {
+	fmt.Println("start")
+	return x + 1
+}
+
+func TestCompute(t *testing.T) {
+	if Compute(1) != 2 {
+		t.Fatalf("unexpected")
+	}
+}
+"#,
+            expected_captures: &[
+                CaptureKind::TestFn,
+                CaptureKind::Assertion,
+                CaptureKind::LogCall,
+                CaptureKind::FunctionDef,
+            ],
+            symbol_line: 7,
+            expected_highlights: &[
+                HighlightKind::Comment,
+                HighlightKind::Keyword,
+                HighlightKind::Function,
+                HighlightKind::Type,
+                HighlightKind::String,
+                HighlightKind::Number,
+                HighlightKind::Operator,
+            ],
+            format_before: "package p\nfunc Add(a int, b int) int { return a + b }\n",
+            format_after: "package p\n\nfunc Add(\n\ta int,\n\tb int,\n) int {\n\treturn a + b\n}\n",
+            semantic_after: "package p\nfunc Add(a int, b int) int { return a - b }\n",
+        }
+    );
+}

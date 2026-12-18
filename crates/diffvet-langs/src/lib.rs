@@ -23,8 +23,10 @@ pub use diff::{HunkAstKind, HunkLineSpan};
 pub use error::{LangError, Result};
 pub use highlight::{HighlightSpan, LineHighlightSpan};
 pub use queries::{CaptureKind, HighlightKind, QueryPack, SymbolKind};
-pub use registry::LanguageRegistry;
-pub use support::{LanguageSemantics, LanguageSupport, VisibilityLevel, VisibilityModel};
+pub use registry::{LanguageRegistry, extract_shebang_interpreter};
+pub use support::{
+    LanguageSemantics, LanguageSupport, LanguageTier, VisibilityLevel, VisibilityModel,
+};
 pub use tree_sitter::Language;
 
 /// Returns the names of built-in language packs enabled at compile time.

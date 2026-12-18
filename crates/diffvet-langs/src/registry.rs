@@ -11,12 +11,12 @@ use crate::analysis::{EnclosingSymbol, ParsedFile};
 use crate::error::{LangError, Result};
 use crate::highlight::HighlightSpan;
 use crate::packs;
-use crate::support::LanguageSupport;
+use crate::support::{LanguageSupport, LanguageTier};
 
 struct CompiledDialect {
     language: Language,
-    semantic_query: Query,
-    symbols_query: Query,
+    semantic_query: Option<Query>,
+    symbols_query: Option<Query>,
     highlights_query: Option<Query>,
 }
 
@@ -44,14 +44,17 @@ impl RegisteredPack {
 
 /// Registry of Tree-sitter [`LanguageSupport`] packs with precompiled `.scm` queries.
 ///
-/// Lookup resolves exact filenames first, then case-insensitive file extensions. Queries are
-/// compiled once at registration time so per-file parsing and analysis stay fast.
+/// Lookup resolves exact filenames first, then case-insensitive file extensions, then
+/// `#!` shebang interpreters, and finally pack-defined [`LanguageSupport::matches_content`]
+/// sniffers. Queries are compiled once at registration time so per-file parsing and analysis
+/// stay fast.
 #[derive(Debug, Default)]
 pub struct LanguageRegistry {
     packs: Vec<RegisteredPack>,
     by_id: HashMap<&'static str, usize>,
     by_extension: HashMap<String, usize>,
     by_filename: HashMap<String, usize>,
+    by_shebang: HashMap<String, usize>,
 }
 
 impl LanguageRegistry {
@@ -93,20 +96,42 @@ impl LanguageRegistry {
     /// every grammar dialect returned by [`LanguageSupport::all_languages`] (plus
     /// [`LanguageSupport::language`] if not already included).
     ///
-    /// If a newly registered pack claims an extension or exact filename already mapped to an
-    /// earlier pack, the later registration takes precedence (last-registered-wins).
+    /// [`LanguageTier::Programming`] packs must provide both `semantic` and `symbols` queries;
+    /// [`LanguageTier::StructuredData`] packs may omit `semantic` (and optionally `symbols`)
+    /// without boilerplate empty queries.
+    ///
+    /// If a newly registered pack claims an extension, exact filename, or shebang interpreter
+    /// already mapped to an earlier pack, the later registration takes precedence
+    /// (last-registered-wins).
     ///
     /// # Errors
     ///
     /// Returns [`LangError::DuplicateLanguageId`] if a pack with the same [`LanguageSupport::id`]
-    /// is already registered, or [`LangError::QueryCompile`] if any `.scm` query is invalid.
+    /// is already registered, [`LangError::MissingQuery`] if a [`LanguageTier::Programming`] pack
+    /// omits a required query, or [`LangError::QueryCompile`] if any `.scm` query is invalid.
     pub fn register(&mut self, support: Box<dyn LanguageSupport>) -> Result<()> {
         let id = support.id();
         if self.by_id.contains_key(id) {
             return Err(LangError::DuplicateLanguageId { id });
         }
 
+        let tier = support.tier();
         let query_pack = support.queries();
+        if tier == LanguageTier::Programming {
+            if query_pack.semantic.is_none() {
+                return Err(LangError::MissingQuery {
+                    language_id: id,
+                    query_name: "semantic",
+                });
+            }
+            if query_pack.symbols.is_none() {
+                return Err(LangError::MissingQuery {
+                    language_id: id,
+                    query_name: "symbols",
+                });
+            }
+        }
+
         let primary_language = support.language();
         let mut languages = Vec::new();
         for language in support.all_languages() {
@@ -120,32 +145,12 @@ impl LanguageRegistry {
 
         let mut dialects = Vec::with_capacity(languages.len());
         for language in languages {
-            let semantic_query = Query::new(&language, query_pack.semantic).map_err(|err| {
-                LangError::QueryCompile {
-                    language_id: id,
-                    query_name: "semantic",
-                    message: err.to_string(),
-                }
-            })?;
-            let symbols_query = Query::new(&language, query_pack.symbols).map_err(|err| {
-                LangError::QueryCompile {
-                    language_id: id,
-                    query_name: "symbols",
-                    message: err.to_string(),
-                }
-            })?;
-            let highlights_query = match query_pack.highlights {
-                Some(src) => {
-                    Some(
-                        Query::new(&language, src).map_err(|err| LangError::QueryCompile {
-                            language_id: id,
-                            query_name: "highlights",
-                            message: err.to_string(),
-                        })?,
-                    )
-                }
-                None => None,
-            };
+            let semantic_query =
+                compile_optional_query(&language, id, "semantic", query_pack.semantic)?;
+            let symbols_query =
+                compile_optional_query(&language, id, "symbols", query_pack.symbols)?;
+            let highlights_query =
+                compile_optional_query(&language, id, "highlights", query_pack.highlights)?;
 
             dialects.push(CompiledDialect {
                 language,
@@ -171,6 +176,13 @@ impl LanguageRegistry {
             }
         }
 
+        for interpreter in support.shebang_interpreters() {
+            let normalized = normalize_interpreter(interpreter);
+            if !normalized.is_empty() {
+                self.by_shebang.insert(normalized, index);
+            }
+        }
+
         self.packs.push(RegisteredPack { support, dialects });
         Ok(())
     }
@@ -193,6 +205,11 @@ impl LanguageRegistry {
         self.packs.iter().map(|pack| pack.support.id()).collect()
     }
 
+    /// Iterates over all registered [`LanguageSupport`] packs in registration order.
+    pub fn packs(&self) -> impl Iterator<Item = &dyn LanguageSupport> {
+        self.packs.iter().map(|pack| pack.support.as_ref())
+    }
+
     /// Looks up a registered language pack by its canonical identifier (e.g., `"rust"`).
     #[must_use]
     pub fn get(&self, id: &str) -> Option<&dyn LanguageSupport> {
@@ -212,7 +229,7 @@ impl LanguageRegistry {
             .map(|pack| pack.support.as_ref())
     }
 
-    /// Looks up a registered language pack for a file path.
+    /// Looks up a registered language pack for a file path without inspecting file contents.
     ///
     /// Exact filename matches take precedence over file extension matches.
     #[must_use]
@@ -221,9 +238,26 @@ impl LanguageRegistry {
             .map(|pack| pack.support.as_ref())
     }
 
-    /// Parses `source` using the language pack matching `path`.
+    /// Looks up a registered language pack from a `#!` shebang line or content-sniffing hook.
+    #[must_use]
+    pub fn for_shebang(&self, source: &str) -> Option<&dyn LanguageSupport> {
+        self.resolve_pack_for_content(source)
+            .map(|pack| pack.support.as_ref())
+    }
+
+    /// Looks up a registered language pack using `path` first (exact filename, then extension),
+    /// falling back to `#!` shebang interpreter detection and [`LanguageSupport::matches_content`]
+    /// hooks on `source`.
+    #[must_use]
+    pub fn for_path_and_content(&self, path: &Path, source: &str) -> Option<&dyn LanguageSupport> {
+        self.resolve_pack_for_path_and_content(path, source)
+            .map(|pack| pack.support.as_ref())
+    }
+
+    /// Parses `source` using the language pack matching `path` (or `source` shebang/content
+    /// sniffing when `path` has no matching filename or extension).
     ///
-    /// Returns `Ok(None)` when no registered language pack matches `path`.
+    /// Returns `Ok(None)` when no registered language pack matches `path` or `source`.
     ///
     /// # Errors
     ///
@@ -234,7 +268,7 @@ impl LanguageRegistry {
         path: &Path,
         source: &'a str,
     ) -> Result<Option<ParsedFile<'a>>> {
-        let Some(pack) = self.resolve_pack_for_path(path) else {
+        let Some(pack) = self.resolve_pack_for_path_and_content(path, source) else {
             return Ok(None);
         };
 
@@ -265,6 +299,33 @@ impl LanguageRegistry {
         };
 
         let target_language = pack.support.language();
+        parse_with_pack(pack, &target_language, source)
+    }
+
+    /// Parses `source` using the language pack with canonical identifier `language_id`,
+    /// allowing multi-dialect packs to select the appropriate grammar via `path`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`LangError::UnsupportedLanguage`] if `language_id` is not registered, or
+    /// [`LangError::GrammarLoad`] / [`LangError::ParseFailed`] on parser failure.
+    pub fn parse_with_id_for_path<'a>(
+        &'a self,
+        language_id: &str,
+        path: &Path,
+        source: &'a str,
+    ) -> Result<ParsedFile<'a>> {
+        let Some(pack) = self
+            .by_id
+            .get(language_id)
+            .and_then(|&idx| self.packs.get(idx))
+        else {
+            return Err(LangError::UnsupportedLanguage {
+                identifier: language_id.to_owned(),
+            });
+        };
+
+        let target_language = pack.support.language_for_path(path);
         parse_with_pack(pack, &target_language, source)
     }
 
@@ -352,6 +413,196 @@ impl LanguageRegistry {
             .get(&normalized)
             .and_then(|&idx| self.packs.get(idx))
     }
+
+    fn resolve_pack_for_path_and_content(
+        &self,
+        path: &Path,
+        source: &str,
+    ) -> Option<&RegisteredPack> {
+        self.resolve_pack_for_path(path)
+            .or_else(|| self.resolve_pack_for_content(source))
+    }
+
+    fn resolve_pack_for_content(&self, source: &str) -> Option<&RegisteredPack> {
+        if let Some(interpreter) = extract_shebang_interpreter(source) {
+            if let Some(pack) = self.lookup_shebang_interpreter(interpreter) {
+                return Some(pack);
+            }
+        }
+
+        let first_line = first_line_without_bom(source);
+        if first_line.is_empty() && source.is_empty() {
+            return None;
+        }
+
+        // Last-registered-wins precedence, matching extensions, filenames, and shebangs.
+        self.packs
+            .iter()
+            .rev()
+            .find(|pack| pack.support.matches_content(first_line, source))
+    }
+
+    fn lookup_shebang_interpreter(&self, raw_interpreter: &str) -> Option<&RegisteredPack> {
+        let lower = normalize_interpreter(raw_interpreter);
+        if lower.is_empty() {
+            return None;
+        }
+
+        if let Some(&idx) = self.by_shebang.get(&lower) {
+            return self.packs.get(idx);
+        }
+
+        let without_exe = lower.strip_suffix(".exe").unwrap_or(&lower);
+        if without_exe != lower {
+            if let Some(&idx) = self.by_shebang.get(without_exe) {
+                return self.packs.get(idx);
+            }
+        }
+
+        // Handle versioned interpreters such as `python3.12` -> `python3` -> `python`.
+        let mut candidate = without_exe;
+        while let Some((prefix, suffix)) = candidate.rsplit_once('.') {
+            if !prefix.is_empty()
+                && !suffix.is_empty()
+                && suffix.bytes().all(|b| b.is_ascii_digit())
+            {
+                if let Some(&idx) = self.by_shebang.get(prefix) {
+                    return self.packs.get(idx);
+                }
+                candidate = prefix;
+            } else {
+                break;
+            }
+        }
+
+        let trimmed_digits = candidate.trim_end_matches(|c: char| c.is_ascii_digit());
+        if !trimmed_digits.is_empty() && trimmed_digits != candidate {
+            if let Some(&idx) = self.by_shebang.get(trimmed_digits) {
+                return self.packs.get(idx);
+            }
+        }
+
+        None
+    }
+}
+
+/// Extracts the interpreter basename from a leading `#!` shebang line, if present.
+///
+/// Handles direct paths (`#!/usr/bin/python3`), `env` trampolines with flags or environment
+/// assignments (`#!/usr/bin/env python3`, `#!/usr/bin/env -S NODE_ENV=prod node`), and quoted or
+/// attached `-S` / `--split-string` arguments (`#!/usr/bin/env -S "python3 -u"`,
+/// `#!/usr/bin/env -Spython3`).
+#[must_use]
+pub fn extract_shebang_interpreter(source: &str) -> Option<&str> {
+    let first_line = first_line_without_bom(source);
+    let rest = first_line.strip_prefix("#!")?.trim_start();
+    if rest.is_empty() {
+        return None;
+    }
+
+    let mut tokens = rest.split_ascii_whitespace();
+    let first_token = tokens.next()?;
+    let basename = path_basename(first_token);
+    if basename.is_empty() {
+        return None;
+    }
+
+    if basename.eq_ignore_ascii_case("env") {
+        return extract_env_target(tokens);
+    }
+
+    Some(basename)
+}
+
+fn extract_env_target<'a>(tokens: impl Iterator<Item = &'a str>) -> Option<&'a str> {
+    let mut skip_next = false;
+    let mut end_of_flags = false;
+
+    for token in tokens {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+
+        if !end_of_flags {
+            if token == "--" {
+                end_of_flags = true;
+                continue;
+            }
+            if let Some(attached) = extract_split_string_inline_token(token) {
+                let candidate = strip_shebang_quotes(attached);
+                if !candidate.is_empty() && !candidate.contains('=') && !candidate.starts_with('-')
+                {
+                    let target = path_basename(candidate);
+                    return (!target.is_empty()).then_some(target);
+                }
+                continue;
+            }
+            if token.starts_with('-') {
+                // Flags that consume the following argument as a value rather than the command.
+                if matches!(token, "-u" | "-C" | "--unset" | "--chdir") {
+                    skip_next = true;
+                }
+                continue;
+            }
+        }
+
+        let unquoted = strip_shebang_quotes(token);
+        if unquoted.is_empty() || unquoted.contains('=') {
+            continue;
+        }
+        let target = path_basename(unquoted);
+        return (!target.is_empty()).then_some(target);
+    }
+
+    None
+}
+
+fn extract_split_string_inline_token(token: &str) -> Option<&str> {
+    if let Some(rest) = token.strip_prefix("--split-string=") {
+        return Some(rest);
+    }
+    // Handle `-Spython3` or `-S"python3` (attached `-S` value without whitespace).
+    if let Some(rest) = token.strip_prefix("-S") {
+        if !rest.is_empty() {
+            return Some(rest);
+        }
+    }
+    None
+}
+
+fn strip_shebang_quotes(token: &str) -> &str {
+    token.trim_matches(['"', '\''])
+}
+
+fn first_line_without_bom(source: &str) -> &str {
+    let trimmed_bom = source.strip_prefix('\u{feff}').unwrap_or(source);
+    let line = trimmed_bom
+        .split_once('\n')
+        .map_or(trimmed_bom, |(first, _)| first);
+    line.strip_suffix('\r').unwrap_or(line)
+}
+
+fn path_basename(token: &str) -> &str {
+    token.rsplit(['/', '\\']).next().unwrap_or(token)
+}
+
+fn compile_optional_query(
+    language: &Language,
+    language_id: &'static str,
+    query_name: &'static str,
+    source: Option<&'static str>,
+) -> Result<Option<Query>> {
+    match source {
+        Some(src) => Query::new(language, src)
+            .map(Some)
+            .map_err(|err| LangError::QueryCompile {
+                language_id,
+                query_name,
+                message: err.to_string(),
+            }),
+        None => Ok(None),
+    }
 }
 
 fn parse_with_pack<'a>(
@@ -382,10 +633,11 @@ fn parse_with_pack<'a>(
 
     Ok(ParsedFile::new(
         language_id,
+        pack.support.tier(),
         source,
         tree,
-        &dialect.semantic_query,
-        &dialect.symbols_query,
+        dialect.semantic_query.as_ref(),
+        dialect.symbols_query.as_ref(),
         dialect.highlights_query.as_ref(),
         pack.support.semantics(),
     ))
@@ -393,4 +645,8 @@ fn parse_with_pack<'a>(
 
 fn normalize_extension(ext: &str) -> String {
     ext.trim().trim_start_matches('.').to_ascii_lowercase()
+}
+
+fn normalize_interpreter(interpreter: &str) -> String {
+    path_basename(interpreter.trim()).to_ascii_lowercase()
 }

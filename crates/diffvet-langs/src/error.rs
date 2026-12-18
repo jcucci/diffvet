@@ -37,6 +37,15 @@ pub enum LangError {
         message: String,
     },
 
+    /// A [`crate::LanguageTier::Programming`] pack omitted a required `.scm` query.
+    #[error("programming language pack `{language_id}` is missing required `{query_name}` query")]
+    MissingQuery {
+        /// Identifier of the language pack missing the query.
+        language_id: &'static str,
+        /// Logical name of the missing query (e.g., `"semantic"`, `"symbols"`).
+        query_name: &'static str,
+    },
+
     /// No registered language pack matched the requested identifier.
     #[error("unsupported language `{identifier}`")]
     UnsupportedLanguage {

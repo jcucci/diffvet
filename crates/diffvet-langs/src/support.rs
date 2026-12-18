@@ -6,6 +6,42 @@ use std::path::Path;
 
 use crate::queries::QueryPack;
 
+/// Capability tier for a registered Tree-sitter language pack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum LanguageTier {
+    /// Full programming-language pack supplying `semantic.scm`, `symbols.scm`,
+    /// `highlights.scm`, and [`LanguageSemantics`] for Tier 2 AST smell rules,
+    /// enclosing-symbol context expansion, AST diff classification, and syntax highlighting.
+    Programming,
+    /// Lightweight structured-data or configuration format pack (such as JSON, YAML, TOML,
+    /// SQL, or Dockerfile) supplying `highlights.scm`, optional `symbols.scm`, and AST
+    /// formatting-only equivalence without requiring semantic smell queries.
+    StructuredData,
+}
+
+impl LanguageTier {
+    /// Human-readable lowercase identifier for this language tier.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Programming => "programming",
+            Self::StructuredData => "structured-data",
+        }
+    }
+
+    /// Returns `true` when packs in this tier participate in Tier 2 semantic smell extraction.
+    #[must_use]
+    pub const fn supports_semantic_analysis(self) -> bool {
+        matches!(self, Self::Programming)
+    }
+}
+
+impl fmt::Display for LanguageTier {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Language-agnostic symbol visibility tier, ordered from narrowest to widest.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum VisibilityLevel {
@@ -83,6 +119,24 @@ pub struct LanguageSemantics {
     pub has_cfg_test_modules: bool,
 }
 
+impl LanguageSemantics {
+    /// Minimal semantics metadata for [`LanguageTier::StructuredData`] packs with no
+    /// programming-language import, catch, or visibility conventions.
+    #[must_use]
+    pub const fn structured_data() -> Self {
+        Self {
+            visibility_model: VisibilityModel::ModifierBased {
+                default_top_level: VisibilityLevel::Private,
+                default_member: VisibilityLevel::Private,
+            },
+            broad_catch_types: &[],
+            noop_statement_kinds: &[],
+            import_node_kinds: &[],
+            has_cfg_test_modules: false,
+        }
+    }
+}
+
 impl Default for LanguageSemantics {
     fn default() -> Self {
         Self {
@@ -118,6 +172,14 @@ pub trait LanguageSupport: fmt::Debug + Send + Sync {
     /// Human-readable display name (e.g., `"C#"`, `"TypeScript / JavaScript"`).
     fn display_name(&self) -> &'static str;
 
+    /// Capability tier for this language pack.
+    ///
+    /// Defaults to [`LanguageTier::Programming`]. Lightweight data/config packs override this
+    /// to return [`LanguageTier::StructuredData`].
+    fn tier(&self) -> LanguageTier {
+        LanguageTier::Programming
+    }
+
     /// File extensions handled by this pack, lowercase and without leading dots
     /// (e.g., `&["rs"]` or `&["ts", "tsx", "js", "jsx"]`).
     fn extensions(&self) -> &'static [&'static str];
@@ -127,6 +189,25 @@ pub trait LanguageSupport: fmt::Debug + Send + Sync {
     /// Exact filename matches take precedence over extension matches. Defaults to empty.
     fn filenames(&self) -> &'static [&'static str] {
         &[]
+    }
+
+    /// Lowercase `#!` shebang interpreter names handled by this pack (e.g.,
+    /// `&["python", "python3"]` or `&["node", "deno", "bun"]`).
+    ///
+    /// Inspected when neither exact filename nor file extension matches a registered pack,
+    /// allowing extensionless scripts (such as `#!/usr/bin/env python3`) to resolve cleanly.
+    /// Defaults to empty.
+    fn shebang_interpreters(&self) -> &'static [&'static str] {
+        &[]
+    }
+
+    /// Optional first-line / content-sniffing hook inspected when neither exact filename,
+    /// file extension, nor [`Self::shebang_interpreters`] matches.
+    ///
+    /// Useful for formats detected by leading prologues or modelines (such as `<?xml`,
+    /// `<!DOCTYPE html>`, or custom headers). Defaults to `false`.
+    fn matches_content(&self, _first_line: &str, _content: &str) -> bool {
+        false
     }
 
     /// Primary Tree-sitter grammar for this language pack.
@@ -154,8 +235,12 @@ pub trait LanguageSupport: fmt::Debug + Send + Sync {
 
     /// Returns declarative AST semantics metadata for Tier 2 analysis.
     ///
-    /// Defaults to [`LanguageSemantics::default()`].
+    /// Defaults to [`LanguageSemantics::default()`] for [`LanguageTier::Programming`] packs
+    /// and [`LanguageSemantics::structured_data()`] for [`LanguageTier::StructuredData`] packs.
     fn semantics(&self) -> LanguageSemantics {
-        LanguageSemantics::default()
+        match self.tier() {
+            LanguageTier::Programming => LanguageSemantics::default(),
+            LanguageTier::StructuredData => LanguageSemantics::structured_data(),
+        }
     }
 }
