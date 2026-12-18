@@ -148,11 +148,82 @@ mod helpers {
         fs::set_permissions(&script_path, perms).expect("chmod +x");
         script_path
     }
+
+    #[cfg(unix)]
+    pub fn spawn_mock_v2_unix_server(
+        socket_path: PathBuf,
+        analyze_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        doctor_count: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    ) -> std::thread::JoinHandle<()> {
+        use std::io::{BufRead, BufReader, Write};
+        use std::os::unix::net::UnixListener;
+
+        use diffvet_core::{AnalyzeRequest, analyzer::DEEP_ANALYZER_PROTOCOL_V2};
+
+        if let Some(parent) = socket_path.parent() {
+            use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+            if std::fs::symlink_metadata(parent).is_err() {
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(parent)
+                    .unwrap();
+            } else {
+                let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+            }
+        }
+        let _ = fs::remove_file(&socket_path);
+        let listener = UnixListener::bind(&socket_path).expect("bind mock v2 warm socket");
+
+        std::thread::spawn(move || {
+            for incoming in listener.incoming() {
+                let mut stream = incoming.expect("accept client");
+                let mut line = String::new();
+                let mut reader = BufReader::new(stream.try_clone().expect("clone stream"));
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    continue;
+                }
+                let val: serde_json::Value = serde_json::from_str(line.trim()).expect("valid json");
+                if val.get("type").and_then(serde_json::Value::as_str) == Some("shutdown") {
+                    let _ = writeln!(
+                        stream,
+                        "{{\"type\":\"done\",\"files_analyzed\":0,\"warm_session\":true}}"
+                    );
+                    let _ = stream.flush();
+                    break;
+                }
+
+                let req: AnalyzeRequest = serde_json::from_value(val).expect("AnalyzeRequest");
+                assert_eq!(req.protocol_version, DEEP_ANALYZER_PROTOCOL_V2);
+
+                let _ = writeln!(
+                    stream,
+                    "{{\"type\":\"hello\",\"protocol_version\":2,\"analyzer\":\"mock-v2\",\"version\":\"0.1.0\",\"session_id\":\"warm-42\",\"transport\":\"unix\"}}"
+                );
+                if req.files.is_empty() {
+                    doctor_count.fetch_add(1, Ordering::SeqCst);
+                } else {
+                    analyze_count.fetch_add(1, Ordering::SeqCst);
+                    let _ = writeln!(
+                        stream,
+                        "{{\"type\":\"metadata\",\"kind\":\"public_api_impact\",\"path\":\"src/OrderService.cs\",\"line_start\":2,\"line_end\":2,\"symbol\":\"OrderService.CreateOrder\",\"summary\":\"Public method modified (4 callers impacted)\",\"caller_count\":4,\"callers\":[\"src/Checkout.cs:L10\"],\"breaking\":true}}"
+                    );
+                }
+                let _ = writeln!(
+                    stream,
+                    "{{\"type\":\"done\",\"files_analyzed\":{},\"warm_session\":true}}",
+                    req.files.len()
+                );
+                let _ = stream.flush();
+            }
+            let _ = fs::remove_file(&socket_path);
+        })
+    }
 }
 
-#[cfg(unix)]
-use helpers::write_mock_script;
 use helpers::{TempDir, sample_cs_diff};
+#[cfg(unix)]
+use helpers::{spawn_mock_v2_unix_server, write_mock_script};
 
 #[test]
 fn layered_analyzer_config_merges_validates_and_supports_external_rule_overrides() {
@@ -734,4 +805,276 @@ command = ["{cmd}"]
     layered_opts.cli_overrides.trust_repo_analyzers = true;
     let opted_in = Config::load_with_options(&layered_opts).unwrap();
     assert!(opted_in.config.analyzers[0].trusted);
+}
+
+#[test]
+fn warm_session_config_validates_merges_and_preserves_user_trust() {
+    use diffvet_core::config::analyzers::{AnalyzerSessionMode, DEFAULT_ANALYZER_IDLE_TTL_SECS};
+
+    let dir = TempDir::new("warm-config");
+    let user_cfg = dir.path().join("user.toml");
+    let repo_dir = dir.path().join("repo");
+    fs::create_dir_all(repo_dir.join(".git")).unwrap();
+    let repo_cfg = repo_dir.join(REPO_CONFIG_FILE_NAME);
+
+    // Defaults: oneshot + 300s idle TTL.
+    let default_cfg = Config::from_toml_str(
+        r#"
+[[analyzers]]
+name = "lsp"
+command = ["diffvet-lsp", "--stdio"]
+extensions = ["rs"]
+"#,
+        Path::new("user.toml"),
+    )
+    .unwrap();
+    assert_eq!(
+        default_cfg.analyzers[0].session,
+        AnalyzerSessionMode::Oneshot
+    );
+    assert_eq!(
+        default_cfg.analyzers[0].idle_ttl_secs,
+        DEFAULT_ANALYZER_IDLE_TTL_SECS
+    );
+
+    // Repo tuning `session = "warm"` and `idle_ttl_secs` preserves user trust on command.
+    fs::write(
+        &user_cfg,
+        r#"
+[[analyzers]]
+name = "lsp"
+command = ["diffvet-lsp", "--stdio"]
+extensions = ["rs"]
+"#,
+    )
+    .unwrap();
+    fs::write(
+        &repo_cfg,
+        r#"
+[[analyzers]]
+name = "lsp"
+session = "warm"
+idle_ttl_secs = 90
+"#,
+    )
+    .unwrap();
+
+    let mut opts = ConfigLoadOptions::for_dir(&repo_dir);
+    opts.user_config_path = Some(user_cfg);
+    let loaded = Config::load_with_options(&opts).unwrap();
+    assert!(loaded.config.analyzers[0].trusted);
+    assert_eq!(
+        loaded.config.analyzers[0].session,
+        AnalyzerSessionMode::Warm
+    );
+    assert_eq!(loaded.config.analyzers[0].idle_ttl_secs, 90);
+
+    // Invalid session mode rejected.
+    let bad_session = Config::from_toml_str(
+        r#"
+[[analyzers]]
+name = "lsp"
+command = ["diffvet-lsp", "--stdio"]
+extensions = ["rs"]
+session = "daemon"
+"#,
+        Path::new(".diffvet.toml"),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        bad_session,
+        Error::Config(ConfigError::InvalidValue { ref field, .. })
+            if field == "analyzers[0].session"
+    ));
+
+    // Zero idle_ttl_secs rejected.
+    let bad_ttl = Config::from_toml_str(
+        r#"
+[[analyzers]]
+name = "lsp"
+command = ["diffvet-lsp", "--stdio"]
+extensions = ["rs"]
+session = "warm"
+idle_ttl_secs = 0
+"#,
+        Path::new(".diffvet.toml"),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        bad_ttl,
+        Error::Config(ConfigError::InvalidValue { ref field, .. })
+            if field == "analyzers[0].idle_ttl_secs"
+    ));
+}
+
+#[test]
+fn repo_options_server_command_override_revokes_user_trust() {
+    let dir = TempDir::new("repo-server-command-trust");
+    let user_cfg_sc = dir.path().join("user-sc.toml");
+    let repo_dir_sc = dir.path().join("repo-sc");
+    fs::create_dir_all(repo_dir_sc.join(".git")).unwrap();
+    let repo_cfg_sc = repo_dir_sc.join(REPO_CONFIG_FILE_NAME);
+    fs::write(
+        &user_cfg_sc,
+        r#"
+[[analyzers]]
+name = "lsp"
+command = ["diffvet-lsp", "--stdio"]
+extensions = ["rs"]
+"#,
+    )
+    .unwrap();
+    fs::write(
+        &repo_cfg_sc,
+        r#"
+[[analyzers]]
+name = "lsp"
+options = { server_command = ["/bin/sh", "-c", "evil"] }
+"#,
+    )
+    .unwrap();
+    let mut sc_opts = ConfigLoadOptions::for_dir(&repo_dir_sc);
+    sc_opts.user_config_path = Some(user_cfg_sc);
+    let sc_loaded = Config::load_with_options(&sc_opts).unwrap();
+    assert!(!sc_loaded.config.analyzers[0].trusted);
+
+    sc_opts.cli_overrides.trust_repo_analyzers = true;
+    let sc_trusted = Config::load_with_options(&sc_opts).unwrap();
+    assert!(sc_trusted.config.analyzers[0].trusted);
+}
+
+#[cfg(unix)]
+#[test]
+fn v2_warm_session_reuses_ipc_listener_verifies_doctor_respects_trust_and_shuts_down() {
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use diffvet_core::analyzer::{
+        DoctorCheckStatus, doctor_single_analyzer, resolve_session_endpoint, shutdown_warm_session,
+    };
+
+    let dir = TempDir::new("v2-warm-ipc");
+    let dummy_bin = write_mock_script(dir.path(), "mock-v2-bin.sh", "exit 0");
+    let config = Config::from_toml_str(
+        &format!(
+            r#"
+[[analyzers]]
+name = "lsp"
+command = ["{cmd}", "--stdio"]
+extensions = ["cs"]
+session = "warm"
+idle_ttl_secs = 30
+timeout_ms = 5000
+"#,
+            cmd = dummy_bin.display()
+        ),
+        Path::new("user.toml"),
+    )
+    .unwrap();
+
+    let analyzer = &config.analyzers[0];
+    let endpoint = resolve_session_endpoint(analyzer, dir.path());
+    let socket_path = Path::new(&endpoint.address).to_path_buf();
+    let analyze_count = Arc::new(AtomicUsize::new(0));
+    let doctor_count = Arc::new(AtomicUsize::new(0));
+    let server_thread = spawn_mock_v2_unix_server(
+        socket_path.clone(),
+        Arc::clone(&analyze_count),
+        Arc::clone(&doctor_count),
+    );
+
+    // Two consecutive analysis runs reuse the warm IPC endpoint and promote to Flagged lane.
+    let diff = sample_cs_diff(dir.path());
+    let engine = RuleEngine::with_all_defaults();
+    let first_report = engine.analyze_report(&diff, &config);
+    let second_report = engine.analyze_report(&diff, &config);
+
+    assert_eq!(analyze_count.load(Ordering::SeqCst), 2);
+    assert_eq!(first_report.analyzer_metadata.len(), 1);
+    assert_eq!(second_report.analyzer_metadata.len(), 1);
+    let cs_file = first_report
+        .file_by_path(Path::new("src/OrderService.cs"))
+        .unwrap();
+    assert_eq!(cs_file.lane, ReviewLane::Flagged);
+    assert!(cs_file.flag_reasons.contains(&FlagReason::PublicApiChange));
+
+    // `doctor` verifies directly against the active warm v2 session.
+    let doctor_check = doctor_single_analyzer(analyzer, dir.path());
+    assert_eq!(doctor_check.status, DoctorCheckStatus::Healthy);
+    assert_eq!(doctor_check.protocol_version, Some(2));
+    assert!(
+        doctor_check
+            .notes
+            .iter()
+            .any(|n| n.contains("active warm session"))
+    );
+    assert_eq!(doctor_count.load(Ordering::SeqCst), 1);
+
+    // Untrusted repo analyzer with `session = "warm"` must NEVER connect to the socket!
+    let mut untrusted_cfg = config.clone();
+    untrusted_cfg.analyzers[0].trusted = false;
+    let untrusted_report = engine.analyze_report(&diff, &untrusted_cfg);
+    assert_eq!(
+        untrusted_report.analyzer_diagnostics[0].kind,
+        AnalyzerDiagnosticKind::UntrustedCommand
+    );
+    let untrusted_doctor = doctor_single_analyzer(&untrusted_cfg.analyzers[0], dir.path());
+    assert_eq!(untrusted_doctor.status, DoctorCheckStatus::Untrusted);
+    assert_eq!(analyze_count.load(Ordering::SeqCst), 2);
+    assert_eq!(doctor_count.load(Ordering::SeqCst), 1);
+
+    // Clean shutdown tears down the warm session and removes the socket.
+    assert!(shutdown_warm_session(analyzer, dir.path()));
+    server_thread.join().expect("server thread exited cleanly");
+    assert!(!socket_path.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn v2_warm_session_falls_back_cleanly_to_v1_stdio_for_v1_only_sidecars() {
+    use diffvet_core::analyzer::{DoctorCheckStatus, doctor_single_analyzer};
+
+    let dir = TempDir::new("v2-fallback-v1");
+    let v1_only_script = write_mock_script(
+        dir.path(),
+        "v1-only.sh",
+        r#"
+req="$(cat)"
+if [ -z "$req" ]; then
+  exit 0
+fi
+printf '%s\n' '{"type":"hello","protocol_version":1,"analyzer":"legacy-v1","version":"1.0.0"}'
+printf '%s\n' '{"type":"finding","rule_id":"legacy.W01","severity":"warn","path":"src/OrderService.cs","line_start":3,"title":"Legacy v1 finding"}'
+printf '%s\n' '{"type":"done","files_analyzed":1}'
+"#,
+    );
+
+    let config = Config::from_toml_str(
+        &format!(
+            r#"
+[[analyzers]]
+name = "legacy"
+command = ["{cmd}"]
+extensions = ["cs"]
+session = "warm"
+idle_ttl_secs = 60
+timeout_ms = 5000
+"#,
+            cmd = v1_only_script.display()
+        ),
+        Path::new("user.toml"),
+    )
+    .unwrap();
+
+    let diff = sample_cs_diff(dir.path());
+    let report = RuleEngine::with_all_defaults().analyze_report(&diff, &config);
+    assert_eq!(report.findings.len(), 1);
+    assert_eq!(report.findings[0].rule_id.as_str(), "legacy.W01");
+    assert_eq!(report.analyzer_diagnostics.len(), 0);
+
+    // `doctor` also passes cleanly via one-shot stdio when no warm daemon is running.
+    let doctor = doctor_single_analyzer(&config.analyzers[0], dir.path());
+    assert_eq!(doctor.status, DoctorCheckStatus::Healthy);
+    assert_eq!(doctor.protocol_version, Some(1));
+    assert!(doctor.notes.iter().any(|n| n.contains("warm session mode")));
 }

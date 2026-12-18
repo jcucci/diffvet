@@ -9,6 +9,7 @@
 pub mod doctor;
 pub mod protocol;
 pub mod runner;
+pub mod session;
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -24,11 +25,17 @@ pub use doctor::{
     doctor_single_analyzer, resolve_executable, resolve_executable_in_path,
 };
 pub use protocol::{
-    AnalyzeFileRequest, AnalyzeHunkRequest, AnalyzeRequest, DEEP_ANALYZER_PROTOCOL_VERSION,
-    SidecarDiagnostic, SidecarDiagnosticLevel, SidecarDone, SidecarFinding, SidecarHello,
-    SidecarMessage, SidecarMetadata,
+    AnalyzeFileRequest, AnalyzeHunkRequest, AnalyzeRequest, DEEP_ANALYZER_PROTOCOL_V2,
+    DEEP_ANALYZER_PROTOCOL_VERSION, ENV_PROTOCOL_VERSION, ENV_SESSION_ENDPOINT,
+    ENV_SESSION_IDLE_TTL_SECS, ENV_SESSION_TRANSPORT, SessionControlRequest, SidecarDiagnostic,
+    SidecarDiagnosticLevel, SidecarDone, SidecarFinding, SidecarHello, SidecarMessage,
+    SidecarMetadata, is_supported_protocol_version,
 };
 pub use runner::{run_analyzers, run_single_analyzer};
+pub use session::{
+    SessionEndpoint, SessionTransport, resolve_session_endpoint, shutdown_endpoint,
+    shutdown_warm_session,
+};
 
 /// Severity level for an [`AnalyzerDiagnostic`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
