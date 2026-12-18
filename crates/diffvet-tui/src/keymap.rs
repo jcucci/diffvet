@@ -243,6 +243,8 @@ impl Keymap {
             (KeyAction::ScrollLineEnd, "Scroll to end of line"),
             (KeyAction::NextHunk, "Jump to next hunk"),
             (KeyAction::PrevHunk, "Jump to previous hunk"),
+            (KeyAction::NextSymbol, "Jump to next modified symbol"),
+            (KeyAction::PrevSymbol, "Jump to previous modified symbol"),
             (KeyAction::NextFile, "Jump to next file"),
             (KeyAction::PrevFile, "Jump to previous file"),
             (KeyAction::HalfPageDown, "Scroll down half page"),
@@ -418,19 +420,30 @@ impl Keymap {
         }
     }
 
+    fn single_hint(&self, action: KeyAction, label: &'static str) -> FooterHint {
+        FooterHint {
+            keys: self.binding_label(action),
+            label,
+        }
+    }
+
+    fn pair_hint(&self, first: KeyAction, second: KeyAction, label: &'static str) -> FooterHint {
+        FooterHint {
+            keys: format!(
+                "{}/{}",
+                self.binding_label(first),
+                self.binding_label(second)
+            ),
+            label,
+        }
+    }
+
     /// Generates compact footer key hints dynamically reflecting the active resolved bindings.
     #[must_use]
     pub fn footer_hints(&self, help_open: bool) -> Vec<FooterHint> {
         if help_open {
             return vec![
-                FooterHint {
-                    keys: format!(
-                        "{}/{}",
-                        self.binding_label(KeyAction::LineDown),
-                        self.binding_label(KeyAction::LineUp)
-                    ),
-                    label: "scroll",
-                },
+                self.pair_hint(KeyAction::LineDown, KeyAction::LineUp, "scroll"),
                 FooterHint {
                     keys: format!("Esc/{}", self.binding_label(KeyAction::Help)),
                     label: "close help",
@@ -438,92 +451,28 @@ impl Keymap {
             ];
         }
 
-        let mut hints = vec![
+        vec![
+            self.pair_hint(KeyAction::LineDown, KeyAction::LineUp, "move"),
+            self.pair_hint(KeyAction::NextHunk, KeyAction::PrevHunk, "hunk"),
+            self.single_hint(KeyAction::NextUnreviewed, "next"),
+            self.single_hint(KeyAction::ToggleMechanical, "mech"),
             FooterHint {
-                keys: format!(
-                    "{}/{}",
-                    self.binding_label(KeyAction::LineDown),
-                    self.binding_label(KeyAction::LineUp)
-                ),
-                label: "move",
+                keys: self.footer_pane_hint_key(),
+                label: "pane",
             },
-            FooterHint {
-                keys: format!(
-                    "{}/{}",
-                    self.binding_label(KeyAction::NextHunk),
-                    self.binding_label(KeyAction::PrevHunk)
-                ),
-                label: "hunk",
-            },
-            FooterHint {
-                keys: self.binding_label(KeyAction::NextUnreviewed),
-                label: "next",
-            },
-            FooterHint {
-                keys: self.binding_label(KeyAction::ToggleMechanical),
-                label: "mech",
-            },
-        ];
-
-        hints.push(FooterHint {
-            keys: self.footer_pane_hint_key(),
-            label: "pane",
-        });
-
-        hints.push(FooterHint {
-            keys: self.binding_label(KeyAction::Help),
-            label: "help",
-        });
-        hints.push(FooterHint {
-            keys: self.binding_label(KeyAction::Quit),
-            label: "quit",
-        });
-        hints.push(FooterHint {
-            keys: self.binding_label(KeyAction::Search),
-            label: "search",
-        });
-        hints.push(FooterHint {
-            keys: format!(
-                "{}/{}",
-                self.binding_label(KeyAction::ApproveHunk),
-                self.binding_label(KeyAction::ApproveGroup)
-            ),
-            label: "approve",
-        });
-        hints.push(FooterHint {
-            keys: format!(
-                "{}/{}",
-                self.binding_label(KeyAction::KeepSmell),
-                self.binding_label(KeyAction::DismissSmell)
-            ),
-            label: "smell",
-        });
-        hints.push(FooterHint {
-            keys: self.binding_label(KeyAction::Comment),
-            label: "note",
-        });
-        hints.push(FooterHint {
-            keys: self.binding_label(KeyAction::ExpandContext),
-            label: "ctx",
-        });
-        hints.push(FooterHint {
-            keys: self.binding_label(KeyAction::GateVerdict),
-            label: "verdict",
-        });
-        hints.push(FooterHint {
-            keys: self.binding_label(KeyAction::ToggleSidebar),
-            label: "sidebar",
-        });
-        hints.push(FooterHint {
-            keys: self.binding_label(KeyAction::ToggleDiffLayout),
-            label: "split",
-        });
-        hints.push(FooterHint {
-            keys: self.binding_label(KeyAction::ToggleRawDiff),
-            label: "raw",
-        });
-
-        hints
+            self.single_hint(KeyAction::Help, "help"),
+            self.single_hint(KeyAction::Quit, "quit"),
+            self.single_hint(KeyAction::Search, "search"),
+            self.pair_hint(KeyAction::ApproveHunk, KeyAction::ApproveGroup, "approve"),
+            self.pair_hint(KeyAction::KeepSmell, KeyAction::DismissSmell, "smell"),
+            self.single_hint(KeyAction::Comment, "note"),
+            self.single_hint(KeyAction::ExpandContext, "ctx"),
+            self.single_hint(KeyAction::GateVerdict, "verdict"),
+            self.single_hint(KeyAction::ToggleSidebar, "sidebar"),
+            self.single_hint(KeyAction::ToggleDiffLayout, "split"),
+            self.single_hint(KeyAction::ToggleRawDiff, "raw"),
+            self.pair_hint(KeyAction::NextSymbol, KeyAction::PrevSymbol, "symbol"),
+        ]
     }
 }
 
@@ -1345,6 +1294,69 @@ next_unreviewed = "enter"
                 .entries
                 .iter()
                 .any(|e| e.action == Some(KeyAction::SidebarShrink) && e.binding == "<")
+        );
+    }
+
+    #[test]
+    fn dispatches_symbol_jump_chords_with_counts_and_exposes_help_entries() {
+        let keymap = Keymap::default();
+        let mut dispatcher = KeyDispatcher::new();
+
+        // `]m` -> NextSymbol, `[m` -> PrevSymbol, `2]m` -> NextSymbol with count 2.
+        assert_eq!(
+            dispatcher.feed(KeyStroke::char(']'), &keymap),
+            DispatchOutcome::Pending
+        );
+        assert_eq!(
+            dispatcher.feed(KeyStroke::char('m'), &keymap),
+            DispatchOutcome::Action {
+                action: KeyAction::NextSymbol,
+                count: None,
+            }
+        );
+
+        assert_eq!(
+            dispatcher.feed(KeyStroke::char('2'), &keymap),
+            DispatchOutcome::Pending
+        );
+        assert_eq!(
+            dispatcher.feed(KeyStroke::char(']'), &keymap),
+            DispatchOutcome::Pending
+        );
+        assert_eq!(
+            dispatcher.feed(KeyStroke::char('m'), &keymap),
+            DispatchOutcome::Action {
+                action: KeyAction::NextSymbol,
+                count: Some(2),
+            }
+        );
+
+        assert_eq!(
+            dispatcher.feed(KeyStroke::char('['), &keymap),
+            DispatchOutcome::Pending
+        );
+        assert_eq!(
+            dispatcher.feed(KeyStroke::char('m'), &keymap),
+            DispatchOutcome::Action {
+                action: KeyAction::PrevSymbol,
+                count: None,
+            }
+        );
+
+        let help_groups = keymap.help_groups();
+        let nav = help_groups
+            .iter()
+            .find(|g| g.title == "Navigation")
+            .expect("Navigation help group");
+        assert!(
+            nav.entries
+                .iter()
+                .any(|e| e.action == Some(KeyAction::NextSymbol) && e.binding == "]m")
+        );
+        assert!(
+            nav.entries
+                .iter()
+                .any(|e| e.action == Some(KeyAction::PrevSymbol) && e.binding == "[m")
         );
     }
 }
