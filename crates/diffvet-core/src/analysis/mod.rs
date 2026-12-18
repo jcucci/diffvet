@@ -63,8 +63,11 @@ pub enum MechanicalReason {
     VersionBump,
     /// Dependency lockfile diff paired with a matching manifest edit.
     PairedLockfile,
-    /// Zero semantic AST difference (whitespace, indentation, wrapping, or trailing commas only).
+    /// Zero semantic AST difference (whitespace, indentation, wrapping, trailing commas, or
+    /// formatter-equivalent syntax transformations).
     FormattingOnly,
+    /// Only comments changed (opt-in via `[mechanical].collapse_comment_only` or `--ignore-comments`).
+    CommentOnly,
     /// Only non-exported import/using/use declarations changed semantically.
     ImportOnly,
     /// File matched configured `[mechanical].generated_globs`.
@@ -79,6 +82,7 @@ impl MechanicalReason {
             Self::VersionBump => "version bump",
             Self::PairedLockfile => "paired lockfile",
             Self::FormattingOnly => "formatting only",
+            Self::CommentOnly => "comments only",
             Self::ImportOnly => "imports only",
             Self::GeneratedFile => "generated file",
         }

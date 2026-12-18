@@ -47,16 +47,21 @@ pub use keymap::{
     Keymap, KeymapConflictError, MAX_MOTION_COUNT, key_event_to_stroke,
 };
 pub use search::{
-    SearchDirection, SearchInputEvent, SearchMatch, SearchState, find_matches_in_rows,
+    SearchDirection, SearchInputEvent, SearchMatch, SearchMatchSide, SearchState,
+    find_matches_in_rows,
 };
 pub use state::{
     ActiveOverlay, AppState, DiffRow, DiffViewState, FocusPane, HORIZONTAL_SCROLL_STEP,
     HunkReviewState, ReviewOutcome, ReviewSessionInput, SIDEBAR_MIN_DIFF_WIDTH,
     SIDEBAR_MIN_SPLIT_WIDTH, SIDEBAR_MIN_WIDTH, SIDEBAR_RESIZE_STEP, SidebarRow, SmellTriageState,
-    compute_sidebar_width, default_sidebar_width, sidebar_pane_gap, sidebar_width_bounds,
+    SplitCell, compute_sidebar_width, default_sidebar_width, sidebar_pane_gap,
+    sidebar_width_bounds,
 };
 pub use terminal::{TerminalGuard, run_review};
 pub use theme::{ResolvedTheme, ansi_color_to_ratatui, color_spec_to_ratatui};
+pub use ui::side_by_side::{
+    MIN_SPLIT_COLUMN_CONTENT_WIDTH, MIN_SPLIT_PANE_WIDTH, SplitLayoutMetrics,
+};
 pub use verdict::{
     GateVerdictState, SessionSummary, VerdictDispatchResult, VerdictSubmission, finalize_verdict,
     finalize_verdict_with,

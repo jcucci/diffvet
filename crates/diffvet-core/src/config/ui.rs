@@ -10,6 +10,68 @@ use super::error::{ConfigError, ConfigSource};
 /// Minimum allowed width (in terminal columns) for the file sidebar pane.
 pub const MIN_SIDEBAR_WIDTH: u16 = 16;
 
+/// Default minimum terminal width (in columns) at which `[ui].diff_layout = "auto"` enables
+/// side-by-side split diff rendering.
+pub const DEFAULT_SIDE_BY_SIDE_MIN_WIDTH: u16 = 120;
+
+/// Minimum allowed value (in terminal columns) for `[ui].side_by_side_min_width`.
+pub const MIN_SIDE_BY_SIDE_MIN_WIDTH: u16 = 60;
+
+/// Diff pane display layout mode in `diffvet review`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum DiffLayout {
+    /// Traditional single-column unified diff view.
+    #[default]
+    Unified,
+    /// Two-column side-by-side split diff view (auto-collapsing pure add/delete hunks and falling
+    /// back to unified on narrow terminals).
+    SideBySide,
+    /// Automatically switches to side-by-side when terminal width meets
+    /// `[ui].side_by_side_min_width`, otherwise renders unified.
+    Auto,
+}
+
+impl DiffLayout {
+    /// Parses a diff layout string with structured config error context.
+    pub(crate) fn parse_with_context(
+        raw: &str,
+        source: &ConfigSource,
+        field: &str,
+    ) -> Result<Self, ConfigError> {
+        raw.parse().map_err(|message| ConfigError::InvalidValue {
+            origin: source.clone(),
+            field: field.to_owned(),
+            message,
+        })
+    }
+}
+
+impl FromStr for DiffLayout {
+    type Err = String;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim() {
+            "unified" => Ok(Self::Unified),
+            "side-by-side" => Ok(Self::SideBySide),
+            "auto" => Ok(Self::Auto),
+            _ => Err(format!(
+                "invalid diff_layout `{s}`; expected `unified`, `side-by-side`, or `auto`"
+            )),
+        }
+    }
+}
+
+impl fmt::Display for DiffLayout {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Unified => f.write_str("unified"),
+            Self::SideBySide => f.write_str("side-by-side"),
+            Self::Auto => f.write_str("auto"),
+        }
+    }
+}
+
 /// Comment composer editing mode in `diffvet review`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -201,6 +263,10 @@ pub struct UiConfig {
     pub show_sidebar: bool,
     /// Optional fixed initial file sidebar width in columns (`None` uses responsive auto-sizing).
     pub sidebar_width: Option<u16>,
+    /// Diff pane layout mode (`unified`, `side-by-side`, or `auto`).
+    pub diff_layout: DiffLayout,
+    /// Minimum terminal width (in columns) for `[ui].diff_layout = "auto"` to enable side-by-side view.
+    pub side_by_side_min_width: u16,
 }
 
 impl Default for UiConfig {
@@ -213,6 +279,8 @@ impl Default for UiConfig {
             border_style: BorderStyle::Rounded,
             show_sidebar: true,
             sidebar_width: None,
+            diff_layout: DiffLayout::Unified,
+            side_by_side_min_width: DEFAULT_SIDE_BY_SIDE_MIN_WIDTH,
         }
     }
 }
@@ -256,6 +324,22 @@ impl UiConfig {
             }
             self.sidebar_width = Some(sidebar_width);
         }
+        if let Some(diff_layout) = raw.diff_layout {
+            self.diff_layout =
+                DiffLayout::parse_with_context(&diff_layout, source, "ui.diff_layout")?;
+        }
+        if let Some(min_width) = raw.side_by_side_min_width {
+            if min_width < MIN_SIDE_BY_SIDE_MIN_WIDTH {
+                return Err(ConfigError::InvalidValue {
+                    origin: source.clone(),
+                    field: "ui.side_by_side_min_width".to_owned(),
+                    message: format!(
+                        "invalid side_by_side_min_width `{min_width}`; must be at least {MIN_SIDE_BY_SIDE_MIN_WIDTH} columns"
+                    ),
+                });
+            }
+            self.side_by_side_min_width = min_width;
+        }
         Ok(())
     }
 }
@@ -271,13 +355,18 @@ pub(crate) struct RawUiConfig {
     pub(crate) border_style: Option<String>,
     pub(crate) show_sidebar: Option<bool>,
     pub(crate) sidebar_width: Option<u16>,
+    pub(crate) diff_layout: Option<String>,
+    pub(crate) side_by_side_min_width: Option<u16>,
 }
 
 #[cfg(test)]
 mod tests {
     use std::path::Path;
 
-    use super::{LineNumberMode, UiConfig};
+    use super::{
+        DEFAULT_SIDE_BY_SIDE_MIN_WIDTH, DiffLayout, LineNumberMode, MIN_SIDE_BY_SIDE_MIN_WIDTH,
+        UiConfig,
+    };
     use crate::Config;
 
     #[test]
@@ -299,5 +388,46 @@ mod tests {
         let enabled =
             Config::from_toml_str("[ui]\nintraline_diff = true\n", Path::new("ui.toml")).unwrap();
         assert!(enabled.ui.intraline_diff);
+    }
+
+    #[test]
+    fn diff_layout_and_min_width_default_parse_and_validate() {
+        let defaults = UiConfig::default();
+        assert_eq!(defaults.diff_layout, DiffLayout::Unified);
+        assert_eq!(
+            defaults.side_by_side_min_width,
+            DEFAULT_SIDE_BY_SIDE_MIN_WIDTH
+        );
+
+        let split = Config::from_toml_str(
+            "[ui]\ndiff_layout = \"side-by-side\"\nside_by_side_min_width = 140\n",
+            Path::new("ui.toml"),
+        )
+        .unwrap();
+        assert_eq!(split.ui.diff_layout, DiffLayout::SideBySide);
+        assert_eq!(split.ui.side_by_side_min_width, 140);
+        assert_eq!(split.ui.diff_layout.to_string(), "side-by-side");
+
+        let auto = Config::from_toml_str(
+            "[ui]\ndiff_layout = \"auto\"\nside_by_side_min_width = 100\n",
+            Path::new("ui.toml"),
+        )
+        .unwrap();
+        assert_eq!(auto.ui.diff_layout, DiffLayout::Auto);
+        assert_eq!(auto.ui.side_by_side_min_width, 100);
+        assert_eq!(auto.ui.diff_layout.to_string(), "auto");
+
+        let bad_layout =
+            Config::from_toml_str("[ui]\ndiff_layout = \"columns\"\n", Path::new("ui.toml"));
+        assert!(bad_layout.is_err());
+
+        let too_narrow = Config::from_toml_str(
+            &format!(
+                "[ui]\nside_by_side_min_width = {}\n",
+                MIN_SIDE_BY_SIDE_MIN_WIDTH - 1
+            ),
+            Path::new("ui.toml"),
+        );
+        assert!(too_narrow.is_err());
     }
 }

@@ -23,21 +23,30 @@ use crate::highlight::{
     render_diff_code_spans_with_intraline,
 };
 use crate::intraline::FileIntralineDiff;
+use crate::search::SearchMatchSide;
 use crate::state::{AppState, DiffRow, FocusPane, HunkReviewState, SmellTriageState};
 use crate::theme::ResolvedTheme;
+use crate::ui::side_by_side::{
+    SplitLayoutMetrics, render_split_dimmed_context_line, render_split_line,
+};
 use crate::ui::{border_type, display_width, sanitize_display_text, truncate_right};
 
 /// Precomputed column widths for the line-number gutter of the active file.
 #[derive(Debug, Clone, Copy)]
-struct GutterMetrics {
-    mode: LineNumberMode,
-    old_width: usize,
-    new_width: usize,
-    rel_width: usize,
+pub(crate) struct GutterMetrics {
+    pub(crate) mode: LineNumberMode,
+    pub(crate) old_width: usize,
+    pub(crate) new_width: usize,
+    pub(crate) rel_width: usize,
 }
 
 impl GutterMetrics {
-    fn for_file(mode: LineNumberMode, max_old: u32, max_new: u32, total_rows: usize) -> Self {
+    pub(crate) fn for_file(
+        mode: LineNumberMode,
+        max_old: u32,
+        max_new: u32,
+        total_rows: usize,
+    ) -> Self {
         let old_width = digit_count(max_old).max(3);
         let rel_width = digit_count(u32::try_from(total_rows).unwrap_or(u32::MAX)).max(2);
         let base_new = digit_count(max_new).max(3);
@@ -72,6 +81,8 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     if inner_height_est > 0 {
         state.diff_view_mut().set_viewport_height(inner_height_est);
     }
+    let inner_width_est = usize::from(area.width.saturating_sub(2));
+    state.sync_diff_layout_for_pane_width(inner_width_est);
 
     let theme = state.theme();
     let title = build_diff_title(
@@ -79,6 +90,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         theme,
         focused,
         state.is_raw_diff_mode(),
+        state.is_side_by_side_effective(),
     );
     let block = Block::default()
         .title(title)
@@ -115,7 +127,14 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         state.diff_view().max_new_line_no,
         state.diff_view().rows.len(),
     );
-    let content_budget = inner_width.saturating_sub(1 + gutter.cell_width() + 1);
+    let split_layout = state
+        .is_side_by_side_effective()
+        .then(|| SplitLayoutMetrics::compute(inner_width, gutter))
+        .flatten();
+    let content_budget = match split_layout {
+        Some(sl) if state.diff_view().has_split_rows() => sl.min_content_width(),
+        _ => inner_width.saturating_sub(1 + gutter.cell_width() + 1),
+    };
     if content_budget > 0 {
         state
             .diff_view_mut()
@@ -127,6 +146,13 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     let scroll_x = state.diff_view().horizontal_scroll;
     let theme = state.theme();
 
+    let ctx = RowRenderCtx {
+        cursor,
+        scroll_x,
+        gutter,
+        split_layout,
+        inner_width,
+    };
     let mut rendered_lines = Vec::with_capacity(inner_height);
     for (offset, row) in state
         .diff_view()
@@ -137,16 +163,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         .enumerate()
     {
         let row_idx = scroll + offset;
-        rendered_lines.push(render_row(
-            row,
-            row_idx,
-            cursor,
-            scroll_x,
-            gutter,
-            inner_width,
-            state,
-            theme,
-        ));
+        rendered_lines.push(render_row(row, row_idx, ctx, state, theme));
     }
 
     frame.render_widget(
@@ -172,27 +189,52 @@ fn search_overlay_for_row<'a>(
     })
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Pure row renderer dispatches every DiffRow variant with precomputed viewport and gutter metrics"
-)]
-fn render_row(
-    row: &DiffRow,
+fn search_overlay_for_row_side<'a>(
+    state: &'a AppState,
+    theme: &ResolvedTheme,
     row_idx: usize,
+    side: SearchMatchSide,
+) -> Option<SearchHighlightOverlay<'a>> {
+    if !state.search().has_highlights() {
+        return None;
+    }
+    let (matches, active_span) = state.search().matches_for_row_side(row_idx, side);
+    (!matches.is_empty()).then(|| SearchHighlightOverlay {
+        matches,
+        active_span,
+        match_style: theme.search_match_style(),
+        current_match_style: theme.search_current_match_style(),
+    })
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RowRenderCtx {
     cursor: usize,
     scroll_x: usize,
     gutter: GutterMetrics,
+    split_layout: Option<SplitLayoutMetrics>,
     inner_width: usize,
+}
+
+fn render_row(
+    row: &DiffRow,
+    row_idx: usize,
+    ctx: RowRenderCtx,
     state: &AppState,
     theme: &ResolvedTheme,
 ) -> Line<'static> {
-    let is_cursor = row_idx == cursor;
+    let is_cursor = row_idx == ctx.cursor;
     let search_overlay = search_overlay_for_row(state, theme, row_idx);
 
     match row {
-        DiffRow::HunkHeader { .. } => {
-            render_hunk_header_row(row, is_cursor, inner_width, search_overlay, state, theme)
-        }
+        DiffRow::HunkHeader { .. } => render_hunk_header_row(
+            row,
+            is_cursor,
+            ctx.inner_width,
+            search_overlay,
+            state,
+            theme,
+        ),
         DiffRow::GroupedHunkSeparator {
             header,
             enclosing_kind,
@@ -201,7 +243,7 @@ fn render_row(
             header,
             enclosing_kind.as_deref(),
             is_cursor,
-            inner_width,
+            ctx.inner_width,
             theme,
         ),
         DiffRow::CollapsedReindented {
@@ -209,27 +251,26 @@ fn render_row(
             old_line_span,
             new_line_span,
             ..
-        } => {
-            let expand_key = state.keymap().binding_label(KeyAction::ExpandContext);
-            render_collapsed_reindented_row(
-                *line_count,
-                *old_line_span,
-                *new_line_span,
-                &expand_key,
-                row_idx,
-                cursor,
-                gutter,
-                inner_width,
-                theme,
-            )
-        }
+        } => render_collapsed_reindented_row(
+            *line_count,
+            *old_line_span,
+            *new_line_span,
+            &state.keymap().binding_label(KeyAction::ExpandContext),
+            row_idx,
+            ctx.cursor,
+            ctx.gutter,
+            ctx.inner_width,
+            theme,
+        ),
         DiffRow::ReindentedLine {
+            hunk_index,
             old_line_no,
             new_line_no,
             content,
             ..
         }
         | DiffRow::ExpandedContext {
+            hunk_index,
             old_line_no,
             new_line_no,
             content,
@@ -240,44 +281,154 @@ fn render_row(
             } else {
                 "·"
             };
-            render_dimmed_context_line(
+            render_dimmed_context_row(
+                *hunk_index,
                 *old_line_no,
                 *new_line_no,
                 content,
                 marker,
                 row_idx,
-                cursor,
-                scroll_x,
-                gutter,
-                inner_width,
-                state.selected_file_highlights(),
+                ctx,
+                state,
                 search_overlay,
                 theme,
             )
         }
-        DiffRow::DiffLine { .. } => render_diff_line_row(
-            row,
+        DiffRow::DiffLine { .. } => {
+            render_diff_line_row(row, row_idx, ctx, state, search_overlay, theme)
+        }
+        DiffRow::SplitLine {
+            hunk_index,
+            left,
+            right,
+        } => render_split_line_row(
+            *hunk_index,
+            left.as_ref(),
+            right.as_ref(),
             row_idx,
-            cursor,
-            scroll_x,
-            gutter,
-            inner_width,
+            ctx,
             state,
-            search_overlay,
             theme,
         ),
         DiffRow::InlineFinding { finding_index, .. } => {
             let triage = state.smell_state(*finding_index);
             state.report().findings.get(*finding_index).map_or_else(
                 || Line::from(""),
-                |finding| render_inline_finding(finding, triage, is_cursor, inner_width, theme),
+                |finding| render_inline_finding(finding, triage, is_cursor, ctx.inner_width, theme),
             )
         }
         DiffRow::InlineComment { comment_id, .. } => state.comment_by_id(*comment_id).map_or_else(
             || Line::from(""),
-            |entry| render_inline_comment(entry, is_cursor, inner_width, theme),
+            |entry| render_inline_comment(entry, is_cursor, ctx.inner_width, theme),
         ),
-        DiffRow::Notice(msg) => render_notice_row(msg, is_cursor, inner_width, theme),
+        DiffRow::Notice(msg) => render_notice_row(msg, is_cursor, ctx.inner_width, theme),
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Dispatches dimmed context rows between split two-column and unified single-column renderers"
+)]
+fn render_dimmed_context_row(
+    hunk_index: usize,
+    old_line_no: Option<u32>,
+    new_line_no: Option<u32>,
+    content: &str,
+    marker: &'static str,
+    row_idx: usize,
+    ctx: RowRenderCtx,
+    state: &AppState,
+    search_overlay: Option<SearchHighlightOverlay<'_>>,
+    theme: &ResolvedTheme,
+) -> Line<'static> {
+    if let Some(layout) = ctx
+        .split_layout
+        .filter(|_| state.diff_view().is_hunk_split(hunk_index))
+    {
+        render_split_dimmed_context_line(
+            old_line_no,
+            new_line_no,
+            content,
+            marker,
+            row_idx,
+            ctx.cursor,
+            ctx.scroll_x,
+            layout,
+            state.selected_file_highlights(),
+            search_overlay,
+            theme,
+        )
+    } else {
+        render_dimmed_context_line(
+            old_line_no,
+            new_line_no,
+            content,
+            marker,
+            row_idx,
+            ctx.cursor,
+            ctx.scroll_x,
+            ctx.gutter,
+            ctx.inner_width,
+            state.selected_file_highlights(),
+            search_overlay,
+            theme,
+        )
+    }
+}
+
+fn render_split_line_row(
+    hunk_index: usize,
+    left: Option<&crate::state::SplitCell>,
+    right: Option<&crate::state::SplitCell>,
+    row_idx: usize,
+    ctx: RowRenderCtx,
+    state: &AppState,
+    theme: &ResolvedTheme,
+) -> Line<'static> {
+    if let Some(layout) = ctx.split_layout {
+        let left_search = search_overlay_for_row_side(state, theme, row_idx, SearchMatchSide::Left);
+        let right_search =
+            search_overlay_for_row_side(state, theme, row_idx, SearchMatchSide::Right);
+        render_split_line(
+            hunk_index,
+            left,
+            right,
+            row_idx,
+            ctx.cursor,
+            ctx.scroll_x,
+            layout,
+            state.selected_file_highlights(),
+            state.selected_file_intraline(),
+            left_search,
+            right_search,
+            theme,
+        )
+    } else if let Some(cell) = right.or(left) {
+        let fallback_side = if right.is_some() {
+            SearchMatchSide::Right
+        } else {
+            SearchMatchSide::Left
+        };
+        let fallback_search = search_overlay_for_row_side(state, theme, row_idx, fallback_side);
+        render_diff_line(
+            hunk_index,
+            cell.line_index,
+            cell.kind,
+            left.and_then(|c| c.line_no),
+            right.and_then(|c| c.line_no),
+            &cell.content,
+            row_idx,
+            ctx.cursor,
+            ctx.scroll_x,
+            ctx.gutter,
+            ctx.inner_width,
+            state.selected_file_highlights(),
+            state.selected_file_intraline(),
+            fallback_search,
+            theme,
+        )
+    } else {
+        Line::from("")
     }
 }
 
@@ -299,17 +450,10 @@ fn render_notice_row(
     ])
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Thin dispatch wrapper unpacks DiffRow::DiffLine fields into render_diff_line"
-)]
 fn render_diff_line_row(
     row: &DiffRow,
     row_idx: usize,
-    cursor: usize,
-    scroll_x: usize,
-    gutter: GutterMetrics,
-    inner_width: usize,
+    ctx: RowRenderCtx,
     state: &AppState,
     search_overlay: Option<SearchHighlightOverlay<'_>>,
     theme: &ResolvedTheme,
@@ -333,10 +477,10 @@ fn render_diff_line_row(
         *new_line_no,
         content,
         row_idx,
-        cursor,
-        scroll_x,
-        gutter,
-        inner_width,
+        ctx.cursor,
+        ctx.scroll_x,
+        ctx.gutter,
+        ctx.inner_width,
         state.selected_file_highlights(),
         state.selected_file_intraline(),
         search_overlay,
@@ -396,6 +540,7 @@ fn build_diff_title(
     theme: &ResolvedTheme,
     focused: bool,
     raw_diff_mode: bool,
+    side_by_side: bool,
 ) -> Line<'static> {
     let Some(file) = file else {
         return Line::from(Span::styled(
@@ -456,6 +601,10 @@ fn build_diff_title(
             "[RAW]",
             theme.severity_style(RuleSeverity::Warn),
         ));
+    }
+    if side_by_side {
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled("[SPLIT]", theme.accent_style()));
     }
     spans.push(Span::raw(" "));
     Line::from(spans)
@@ -861,7 +1010,7 @@ fn append_gutter_spans(
     }
 }
 
-fn format_opt_line_no(line_no: Option<u32>, width: usize) -> String {
+pub(crate) fn format_opt_line_no(line_no: Option<u32>, width: usize) -> String {
     match line_no {
         Some(n) => format!("{n:>width$}"),
         None => " ".repeat(width),

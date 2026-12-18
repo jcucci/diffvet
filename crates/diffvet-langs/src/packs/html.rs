@@ -3,7 +3,7 @@
 use tree_sitter::Language;
 
 use crate::queries::QueryPack;
-use crate::support::{LanguageSupport, LanguageTier};
+use crate::support::{LanguageSemantics, LanguageSupport, LanguageTier};
 
 const HIGHLIGHTS_QUERY: &str = include_str!("../../queries/html/highlights.scm");
 const SYMBOLS_QUERY: &str = include_str!("../../queries/html/symbols.scm");
@@ -42,5 +42,12 @@ impl LanguageSupport for HtmlLanguage {
 
     fn queries(&self) -> QueryPack {
         QueryPack::structured_data(HIGHLIGHTS_QUERY).with_symbols(SYMBOLS_QUERY)
+    }
+
+    fn semantics(&self) -> LanguageSemantics {
+        LanguageSemantics {
+            normalize_string_quotes: true,
+            ..LanguageSemantics::structured_data()
+        }
     }
 }

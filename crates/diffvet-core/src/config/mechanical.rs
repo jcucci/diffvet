@@ -23,6 +23,10 @@ pub const DEFAULT_GENERATED_GLOBS: &[&str] = &[
 ];
 
 /// Resolved `[mechanical]` configuration section.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Flat `[mechanical]` TOML config exposes independent boolean classifier toggles"
+)]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct MechanicalConfig {
     /// File name / glob patterns treated as manifests for version-bump sweeps.
@@ -35,6 +39,12 @@ pub struct MechanicalConfig {
     pub group_delimiter_hunks: bool,
     /// Whether semantically unchanged re-indented interior lines inside wrapped blocks collapse in review views.
     pub collapse_reindented_lines: bool,
+    /// Whether AST-detected comment-only hunks collapse into the mechanical lane (opt-in; default `false`
+    /// so documentation and comment reviews remain visible unless requested via config or `--ignore-comments`).
+    pub collapse_comment_only: bool,
+    /// Whether key reordering in structured-data objects/mappings/tables (JSON, YAML, TOML) is treated
+    /// as formatting-only mechanical churn (opt-in; default `false`). Arrays and sequences remain order-sensitive.
+    pub ignore_structured_data_key_order: bool,
 }
 
 impl Default for MechanicalConfig {
@@ -51,6 +61,8 @@ impl Default for MechanicalConfig {
             collapse_paired_lockfiles: true,
             group_delimiter_hunks: true,
             collapse_reindented_lines: true,
+            collapse_comment_only: false,
+            ignore_structured_data_key_order: false,
         }
     }
 }
@@ -91,6 +103,12 @@ impl MechanicalConfig {
         if let Some(collapse_reindent) = raw.collapse_reindented_lines {
             self.collapse_reindented_lines = collapse_reindent;
         }
+        if let Some(collapse_comments) = raw.collapse_comment_only {
+            self.collapse_comment_only = collapse_comments;
+        }
+        if let Some(ignore_key_order) = raw.ignore_structured_data_key_order {
+            self.ignore_structured_data_key_order = ignore_key_order;
+        }
         Ok(())
     }
 }
@@ -104,4 +122,6 @@ pub(crate) struct RawMechanicalConfig {
     pub(crate) collapse_paired_lockfiles: Option<bool>,
     pub(crate) group_delimiter_hunks: Option<bool>,
     pub(crate) collapse_reindented_lines: Option<bool>,
+    pub(crate) collapse_comment_only: Option<bool>,
+    pub(crate) ignore_structured_data_key_order: Option<bool>,
 }

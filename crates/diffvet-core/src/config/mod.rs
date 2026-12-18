@@ -46,7 +46,10 @@ pub use rules::{
     RulesConfig,
 };
 pub use theme::{AnsiColor, ColorSpec, ThemeConfig, ThemePreset, ThemeToken};
-pub use ui::{BorderStyle, EditorMode, LineNumberMode, MIN_SIDEBAR_WIDTH, UiConfig};
+pub use ui::{
+    BorderStyle, DEFAULT_SIDE_BY_SIDE_MIN_WIDTH, DiffLayout, EditorMode, LineNumberMode,
+    MIN_SIDE_BY_SIDE_MIN_WIDTH, MIN_SIDEBAR_WIDTH, UiConfig,
+};
 
 use aidlc::RawAidlcConfig;
 use analyzers::{RawAnalyzerConfig, merge_raw_analyzers};
@@ -124,6 +127,10 @@ pub struct CliOverrides {
     pub border_style: Option<String>,
     /// Override for `[mechanical].collapse_paired_lockfiles`.
     pub collapse_paired_lockfiles: Option<bool>,
+    /// Override for `[mechanical].collapse_comment_only` (e.g. `--ignore-comments`).
+    pub collapse_comment_only: Option<bool>,
+    /// Override for `[mechanical].ignore_structured_data_key_order`.
+    pub ignore_structured_data_key_order: Option<bool>,
     /// Per-rule severity overrides (`rule_id -> severity`).
     pub rules: BTreeMap<String, String>,
     /// Explicitly trust `[[analyzers]]` commands declared in repository `.diffvet.toml` files.
@@ -444,6 +451,12 @@ fn apply_cli_overrides(config: &mut Config, cli: &CliOverrides) -> Result<(), Co
     if let Some(collapse) = cli.collapse_paired_lockfiles {
         config.mechanical.collapse_paired_lockfiles = collapse;
     }
+    if let Some(collapse_comments) = cli.collapse_comment_only {
+        config.mechanical.collapse_comment_only = collapse_comments;
+    }
+    if let Some(ignore_key_order) = cli.ignore_structured_data_key_order {
+        config.mechanical.ignore_structured_data_key_order = ignore_key_order;
+    }
     if cli.trust_repo_analyzers {
         for analyzer in &mut config.analyzers {
             if !analyzer.trusted {
@@ -746,6 +759,8 @@ generated_globs = [
 collapse_paired_lockfiles = true
 group_delimiter_hunks = true
 collapse_reindented_lines = true
+collapse_comment_only = false
+ignore_structured_data_key_order = false
 
 # AIDLC review gate prompt templates
 [aidlc]
@@ -798,6 +813,8 @@ approve_prompt = "Code review approved via diffvet. Proceed with committing thes
 # border_style = "rounded"     # rounded | plain | double | thick
 # show_sidebar = true
 # sidebar_width = 30           # optional fixed initial sidebar width (>= 16 cols)
+# diff_layout = "unified"      # unified | side-by-side | auto
+# side_by_side_min_width = 120 # min terminal columns for diff_layout = "auto" (>= 60 cols)
 #
 # [theme]
 # preset = "ansi"              # ansi | dark | light | catppuccin | tokyo-night

@@ -166,6 +166,30 @@ fn process_hunk_runs(
     }
 }
 
+/// Pairs lines in an adjacent `(removed, added)` slice block using order-preserving weighted
+/// similarity matching, returning `(removed_offset, added_offset)` pairs.
+pub(crate) fn pair_line_slices(removed: &[&str], added: &[&str]) -> Vec<(usize, usize)> {
+    let m = removed.len();
+    let n = added.len();
+    if m == 0 || n == 0 {
+        return Vec::new();
+    }
+
+    if m.saturating_mul(n) > MAX_PAIRING_CELLS {
+        if m == n && m <= MAX_POSITIONAL_RUN_LEN {
+            return (0..m)
+                .filter(|&i| line_similarity(removed[i], added[i]) >= MIN_LINE_SIMILARITY)
+                .map(|i| (i, i))
+                .collect();
+        }
+        return Vec::new();
+    }
+
+    let scores = build_slice_similarity_matrix(removed, added);
+    let dp = solve_pairing_dp(&scores, m, n);
+    backtrack_slice_pairs(m, n, &scores, &dp)
+}
+
 /// Pairs lines in an adjacent `(removed_run, added_run)` block using order-preserving weighted
 /// similarity matching.
 fn pair_change_run(
@@ -173,46 +197,30 @@ fn pair_change_run(
     rem_indices: &[usize],
     add_indices: &[usize],
 ) -> Vec<(usize, usize)> {
-    let m = rem_indices.len();
-    let n = add_indices.len();
-    if m == 0 || n == 0 {
-        return Vec::new();
-    }
-
-    if m.saturating_mul(n) > MAX_PAIRING_CELLS {
-        if m == n && m <= MAX_POSITIONAL_RUN_LEN {
-            return rem_indices
-                .iter()
-                .copied()
-                .zip(add_indices.iter().copied())
-                .filter(|&(oi, ni)| {
-                    line_similarity(&hunk.lines[oi].content, &hunk.lines[ni].content)
-                        >= MIN_LINE_SIMILARITY
-                })
-                .collect();
-        }
-        return Vec::new();
-    }
-
-    let scores = build_run_similarity_matrix(hunk, rem_indices, add_indices);
-    let dp = solve_pairing_dp(&scores, m, n);
-    backtrack_run_pairs(rem_indices, add_indices, &scores, &dp)
+    let removed: Vec<&str> = rem_indices
+        .iter()
+        .map(|&idx| hunk.lines[idx].content.as_str())
+        .collect();
+    let added: Vec<&str> = add_indices
+        .iter()
+        .map(|&idx| hunk.lines[idx].content.as_str())
+        .collect();
+    pair_line_slices(&removed, &added)
+        .into_iter()
+        .map(|(r, a)| (rem_indices[r], add_indices[a]))
+        .collect()
 }
 
-fn build_run_similarity_matrix(
-    hunk: &Hunk,
-    rem_indices: &[usize],
-    add_indices: &[usize],
-) -> Vec<u32> {
-    let m = rem_indices.len();
-    let n = add_indices.len();
-    let rem_profiles: Vec<LineSimProfile<'_>> = rem_indices
+fn build_slice_similarity_matrix(removed: &[&str], added: &[&str]) -> Vec<u32> {
+    let m = removed.len();
+    let n = added.len();
+    let rem_profiles: Vec<LineSimProfile<'_>> = removed
         .iter()
-        .map(|&idx| LineSimProfile::from_line(&hunk.lines[idx].content))
+        .map(|line| LineSimProfile::from_line(line))
         .collect();
-    let add_profiles: Vec<LineSimProfile<'_>> = add_indices
+    let add_profiles: Vec<LineSimProfile<'_>> = added
         .iter()
-        .map(|&idx| LineSimProfile::from_line(&hunk.lines[idx].content))
+        .map(|line| LineSimProfile::from_line(line))
         .collect();
 
     let mut scores = vec![0u32; m * n];
@@ -248,14 +256,7 @@ fn solve_pairing_dp(scores: &[u32], m: usize, n: usize) -> Vec<u32> {
     dp
 }
 
-fn backtrack_run_pairs(
-    rem_indices: &[usize],
-    add_indices: &[usize],
-    scores: &[u32],
-    dp: &[u32],
-) -> Vec<(usize, usize)> {
-    let m = rem_indices.len();
-    let n = add_indices.len();
+fn backtrack_slice_pairs(m: usize, n: usize, scores: &[u32], dp: &[u32]) -> Vec<(usize, usize)> {
     let cols = n + 1;
     let mut pairs = Vec::new();
     let mut r = m;
@@ -269,7 +270,7 @@ fn backtrack_run_pairs(
                     .saturating_add(pair_score)
                     .saturating_add(diag_bonus);
         if matched {
-            pairs.push((rem_indices[r - 1], add_indices[a - 1]));
+            pairs.push((r - 1, a - 1));
             r -= 1;
             a -= 1;
         } else if dp[(r - 1) * cols + a] >= dp[r * cols + (a - 1)] {
