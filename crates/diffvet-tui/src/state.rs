@@ -13,9 +13,9 @@ use std::time::{Duration, Instant};
 use crossterm::event::{KeyEvent, KeyEventKind};
 use diffvet_core::{
     AnalysisReport, CheckpointResolution, CommentAnchor, CompiledLanguageOverrides, Config,
-    DiffLine, DiffLineKind, DiffScopeSummary, DiffSet, FileAnalysis, FileDiff, FileStatus, Finding,
-    GateVerdict, Hunk, HunkId, KeyAction, KeyCode, KeyStroke, LineNumberMode, MechanicalReason,
-    ReindentedBlock, ReviewComment, ReviewLane, apply_slider_shifts,
+    DiffLayout, DiffLine, DiffLineKind, DiffScopeSummary, DiffSet, FileAnalysis, FileDiff,
+    FileStatus, Finding, GateVerdict, Hunk, HunkId, KeyAction, KeyCode, KeyStroke, LineNumberMode,
+    MechanicalReason, ReindentedBlock, ReviewComment, ReviewLane, apply_slider_shifts,
 };
 
 use crate::composer::{CommentComposer, CommentEntry, ComposerEvent, format_anchor_badge};
@@ -27,7 +27,7 @@ use crate::editor_handoff::{EditorHandoffError, EditorHandoffOutcome, EditorHand
 use crate::highlight::{FileHighlights, build_file_highlights_with_compiled_overrides};
 use crate::intraline::{FileIntralineDiff, build_file_intraline_diff};
 use crate::keymap::{DispatchOutcome, KeyDispatcher, Keymap, key_event_to_stroke};
-use crate::search::{SearchDirection, SearchInputEvent, SearchMatch, SearchState};
+use crate::search::{SearchDirection, SearchInputEvent, SearchMatch, SearchMatchSide, SearchState};
 use crate::theme::ResolvedTheme;
 use crate::ui::char_display_width;
 use crate::verdict::{GateVerdictState, SessionSummary, VerdictSubmission};
@@ -217,6 +217,19 @@ pub enum SidebarRow {
     },
 }
 
+/// One side (left/old or right/new) of a paired side-by-side [`DiffRow::SplitLine`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SplitCell {
+    /// Index into [`diffvet_core::Hunk::lines`] for syntax & intra-line diff lookup.
+    pub line_index: usize,
+    /// Line kind (`Context`, `Added`, or `Removed`).
+    pub kind: DiffLineKind,
+    /// 1-based line number in this side's file (old line number for left, new line number for right).
+    pub line_no: Option<u32>,
+    /// Raw line content without diff prefix or trailing newline.
+    pub content: String,
+}
+
 /// A single rendered row inside the diff pane.
 ///
 /// Structured explicitly so future issues (#17 syntax highlighting & gutter, #18 Vim navigation
@@ -317,6 +330,15 @@ pub enum DiffRow {
         /// Raw line content without diff prefix or trailing newline.
         content: String,
     },
+    /// Paired left (old) and right (new) diff line rendered in side-by-side split layout.
+    SplitLine {
+        /// Enclosing hunk index.
+        hunk_index: usize,
+        /// Left (old) column cell, or `None` for an empty filler opposite a pure addition.
+        left: Option<SplitCell>,
+        /// Right (new) column cell, or `None` for an empty filler opposite a pure removal.
+        right: Option<SplitCell>,
+    },
     /// Compact inline smell finding banner anchored to a line or hunk.
     InlineFinding {
         /// Enclosing hunk index, if anchored to a specific hunk.
@@ -361,6 +383,11 @@ pub struct DiffViewState {
     pub max_old_line_no: u32,
     /// Maximum new-file line number in the active file (for gutter column sizing).
     pub max_new_line_no: u32,
+    /// Whether this view buffer was built with side-by-side split diff pairing enabled.
+    is_side_by_side: bool,
+    /// Set of hunk indices rendered in two-column side-by-side split mode (excluding hunks
+    /// auto-collapsed to a single full-width column because they are purely added or removed).
+    split_hunks: HashSet<usize>,
 }
 
 impl Default for DiffViewState {
@@ -377,6 +404,8 @@ impl Default for DiffViewState {
             max_content_width: 0,
             max_old_line_no: 0,
             max_new_line_no: 0,
+            is_side_by_side: false,
+            split_hunks: HashSet::new(),
         }
     }
 }
@@ -428,7 +457,8 @@ impl DiffViewState {
     }
 
     /// Builds a [`DiffViewState`] with full control over AST presentation mode (`raw_diff_mode`)
-    /// and per-block re-indented interior expansion state (`expanded_reindented_blocks`).
+    /// and per-block re-indented interior expansion state (`expanded_reindented_blocks`) using
+    /// unified single-column layout.
     #[expect(
         clippy::too_many_arguments,
         reason = "Pure diff-view builder receives immutable analysis, diff, fold/expansion sets, and presentation mode"
@@ -445,9 +475,43 @@ impl DiffViewState {
         raw_diff_mode: bool,
         expanded_reindented_blocks: &HashSet<(HunkId, usize)>,
     ) -> Self {
+        Self::for_file_with_layout(
+            file_analysis,
+            file_diff,
+            findings,
+            collapsed_hunks,
+            expanded_contexts,
+            comments,
+            viewport_height,
+            raw_diff_mode,
+            expanded_reindented_blocks,
+            false,
+        )
+    }
+
+    /// Builds a [`DiffViewState`] with full control over AST presentation mode, re-indented block
+    /// expansion state, and unified vs. side-by-side split layout.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Pure diff-view builder receives immutable analysis, diff, fold/expansion sets, and layout flags"
+    )]
+    #[must_use]
+    pub fn for_file_with_layout(
+        file_analysis: &FileAnalysis,
+        file_diff: &FileDiff,
+        findings: &[Finding],
+        collapsed_hunks: &HashSet<HunkId>,
+        expanded_contexts: &HashMap<HunkId, HunkContextExpansion>,
+        comments: &[CommentEntry],
+        viewport_height: usize,
+        raw_diff_mode: bool,
+        expanded_reindented_blocks: &HashSet<(HunkId, usize)>,
+        side_by_side: bool,
+    ) -> Self {
         let mut rows = Vec::new();
         let mut hunk_header_rows = Vec::new();
         let mut hunk_to_header_row = HashMap::new();
+        let mut split_hunks = HashSet::new();
         let mut max_old_line_no = 0u32;
         let mut max_new_line_no = 0u32;
 
@@ -467,9 +531,11 @@ impl DiffViewState {
                 comments,
                 raw_diff_mode,
                 expanded_reindented_blocks,
+                side_by_side,
                 &mut rows,
                 &mut hunk_header_rows,
                 &mut hunk_to_header_row,
+                &mut split_hunks,
                 &mut max_old_line_no,
                 &mut max_new_line_no,
             );
@@ -489,7 +555,28 @@ impl DiffViewState {
             max_content_width,
             max_old_line_no,
             max_new_line_no,
+            is_side_by_side: side_by_side,
+            split_hunks,
         }
+    }
+
+    /// Returns `true` when this diff view buffer was built with side-by-side split layout enabled.
+    #[must_use]
+    pub const fn is_side_by_side(&self) -> bool {
+        self.is_side_by_side
+    }
+
+    /// Returns `true` when `hunk_index` is rendered in two-column side-by-side split mode rather
+    /// than unified or single-column auto-collapsed mode.
+    #[must_use]
+    pub fn is_hunk_split(&self, hunk_index: usize) -> bool {
+        self.split_hunks.contains(&hunk_index)
+    }
+
+    /// Returns `true` when at least one hunk in the active file renders in two-column split mode.
+    #[must_use]
+    pub fn has_split_rows(&self) -> bool {
+        !self.split_hunks.is_empty()
     }
 
     /// Returns the top-level [`DiffRow::HunkHeader`] row index owning `hunk_index` (including
@@ -549,11 +636,7 @@ impl DiffViewState {
     /// Scrolls horizontally so the end of the cursor line (or longest line if the cursor line
     /// already fits) is visible at the right edge of the viewport (`$`).
     pub fn scroll_line_end(&mut self) {
-        let cursor_width = self
-            .rows
-            .get(self.cursor)
-            .and_then(row_code_content)
-            .map_or(0, sanitized_display_width);
+        let cursor_width = self.rows.get(self.cursor).map_or(0, row_max_display_width);
         let target = if cursor_width > self.viewport_content_width {
             cursor_width.saturating_sub(self.viewport_content_width)
         } else {
@@ -570,7 +653,28 @@ impl DiffViewState {
         start_byte: usize,
         end_byte: usize,
     ) {
-        let Some(content) = self.rows.get(row_index).and_then(row_code_content) else {
+        self.ensure_byte_span_visible_on_side(
+            row_index,
+            SearchMatchSide::Both,
+            start_byte,
+            end_byte,
+        );
+    }
+
+    /// Adjusts [`Self::horizontal_scroll`] so the byte range `start_byte..end_byte` on `side` of
+    /// `row_index` is visible within the current viewport column budget.
+    pub fn ensure_byte_span_visible_on_side(
+        &mut self,
+        row_index: usize,
+        side: SearchMatchSide,
+        start_byte: usize,
+        end_byte: usize,
+    ) {
+        let Some(content) = self
+            .rows
+            .get(row_index)
+            .and_then(|row| row_code_content_for_side(row, side))
+        else {
             return;
         };
         let clamped_start = start_byte.min(content.len());
@@ -689,6 +793,7 @@ impl DiffViewState {
         match self.rows.get(self.cursor)? {
             DiffRow::HunkHeader { hunk_index, .. }
             | DiffRow::DiffLine { hunk_index, .. }
+            | DiffRow::SplitLine { hunk_index, .. }
             | DiffRow::ExpandedContext { hunk_index, .. }
             | DiffRow::CollapsedReindented { hunk_index, .. }
             | DiffRow::ReindentedLine { hunk_index, .. } => Some(*hunk_index),
@@ -820,6 +925,8 @@ pub struct AppState {
     show_sidebar: bool,
     sidebar_width: Option<u16>,
     layout_body_width: u16,
+    diff_pane_inner_width: Option<usize>,
+    diff_layout: DiffLayout,
     show_mechanical: bool,
     presentation_mode: DiffPresentationMode,
     line_number_mode: LineNumberMode,
@@ -891,6 +998,7 @@ impl AppState {
         let compiled_language_overrides = input.config.languages.compile_overrides();
         let show_sidebar = input.config.ui.show_sidebar;
         let sidebar_width = input.config.ui.sidebar_width;
+        let diff_layout = input.config.ui.diff_layout;
         let initial_status_message = summarize_analyzer_warnings(&input.report);
         let mut state = Self {
             diff: input.diff,
@@ -905,6 +1013,8 @@ impl AppState {
             show_sidebar,
             sidebar_width,
             layout_body_width: 80,
+            diff_pane_inner_width: None,
+            diff_layout,
             show_mechanical: true,
             presentation_mode: DiffPresentationMode::Structured,
             line_number_mode,
@@ -1149,15 +1259,128 @@ impl AppState {
         self.line_number_mode
     }
 
-    /// Sets the active diff pane [`LineNumberMode`].
+    /// Sets the active diff pane [`LineNumberMode`] and resynchronizes side-by-side layout if a
+    /// pane width has been recorded.
     pub fn set_line_number_mode(&mut self, mode: LineNumberMode) {
         self.line_number_mode = mode;
+        if let Some(inner_width) = self.diff_pane_inner_width {
+            self.sync_diff_layout_for_pane_width(inner_width);
+        }
+    }
+
+    /// Returns the active configured/toggled [`DiffLayout`] preference (`unified`, `side-by-side`,
+    /// or `auto`).
+    #[must_use]
+    pub const fn diff_layout(&self) -> DiffLayout {
+        self.diff_layout
+    }
+
+    /// Returns `true` when side-by-side split diff display is effectively active for the current
+    /// layout preference and terminal/pane dimensions.
+    #[must_use]
+    pub fn is_side_by_side_effective(&self) -> bool {
+        self.is_side_by_side_for_metrics(
+            self.diff_view.max_old_line_no,
+            self.diff_view.max_new_line_no,
+            self.diff_view.rows.len(),
+        )
+    }
+
+    fn is_side_by_side_for_file(&self, file_diff: &FileDiff) -> bool {
+        let mut max_old = 0u32;
+        let mut max_new = 0u32;
+        let mut est_rows = 0usize;
+        for hunk in &file_diff.hunks {
+            est_rows = est_rows.saturating_add(1 + hunk.lines.len());
+            for line in &hunk.lines {
+                extend_max_line_nos(
+                    &mut max_old,
+                    &mut max_new,
+                    line.old_line_no,
+                    line.new_line_no,
+                );
+            }
+            if let Some(exp) = self.expanded_contexts.get(&hunk.id) {
+                est_rows = est_rows.saturating_add(exp.before_lines.len() + exp.after_lines.len());
+                for ctx in exp.before_lines.iter().chain(&exp.after_lines) {
+                    extend_max_line_nos(
+                        &mut max_old,
+                        &mut max_new,
+                        ctx.old_line_no,
+                        ctx.new_line_no,
+                    );
+                }
+            }
+        }
+        self.is_side_by_side_for_metrics(max_old, max_new, est_rows)
+    }
+
+    fn is_side_by_side_for_metrics(&self, max_old: u32, max_new: u32, total_rows: usize) -> bool {
+        let wants_split = match self.diff_layout {
+            DiffLayout::Unified => false,
+            DiffLayout::SideBySide => true,
+            DiffLayout::Auto => self.layout_body_width >= self.config.ui.side_by_side_min_width,
+        };
+        if !wants_split {
+            return false;
+        }
+        self.diff_pane_inner_width.is_none_or(|inner_width| {
+            let gutter = crate::ui::diff_pane::GutterMetrics::for_file(
+                self.line_number_mode,
+                max_old,
+                max_new,
+                total_rows,
+            );
+            crate::ui::side_by_side::can_render_split(inner_width, gutter)
+        })
+    }
+
+    /// Toggles live between unified and side-by-side split diff layouts (`S` /
+    /// [`KeyAction::ToggleDiffLayout`]), preserving the current cursor position.
+    pub fn toggle_diff_layout(&mut self) {
+        let next = match self.diff_layout {
+            DiffLayout::Unified => DiffLayout::SideBySide,
+            DiffLayout::SideBySide => DiffLayout::Unified,
+            DiffLayout::Auto => {
+                if self.is_side_by_side_effective() {
+                    DiffLayout::Unified
+                } else {
+                    DiffLayout::SideBySide
+                }
+            }
+        };
+        self.diff_layout = next;
+        let effective_split = self.is_side_by_side_effective();
+        if effective_split != self.diff_view.is_side_by_side() {
+            self.rebuild_current_diff_view_preserving_cursor();
+        }
+        self.status_message = Some(match next {
+            DiffLayout::Unified => "Diff layout: unified".to_owned(),
+            DiffLayout::SideBySide if effective_split => "Diff layout: side-by-side".to_owned(),
+            DiffLayout::SideBySide => {
+                "Diff layout: side-by-side (pane too narrow — showing unified)".to_owned()
+            }
+            DiffLayout::Auto => "Diff layout: auto".to_owned(),
+        });
+    }
+
+    /// Records the latest diff pane inner width (in cells) and synchronizes the diff view buffer
+    /// whenever terminal resizing or sidebar toggling crosses the side-by-side width threshold.
+    pub fn sync_diff_layout_for_pane_width(&mut self, inner_width: usize) {
+        self.diff_pane_inner_width = Some(inner_width);
+        let want_split = self.is_side_by_side_effective();
+        if want_split != self.diff_view.is_side_by_side() {
+            self.rebuild_current_diff_view_preserving_cursor();
+        }
     }
 
     /// Cycles the active diff pane line-number gutter mode (`hybrid` -> `absolute` -> `relative`
     /// -> `off` -> `hybrid`) and reports the new mode in the status bar.
     pub fn cycle_line_number_mode(&mut self) {
         self.line_number_mode = self.line_number_mode.next();
+        if let Some(inner_width) = self.diff_pane_inner_width {
+            self.sync_diff_layout_for_pane_width(inner_width);
+        }
         self.status_message = Some(format!("Line numbers: {}", self.line_number_mode));
     }
 
@@ -1802,12 +2025,14 @@ impl AppState {
 
                 let start = center.saturating_sub(5).max(hunk_start);
                 let end = start.saturating_add(MAX_CONTEXT_LINES).min(hunk_end);
-                let mut out = Vec::with_capacity(end.saturating_sub(start));
+                let mut out = Vec::with_capacity(end.saturating_sub(start).min(MAX_CONTEXT_LINES));
                 for row in &rows[start..end] {
-                    if let Some(formatted) = format_diff_row_for_editor(row) {
-                        out.push(formatted);
+                    if out.len() >= MAX_CONTEXT_LINES {
+                        break;
                     }
+                    push_diff_row_for_editor(row, &mut out);
                 }
+                out.truncate(MAX_CONTEXT_LINES);
                 out
             }
             CommentAnchor::File { path } => self
@@ -2104,6 +2329,10 @@ impl AppState {
                     old_line_no,
                     ..
                 } => *new_line_no == Some(line_no) || *old_line_no == Some(line_no),
+                DiffRow::SplitLine { left, right, .. } => {
+                    right.as_ref().is_some_and(|c| c.line_no == Some(line_no))
+                        || left.as_ref().is_some_and(|c| c.line_no == Some(line_no))
+                }
                 _ => false,
             }) {
                 self.diff_view.jump_to_row(row_idx);
@@ -2269,8 +2498,12 @@ impl AppState {
 
     fn focus_search_match(&mut self, m: SearchMatch) {
         self.diff_view.jump_to_row(m.row_index);
-        self.diff_view
-            .ensure_byte_span_visible(m.row_index, m.start_byte, m.end_byte);
+        self.diff_view.ensure_byte_span_visible_on_side(
+            m.row_index,
+            m.side,
+            m.start_byte,
+            m.end_byte,
+        );
     }
 
     fn restore_diff_position(&mut self, cursor: usize, scroll: usize, horizontal_offset: usize) {
@@ -2448,6 +2681,7 @@ impl AppState {
             KeyAction::SidebarGrow => self.grow_sidebar(repeat),
             KeyAction::SidebarShrink => self.shrink_sidebar(repeat),
             KeyAction::ToggleLineNumbers => self.cycle_line_number_mode(),
+            KeyAction::ToggleDiffLayout => self.toggle_diff_layout(),
             KeyAction::ToggleRawDiff => self.toggle_raw_diff_mode(),
             KeyAction::ExpandContext => self.expand_active_hunk_context(),
             KeyAction::GateVerdict => self.open_gate_verdict(),
@@ -2570,9 +2804,10 @@ impl AppState {
 
         let file_index = file_analysis.file_index;
         let prev_content_width = self.diff_view.viewport_content_width;
+        let side_by_side = self.is_side_by_side_for_file(file_diff);
         self.selected_file_idx = Some(analysis_index);
         self.visited_files.insert(analysis_index);
-        self.diff_view = DiffViewState::for_file_with_presentation(
+        self.diff_view = DiffViewState::for_file_with_layout(
             file_analysis,
             file_diff,
             &self.report.findings,
@@ -2582,6 +2817,7 @@ impl AppState {
             self.diff_view.viewport_height,
             self.is_raw_diff_mode(),
             &self.expanded_reindented_blocks,
+            side_by_side,
         );
         self.diff_view
             .set_viewport_content_width(prev_content_width);
@@ -3061,7 +3297,10 @@ impl AppState {
         }
 
         // 2. Directly on a diff line with finding(s) immediately following it.
-        if matches!(rows.get(cursor), Some(DiffRow::DiffLine { .. })) {
+        if matches!(
+            rows.get(cursor),
+            Some(DiffRow::DiffLine { .. } | DiffRow::SplitLine { .. })
+        ) {
             let mut anchored = Vec::new();
             for row in rows.iter().skip(cursor + 1) {
                 if let DiffRow::InlineFinding { finding_index, .. } = row {
@@ -3223,27 +3462,10 @@ impl AppState {
             self.rebuild_current_diff_view_on_hunk(hunk_idx);
         }
 
-        let anchor_line = match self.diff_view.rows.get(self.diff_view.cursor) {
-            Some(
-                DiffRow::DiffLine {
-                    old_line_no,
-                    new_line_no,
-                    ..
-                }
-                | DiffRow::ExpandedContext {
-                    old_line_no,
-                    new_line_no,
-                    ..
-                },
-            ) => {
-                if file_status == FileStatus::Deleted {
-                    *old_line_no
-                } else {
-                    new_line_no.or(*old_line_no)
-                }
-            }
-            _ => None,
-        };
+        let anchor_line = anchor_line_for_context_expansion(
+            self.diff_view.rows.get(self.diff_view.cursor),
+            file_status,
+        );
 
         let outcome = {
             let Some(file_diff) = self.diff.files.get(file_index) else {
@@ -3410,7 +3632,8 @@ impl AppState {
         let prev_scroll = self.diff_view.scroll_offset;
         let prev_horizontal_offset = self.diff_view.horizontal_scroll;
         let prev_content_width = self.diff_view.viewport_content_width;
-        self.diff_view = DiffViewState::for_file_with_presentation(
+        let side_by_side = self.is_side_by_side_for_file(file_diff);
+        self.diff_view = DiffViewState::for_file_with_layout(
             file_analysis,
             file_diff,
             &self.report.findings,
@@ -3420,6 +3643,7 @@ impl AppState {
             self.diff_view.viewport_height,
             self.is_raw_diff_mode(),
             &self.expanded_reindented_blocks,
+            side_by_side,
         );
         self.diff_view.scroll_offset = prev_scroll;
         self.diff_view.horizontal_scroll = prev_horizontal_offset;
@@ -3454,8 +3678,9 @@ impl AppState {
         let prev_scroll = self.diff_view.scroll_offset;
         let prev_horizontal_offset = self.diff_view.horizontal_scroll;
         let prev_content_width = self.diff_view.viewport_content_width;
+        let side_by_side = self.is_side_by_side_for_file(file_diff);
 
-        self.diff_view = DiffViewState::for_file_with_presentation(
+        self.diff_view = DiffViewState::for_file_with_layout(
             file_analysis,
             file_diff,
             &self.report.findings,
@@ -3465,6 +3690,7 @@ impl AppState {
             self.diff_view.viewport_height,
             self.is_raw_diff_mode(),
             &self.expanded_reindented_blocks,
+            side_by_side,
         );
 
         let restored_row = anchor_key
@@ -3875,6 +4101,7 @@ const fn action_allows_repeat(action: KeyAction) -> bool {
         | KeyAction::ToggleMechanical
         | KeyAction::ToggleSidebar
         | KeyAction::ToggleLineNumbers
+        | KeyAction::ToggleDiffLayout
         | KeyAction::ToggleRawDiff
         | KeyAction::ExpandContext
         | KeyAction::GateVerdict
@@ -3905,6 +4132,11 @@ enum CursorAnchor {
     CollapsedReindented(usize, usize),
     ReindentedLine(usize, usize),
     DiffLine(usize, usize),
+    SplitLine {
+        hunk_index: usize,
+        left_line_index: Option<usize>,
+        right_line_index: Option<usize>,
+    },
     InlineFinding(usize),
     InlineComment(usize),
     ExpandedContext(usize, Option<u32>, Option<u32>),
@@ -3932,6 +4164,15 @@ impl CursorAnchor {
                 line_index,
                 ..
             } => Self::DiffLine(*hunk_index, *line_index),
+            DiffRow::SplitLine {
+                hunk_index,
+                left,
+                right,
+            } => Self::SplitLine {
+                hunk_index: *hunk_index,
+                left_line_index: left.as_ref().map(|c| c.line_index),
+                right_line_index: right.as_ref().map(|c| c.line_index),
+            },
             DiffRow::InlineFinding { finding_index, .. } => Self::InlineFinding(*finding_index),
             DiffRow::InlineComment { comment_id, .. } => Self::InlineComment(*comment_id),
             DiffRow::ExpandedContext {
@@ -3988,6 +4229,53 @@ impl CursorAnchor {
                 },
             ) => ha == *hb && la == *lb,
             (
+                Self::DiffLine(ha, la) | Self::ReindentedLine(ha, la),
+                DiffRow::SplitLine {
+                    hunk_index: hb,
+                    left,
+                    right,
+                },
+            ) => {
+                ha == *hb
+                    && (right.as_ref().is_some_and(|c| c.line_index == la)
+                        || left.as_ref().is_some_and(|c| c.line_index == la))
+            }
+            (
+                Self::SplitLine {
+                    hunk_index: ha,
+                    left_line_index,
+                    right_line_index,
+                },
+                DiffRow::DiffLine {
+                    hunk_index: hb,
+                    line_index: lb,
+                    ..
+                }
+                | DiffRow::ReindentedLine {
+                    hunk_index: hb,
+                    line_index: lb,
+                    ..
+                },
+            ) => ha == *hb && right_line_index.or(left_line_index) == Some(*lb),
+            (
+                Self::SplitLine {
+                    hunk_index: ha,
+                    left_line_index,
+                    right_line_index,
+                },
+                DiffRow::SplitLine {
+                    hunk_index: hb,
+                    left,
+                    right,
+                },
+            ) => {
+                ha == *hb
+                    && ((right_line_index.is_some()
+                        && right.as_ref().map(|c| c.line_index) == right_line_index)
+                        || (left_line_index.is_some()
+                            && left.as_ref().map(|c| c.line_index) == left_line_index))
+            }
+            (
                 Self::ExpandedContext(ha, oa, na),
                 DiffRow::ExpandedContext {
                     hunk_index: hb,
@@ -4015,7 +4303,9 @@ fn append_expanded_hunk_body(
     findings: &[Finding],
     hunk_comments: &HunkComments,
     expansion: Option<&HunkContextExpansion>,
+    side_by_side: bool,
     rows: &mut Vec<DiffRow>,
+    split_hunks: &mut HashSet<usize>,
     max_old_line_no: &mut u32,
     max_new_line_no: &mut u32,
 ) {
@@ -4048,6 +4338,20 @@ fn append_expanded_hunk_body(
     let (anchored_findings, trailing_findings) =
         anchor_hunk_findings(effective_lines, hunk_finding_indices, findings);
 
+    // Emit diff lines and line-anchored findings/comments separately from hunk-trailing
+    // annotations so side-by-side run pairing never absorbs hunk-trailing findings/comments onto
+    // the final Added/Removed line of an EOF change run.
+    let mut line_rows_buf = if side_by_side {
+        Vec::with_capacity(effective_lines.len())
+    } else {
+        Vec::new()
+    };
+    let line_target = if side_by_side {
+        &mut line_rows_buf
+    } else {
+        &mut *rows
+    };
+
     if reindented_blocks.is_empty() {
         for (line_idx, line) in effective_lines.iter().enumerate() {
             emit_plain_diff_line(
@@ -4056,7 +4360,7 @@ fn append_expanded_hunk_body(
                 line,
                 &anchored_findings,
                 hunk_comments,
-                rows,
+                line_target,
             );
         }
     } else {
@@ -4068,8 +4372,16 @@ fn append_expanded_hunk_body(
             expanded_reindented_blocks,
             &anchored_findings,
             hunk_comments,
-            rows,
+            line_target,
         );
+    }
+
+    if side_by_side {
+        let (transformed, is_split) = crate::ui::side_by_side::transform_hunk_rows(line_rows_buf);
+        if is_split {
+            split_hunks.insert(hunk_idx);
+        }
+        rows.extend(transformed);
     }
 
     for finding_index in trailing_findings {
@@ -4740,7 +5052,7 @@ fn build_effective_hunk_lines<'a>(
 
 #[expect(
     clippy::too_many_arguments,
-    reason = "Pure hunk-list builder coordinates slider refinement, orphan-delimiter grouping, and re-indentation collapsing"
+    reason = "Pure hunk-list builder coordinates slider refinement, orphan-delimiter grouping, re-indentation collapsing, and split layout"
 )]
 fn append_file_hunk_rows(
     file_analysis: &FileAnalysis,
@@ -4751,9 +5063,11 @@ fn append_file_hunk_rows(
     comments: &[CommentEntry],
     raw_diff_mode: bool,
     expanded_reindented_blocks: &HashSet<(HunkId, usize)>,
+    side_by_side: bool,
     rows: &mut Vec<DiffRow>,
     hunk_header_rows: &mut Vec<usize>,
     hunk_to_header_row: &mut HashMap<usize, usize>,
+    split_hunks: &mut HashSet<usize>,
     max_old_line_no: &mut u32,
     max_new_line_no: &mut u32,
 ) {
@@ -4833,7 +5147,9 @@ fn append_file_hunk_rows(
                 findings,
                 &file_hunk_comments[hunk_idx],
                 expansion,
+                side_by_side,
                 rows,
+                split_hunks,
                 max_old_line_no,
                 max_new_line_no,
             );
@@ -4848,7 +5164,9 @@ fn append_file_hunk_rows(
                 expanded_contexts,
                 expanded_reindented_blocks,
                 findings,
+                side_by_side,
                 rows,
+                split_hunks,
                 max_old_line_no,
                 max_new_line_no,
             );
@@ -4926,7 +5244,9 @@ fn append_grouped_member_bodies(
     expanded_contexts: &HashMap<HunkId, HunkContextExpansion>,
     expanded_reindented_blocks: &HashSet<(HunkId, usize)>,
     findings: &[Finding],
+    side_by_side: bool,
     rows: &mut Vec<DiffRow>,
+    split_hunks: &mut HashSet<usize>,
     max_old_line_no: &mut u32,
     max_new_line_no: &mut u32,
 ) {
@@ -4959,10 +5279,68 @@ fn append_grouped_member_bodies(
             findings,
             &file_hunk_comments[member_idx],
             member_expansion,
+            side_by_side,
             rows,
+            split_hunks,
             max_old_line_no,
             max_new_line_no,
         );
+    }
+}
+
+fn anchor_line_for_context_expansion(
+    row: Option<&DiffRow>,
+    file_status: FileStatus,
+) -> Option<u32> {
+    match row? {
+        DiffRow::DiffLine {
+            old_line_no,
+            new_line_no,
+            ..
+        }
+        | DiffRow::ExpandedContext {
+            old_line_no,
+            new_line_no,
+            ..
+        } => {
+            if file_status == FileStatus::Deleted {
+                *old_line_no
+            } else {
+                new_line_no.or(*old_line_no)
+            }
+        }
+        DiffRow::SplitLine { left, right, .. } => {
+            let old_no = left.as_ref().and_then(|c| c.line_no);
+            let new_no = right.as_ref().and_then(|c| c.line_no);
+            if file_status == FileStatus::Deleted {
+                old_no
+            } else {
+                new_no.or(old_no)
+            }
+        }
+        _ => None,
+    }
+}
+
+fn push_line_span_and_hunk_anchors(
+    line_span: Option<(u32, u32)>,
+    hunk_index: usize,
+    path: &Path,
+    file_diff: Option<&FileDiff>,
+    options: &mut Vec<CommentAnchor>,
+) {
+    if let Some((line_start, line_end)) = line_span {
+        push_unique_anchor(
+            options,
+            CommentAnchor::LineRange {
+                path: path.to_path_buf(),
+                line_start,
+                line_end,
+            },
+        );
+    }
+    if let Some(hunk_anchor) = file_diff.and_then(|fd| build_hunk_anchor(path, fd, hunk_index)) {
+        push_unique_anchor(options, hunk_anchor);
     }
 }
 
@@ -4992,21 +5370,20 @@ fn push_cursor_row_anchors(
             new_line_no,
             ..
         } => {
-            if let Some(line_no) = new_line_no.or(*old_line_no) {
-                push_unique_anchor(
-                    options,
-                    CommentAnchor::LineRange {
-                        path: path.to_path_buf(),
-                        line_start: line_no,
-                        line_end: line_no,
-                    },
-                );
-            }
-            if let Some(hunk_anchor) =
-                file_diff.and_then(|fd| build_hunk_anchor(path, fd, *hunk_index))
-            {
-                push_unique_anchor(options, hunk_anchor);
-            }
+            let span = new_line_no.or(*old_line_no).map(|n| (n, n));
+            push_line_span_and_hunk_anchors(span, *hunk_index, path, file_diff, options);
+        }
+        DiffRow::SplitLine {
+            hunk_index,
+            left,
+            right,
+        } => {
+            let span = right
+                .as_ref()
+                .and_then(|c| c.line_no)
+                .or_else(|| left.as_ref().and_then(|c| c.line_no))
+                .map(|n| (n, n));
+            push_line_span_and_hunk_anchors(span, *hunk_index, path, file_diff, options);
         }
         DiffRow::CollapsedReindented {
             hunk_index,
@@ -5014,30 +5391,18 @@ fn push_cursor_row_anchors(
             new_line_span,
             ..
         } => {
-            if let Some((line_start, line_end)) = new_line_span.or(*old_line_span) {
-                push_unique_anchor(
-                    options,
-                    CommentAnchor::LineRange {
-                        path: path.to_path_buf(),
-                        line_start,
-                        line_end,
-                    },
-                );
-            }
-            if let Some(hunk_anchor) =
-                file_diff.and_then(|fd| build_hunk_anchor(path, fd, *hunk_index))
-            {
-                push_unique_anchor(options, hunk_anchor);
-            }
+            push_line_span_and_hunk_anchors(
+                new_line_span.or(*old_line_span),
+                *hunk_index,
+                path,
+                file_diff,
+                options,
+            );
         }
         DiffRow::GroupedHunkSeparator {
             member_hunk_index, ..
         } => {
-            if let Some(hunk_anchor) =
-                file_diff.and_then(|fd| build_hunk_anchor(path, fd, *member_hunk_index))
-            {
-                push_unique_anchor(options, hunk_anchor);
-            }
+            push_line_span_and_hunk_anchors(None, *member_hunk_index, path, file_diff, options);
         }
         DiffRow::InlineFinding {
             hunk_index,
@@ -5054,19 +5419,11 @@ fn push_cursor_row_anchors(
                 );
             }
             if let Some(h_idx) = hunk_index {
-                if let Some(hunk_anchor) =
-                    file_diff.and_then(|fd| build_hunk_anchor(path, fd, *h_idx))
-                {
-                    push_unique_anchor(options, hunk_anchor);
-                }
+                push_line_span_and_hunk_anchors(None, *h_idx, path, file_diff, options);
             }
         }
         DiffRow::HunkHeader { hunk_index, .. } => {
-            if let Some(hunk_anchor) =
-                file_diff.and_then(|fd| build_hunk_anchor(path, fd, *hunk_index))
-            {
-                push_unique_anchor(options, hunk_anchor);
-            }
+            push_line_span_and_hunk_anchors(None, *hunk_index, path, file_diff, options);
         }
         DiffRow::InlineComment { .. } | DiffRow::Notice(_) => {}
     }
@@ -5127,6 +5484,7 @@ fn row_belongs_to_hunk(row: &DiffRow, target_hunk: usize) -> bool {
     match row {
         DiffRow::HunkHeader { hunk_index, .. }
         | DiffRow::DiffLine { hunk_index, .. }
+        | DiffRow::SplitLine { hunk_index, .. }
         | DiffRow::ExpandedContext { hunk_index, .. }
         | DiffRow::CollapsedReindented { hunk_index, .. }
         | DiffRow::ReindentedLine { hunk_index, .. } => *hunk_index == target_hunk,
@@ -5142,10 +5500,34 @@ fn row_belongs_to_hunk(row: &DiffRow, target_hunk: usize) -> bool {
     }
 }
 
-fn format_diff_row_for_editor(row: &DiffRow) -> Option<String> {
+fn extend_max_line_nos(
+    max_old: &mut u32,
+    max_new: &mut u32,
+    old_line_no: Option<u32>,
+    new_line_no: Option<u32>,
+) {
+    if let Some(n) = old_line_no {
+        *max_old = (*max_old).max(n);
+    }
+    if let Some(n) = new_line_no {
+        *max_new = (*max_new).max(n);
+    }
+}
+
+fn push_formatted_editor_line(
+    out: &mut Vec<String>,
+    line_no: Option<u32>,
+    sign: char,
+    content: &str,
+) {
+    let num = line_no.map_or_else(|| "    ".to_owned(), |n| format!("{n:>4}"));
+    out.push(format!("{num} | {sign}{content}"));
+}
+
+fn push_diff_row_for_editor(row: &DiffRow, out: &mut Vec<String>) {
     match row {
         DiffRow::HunkHeader { header, .. } | DiffRow::GroupedHunkSeparator { header, .. } => {
-            Some(header.clone())
+            out.push(header.clone());
         }
         DiffRow::DiffLine {
             kind,
@@ -5159,10 +5541,28 @@ fn format_diff_row_for_editor(row: &DiffRow) -> Option<String> {
                 DiffLineKind::Removed => '-',
                 DiffLineKind::Context => ' ',
             };
-            let line_no = new_line_no
-                .or(*old_line_no)
-                .map_or_else(|| "    ".to_owned(), |n| format!("{n:>4}"));
-            Some(format!("{line_no} | {sign}{content}"))
+            push_formatted_editor_line(out, new_line_no.or(*old_line_no), sign, content);
+        }
+        DiffRow::SplitLine { left, right, .. } => {
+            if matches!(
+                (left, right),
+                (Some(l), Some(r))
+                    if l.kind == DiffLineKind::Context
+                        && r.kind == DiffLineKind::Context
+                        && l.content == r.content
+            ) {
+                if let Some(r) = right {
+                    let line_no = r.line_no.or_else(|| left.as_ref().and_then(|l| l.line_no));
+                    push_formatted_editor_line(out, line_no, ' ', &r.content);
+                }
+            } else {
+                if let Some(l) = left {
+                    push_formatted_editor_line(out, l.line_no, '-', &l.content);
+                }
+                if let Some(r) = right {
+                    push_formatted_editor_line(out, r.line_no, '+', &r.content);
+                }
+            }
         }
         DiffRow::ExpandedContext {
             old_line_no,
@@ -5176,18 +5576,15 @@ fn format_diff_row_for_editor(row: &DiffRow) -> Option<String> {
             content,
             ..
         } => {
-            let line_no = new_line_no
-                .or(*old_line_no)
-                .map_or_else(|| "    ".to_owned(), |n| format!("{n:>4}"));
-            Some(format!("{line_no} |  {content}"))
+            push_formatted_editor_line(out, new_line_no.or(*old_line_no), ' ', content);
         }
         DiffRow::CollapsedReindented { line_count, .. } => {
             let noun = if *line_count == 1 { "line" } else { "lines" };
-            Some(format!(
+            out.push(format!(
                 "     | ⋯ {line_count} unchanged re-indented {noun}"
-            ))
+            ));
         }
-        DiffRow::InlineFinding { .. } | DiffRow::InlineComment { .. } | DiffRow::Notice(_) => None,
+        DiffRow::InlineFinding { .. } | DiffRow::InlineComment { .. } | DiffRow::Notice(_) => {}
     }
 }
 
@@ -5212,11 +5609,21 @@ fn format_hunk_editor_context(hunk: &Hunk, max_lines: usize) -> Vec<String> {
     out
 }
 
-fn row_code_content(row: &DiffRow) -> Option<&str> {
+fn row_code_content_for_side(row: &DiffRow, side: SearchMatchSide) -> Option<&str> {
     match row {
         DiffRow::DiffLine { content, .. }
         | DiffRow::ExpandedContext { content, .. }
         | DiffRow::ReindentedLine { content, .. } => Some(content.as_str()),
+        DiffRow::SplitLine { left, right, .. } => match side {
+            SearchMatchSide::Left => left
+                .as_ref()
+                .map(|c| c.content.as_str())
+                .or_else(|| right.as_ref().map(|c| c.content.as_str())),
+            SearchMatchSide::Right | SearchMatchSide::Both => right
+                .as_ref()
+                .map(|c| c.content.as_str())
+                .or_else(|| left.as_ref().map(|c| c.content.as_str())),
+        },
         DiffRow::HunkHeader { .. }
         | DiffRow::GroupedHunkSeparator { .. }
         | DiffRow::CollapsedReindented { .. }
@@ -5226,12 +5633,31 @@ fn row_code_content(row: &DiffRow) -> Option<&str> {
     }
 }
 
+fn row_max_display_width(row: &DiffRow) -> usize {
+    match row {
+        DiffRow::DiffLine { content, .. }
+        | DiffRow::ExpandedContext { content, .. }
+        | DiffRow::ReindentedLine { content, .. } => sanitized_display_width(content),
+        DiffRow::SplitLine { left, right, .. } => {
+            let lw = left
+                .as_ref()
+                .map_or(0, |c| sanitized_display_width(&c.content));
+            let rw = right
+                .as_ref()
+                .map_or(0, |c| sanitized_display_width(&c.content));
+            lw.max(rw)
+        }
+        DiffRow::HunkHeader { .. }
+        | DiffRow::GroupedHunkSeparator { .. }
+        | DiffRow::CollapsedReindented { .. }
+        | DiffRow::InlineFinding { .. }
+        | DiffRow::InlineComment { .. }
+        | DiffRow::Notice(_) => 0,
+    }
+}
+
 fn compute_max_content_width(rows: &[DiffRow]) -> usize {
-    rows.iter()
-        .filter_map(row_code_content)
-        .map(sanitized_display_width)
-        .max()
-        .unwrap_or(0)
+    rows.iter().map(row_max_display_width).max().unwrap_or(0)
 }
 
 fn sanitized_display_width(text: &str) -> usize {

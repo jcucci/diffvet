@@ -83,6 +83,8 @@ pub enum KeyAction {
     SidebarShrink,
     /// Cycle diff pane line-number gutter mode (`#`).
     ToggleLineNumbers,
+    /// Toggle unified vs side-by-side split diff layout (`S`).
+    ToggleDiffLayout,
     /// Toggle raw uncollapsed unified diff view (`R`).
     ToggleRawDiff,
     /// Expand surrounding diff/AST context (`e`).
@@ -134,6 +136,7 @@ impl KeyAction {
         Self::SidebarGrow,
         Self::SidebarShrink,
         Self::ToggleLineNumbers,
+        Self::ToggleDiffLayout,
         Self::ToggleRawDiff,
         Self::ExpandContext,
         Self::GateVerdict,
@@ -181,6 +184,7 @@ impl KeyAction {
             Self::SidebarGrow => "sidebar_grow",
             Self::SidebarShrink => "sidebar_shrink",
             Self::ToggleLineNumbers => "toggle_line_numbers",
+            Self::ToggleDiffLayout => "toggle_diff_layout",
             Self::ToggleRawDiff => "toggle_raw_diff",
             Self::ExpandContext => "expand_context",
             Self::GateVerdict => "gate_verdict",
@@ -229,6 +233,7 @@ impl KeyAction {
             Self::SidebarGrow => ">",
             Self::SidebarShrink => "<",
             Self::ToggleLineNumbers => "#",
+            Self::ToggleDiffLayout => "S",
             Self::ToggleRawDiff => "R",
             Self::ExpandContext => "e",
             Self::GateVerdict => "v",
@@ -279,6 +284,7 @@ impl FromStr for KeyAction {
             "sidebar_grow" => Ok(Self::SidebarGrow),
             "sidebar_shrink" => Ok(Self::SidebarShrink),
             "toggle_line_numbers" => Ok(Self::ToggleLineNumbers),
+            "toggle_diff_layout" => Ok(Self::ToggleDiffLayout),
             "toggle_raw_diff" => Ok(Self::ToggleRawDiff),
             "expand_context" => Ok(Self::ExpandContext),
             "gate_verdict" => Ok(Self::GateVerdict),
@@ -883,6 +889,7 @@ mod tests {
         assert_eq!(config.get(KeyAction::SidebarGrow).to_string(), ">");
         assert_eq!(config.get(KeyAction::SidebarShrink).to_string(), "<");
         assert_eq!(config.get(KeyAction::ToggleLineNumbers).to_string(), "#");
+        assert_eq!(config.get(KeyAction::ToggleDiffLayout).to_string(), "S");
         assert_eq!(
             "toggle_sidebar".parse::<KeyAction>(),
             Ok(KeyAction::ToggleSidebar)
@@ -898,6 +905,10 @@ mod tests {
         assert_eq!(
             "toggle_line_numbers".parse::<KeyAction>(),
             Ok(KeyAction::ToggleLineNumbers)
+        );
+        assert_eq!(
+            "toggle_diff_layout".parse::<KeyAction>(),
+            Ok(KeyAction::ToggleDiffLayout)
         );
         for &action in KeyAction::ALL {
             assert_eq!(action.as_str().parse::<KeyAction>(), Ok(action));
