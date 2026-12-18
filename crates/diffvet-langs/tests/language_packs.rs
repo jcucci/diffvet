@@ -3386,6 +3386,11 @@ fn formatting_only_and_semantic_diffs_verified_across_all_eight_new_formats() {
     feature = "lang-ruby",
     feature = "lang-php",
     feature = "lang-swift",
+    feature = "lang-fsharp",
+    feature = "lang-scala",
+    feature = "lang-elixir",
+    feature = "lang-dart",
+    feature = "lang-zig",
 ))]
 mod wave1_helpers {
     use std::path::Path;
@@ -4084,4 +4089,605 @@ function inspect($catalog, $dialog, $logger) {
         .filter_map(|c| c.text(src))
         .collect();
     assert_eq!(logs, vec!["$logger->info('real log')"]);
+}
+
+#[cfg(feature = "lang-fsharp")]
+mod fsharp_tests {
+    use diffvet_langs::{CaptureKind, HighlightKind, HunkLineSpan};
+
+    use super::wave1_helpers::{Wave1PackDetails, assert_wave1_pack_details};
+
+    const SPEC: Wave1PackDetails<'static> = Wave1PackDetails {
+        path: "src/Billing.fs",
+        src: r#"open System
+
+// Plain comment
+#nowarn "0044"
+
+type Billing() =
+    member this.Charge(amount: int) =
+        try
+            printfn "charging %d" amount
+            amount * 2
+        with
+        | :? Exception -> 0
+
+let private helper x = x + 1
+
+[<Fact>]
+let verifiesCharge () =
+    Assert.Equal(20, helper 19)
+"#,
+        exact_captures: &[
+            (CaptureKind::CatchBlock, 1),
+            (CaptureKind::TestFn, 1),
+            (CaptureKind::Assertion, 1),
+            (CaptureKind::LogCall, 1),
+            (CaptureKind::Visibility, 1),
+            (CaptureKind::FunctionDef, 3),
+            (CaptureKind::Suppression, 1),
+        ],
+        min_visibility: 1,
+        symbol_line: 9,
+        expected_fn: "Charge",
+        expected_type: "Billing",
+        clean_path: "src/Math.fs",
+        clean_src: "// Plain note\nlet add a b = a + b\n",
+        import_case: Some((
+            "src/Run.fs",
+            "module Run\nopen System\nlet run () = 1\n",
+            "module Run\nopen System\nopen System.IO\nlet run () = 1\n",
+            HunkLineSpan::from_counts(2, 1, 2, 2),
+        )),
+        highlight_tokens: &[
+            (HighlightKind::Keyword, "member"),
+            (HighlightKind::Type, "Billing"),
+        ],
+    };
+
+    #[test]
+    fn fsharp_positive_negative_captures_symbols_imports_and_highlights() {
+        assert_wave1_pack_details(&SPEC);
+    }
+
+    #[test]
+    fn fsharp_catch_rethrow_does_not_false_match_fail_variable_or_nested_try() {
+        use std::path::Path;
+
+        use diffvet_langs::LanguageRegistry;
+
+        let src = r"module Handling
+
+let run fail work fallback =
+    let a =
+        try
+            work ()
+        with
+        | _ -> fail
+
+    let b =
+        try
+            work ()
+        with
+        | _ ->
+            try
+                fallback ()
+            with
+            | _ -> 0
+
+    let c =
+        try
+            work ()
+        with
+        | ex -> raise ex
+
+    (a, b, c)
+";
+        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let parsed = registry
+            .parse_for_path(Path::new("src/Handling.fs"), src)
+            .unwrap()
+            .unwrap();
+        let catches = parsed.catch_blocks();
+        assert_eq!(catches.len(), 4);
+        // `| _ -> fail` (variable) must not be treated as rethrow
+        assert!(!catches[0].has_rethrow);
+        // Outer catch containing nested `try ... with` must not be treated as rethrow
+        assert!(!catches[1].has_rethrow);
+        // Inner catch returning 0 is swallowed, no rethrow
+        assert!(!catches[2].has_rethrow);
+        // `| ex -> raise ex` is a real rethrow
+        assert!(catches[3].has_rethrow);
+    }
+}
+
+#[cfg(feature = "lang-scala")]
+mod scala_tests {
+    use diffvet_langs::{CaptureKind, HighlightKind, HunkLineSpan};
+
+    use super::wave1_helpers::{Wave1PackDetails, assert_wave1_pack_details};
+
+    const SPEC: Wave1PackDetails<'static> = Wave1PackDetails {
+        path: "src/Billing.scala",
+        src: r#"import scala.util.Try
+
+// Plain comment
+class Billing {
+  @nowarn
+  private def helper(x: Int): Int = x + 1
+
+  def charge(amount: Int): Int = {
+    try {
+      println("charging")
+      helper(amount)
+    } catch {
+      case _: Exception => 0
+    }
+  }
+
+  test("verifies charge") {
+    assertEquals(20, charge(19))
+  }
+}
+"#,
+        exact_captures: &[
+            (CaptureKind::CatchBlock, 1),
+            (CaptureKind::TestFn, 1),
+            (CaptureKind::Assertion, 1),
+            (CaptureKind::LogCall, 1),
+            (CaptureKind::Visibility, 1),
+            (CaptureKind::FunctionDef, 2),
+            (CaptureKind::Suppression, 1),
+        ],
+        min_visibility: 1,
+        symbol_line: 10,
+        expected_fn: "charge",
+        expected_type: "Billing",
+        clean_path: "src/Math.scala",
+        clean_src: "// Plain note\nobject Math { def add(a: Int, b: Int): Int = a + b }\n",
+        import_case: Some((
+            "src/Run.scala",
+            "import scala.util.Try\n\nobject Run { def run(): Int = 1 }\n",
+            "import scala.util.Try\nimport scala.util.Success\n\nobject Run { def run(): Int = 1 }\n",
+            HunkLineSpan::from_counts(1, 1, 1, 2),
+        )),
+        highlight_tokens: &[
+            (HighlightKind::Keyword, "def"),
+            (HighlightKind::Type, "Billing"),
+        ],
+    };
+
+    #[test]
+    fn scala_positive_negative_captures_symbols_imports_and_highlights() {
+        assert_wave1_pack_details(&SPEC);
+    }
+
+    #[test]
+    fn scala_nested_try_in_catch_is_not_rethrow_and_bdd_only_captures_in_cases() {
+        use std::path::Path;
+
+        use diffvet_langs::{CaptureKind, LanguageRegistry};
+
+        let src = r#"class StackSpec {
+  "A Stack" should {
+    "pop values" in {
+      "foo" should be("foo")
+      assert(true)
+    }
+  }
+
+  def fallback(): Int = {
+    try {
+      1
+    } catch {
+      case _: Exception =>
+        try { 2 } catch { case _: Exception => 0 }
+    }
+  }
+}
+"#;
+        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let parsed = registry
+            .parse_for_path(Path::new("src/StackSpec.scala"), src)
+            .unwrap()
+            .unwrap();
+        assert_eq!(parsed.captures_of(CaptureKind::TestFn).len(), 1);
+        let catches = parsed.catch_blocks();
+        assert_eq!(catches.len(), 2);
+        assert!(!catches[0].has_rethrow);
+        assert!(!catches[1].has_rethrow);
+    }
+}
+
+#[cfg(feature = "lang-elixir")]
+mod elixir_tests {
+    use diffvet_langs::{CaptureKind, HighlightKind, HunkLineSpan};
+
+    use super::wave1_helpers::{Wave1PackDetails, assert_wave1_pack_details};
+
+    const SPEC: Wave1PackDetails<'static> = Wave1PackDetails {
+        path: "lib/billing.ex",
+        src: r#"defmodule Billing do
+  require Logger
+
+  # Plain comment
+  # credo:disable-for-next-line
+  def charge(amount) do
+    try do
+      Logger.info("charging")
+      helper(amount)
+    rescue
+      _ -> 0
+    end
+  end
+
+  defp helper(x), do: x + 1
+
+  test "verifies charge" do
+    assert charge(10) == 11
+  end
+end
+"#,
+        exact_captures: &[
+            (CaptureKind::CatchBlock, 1),
+            (CaptureKind::TestFn, 1),
+            (CaptureKind::Assertion, 1),
+            (CaptureKind::LogCall, 1),
+            (CaptureKind::Visibility, 2),
+            (CaptureKind::FunctionDef, 2),
+            (CaptureKind::Suppression, 1),
+        ],
+        min_visibility: 2,
+        symbol_line: 8,
+        expected_fn: "charge",
+        expected_type: "Billing",
+        clean_path: "lib/math.ex",
+        clean_src: "# Plain note\ndefmodule Math do\n  def add(a, b), do: a + b\nend\n",
+        import_case: Some((
+            "lib/run.ex",
+            "defmodule Run do\n  alias App.Alpha\n  def run, do: 1\nend\n",
+            "defmodule Run do\n  alias App.Alpha\n  import Enum\n  def run, do: 1\nend\n",
+            HunkLineSpan::from_counts(2, 1, 2, 2),
+        )),
+        highlight_tokens: &[
+            (HighlightKind::Keyword, "defmodule"),
+            (HighlightKind::Type, "Billing"),
+        ],
+    };
+
+    #[test]
+    fn elixir_positive_negative_captures_symbols_imports_and_highlights() {
+        assert_wave1_pack_details(&SPEC);
+    }
+}
+
+#[cfg(feature = "lang-dart")]
+mod dart_tests {
+    use std::path::Path;
+
+    use diffvet_langs::{CaptureKind, HighlightKind, HunkAstKind, HunkLineSpan, LanguageRegistry};
+
+    use super::wave1_helpers::{Wave1PackDetails, assert_wave1_pack_details};
+
+    const SPEC: Wave1PackDetails<'static> = Wave1PackDetails {
+        path: "lib/billing.dart",
+        src: r"import 'dart:developer' as developer;
+
+// Plain comment
+class Billing {
+  int charge(int amount) {
+    // ignore: avoid_print
+    try {
+      print('charging');
+      return amount * 2;
+    } catch (e) {
+      return 0;
+    }
+  }
+}
+
+void main() {
+  test('verifies charge', () {
+    expect(Billing().charge(10), 20);
+  });
+}
+",
+        exact_captures: &[
+            (CaptureKind::CatchBlock, 1),
+            (CaptureKind::TestFn, 1),
+            (CaptureKind::Assertion, 1),
+            (CaptureKind::LogCall, 1),
+            (CaptureKind::Visibility, 3),
+            (CaptureKind::FunctionDef, 2),
+            (CaptureKind::Suppression, 1),
+        ],
+        min_visibility: 3,
+        symbol_line: 8,
+        expected_fn: "charge",
+        expected_type: "Billing",
+        clean_path: "lib/math.dart",
+        clean_src: "// Plain note\nint _add(int a, int b) => a + b;\n",
+        import_case: Some((
+            "lib/run.dart",
+            "import 'dart:core';\n\nint run() => 1;\n",
+            "import 'dart:core';\nimport 'dart:async';\n\nint run() => 1;\n",
+            HunkLineSpan::from_counts(1, 1, 1, 2),
+        )),
+        highlight_tokens: &[
+            (HighlightKind::Keyword, "class"),
+            (HighlightKind::Type, "Billing"),
+        ],
+    };
+
+    #[test]
+    fn dart_positive_negative_captures_symbols_imports_and_highlights() {
+        assert_wave1_pack_details(&SPEC);
+    }
+
+    #[test]
+    fn dart_export_is_semantic_change_and_quote_swap_is_formatting_only() {
+        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let export_before = "import 'dart:core';\nint run() => 1;\n";
+        let export_after = "import 'dart:core';\nexport 'src/api.dart';\nint run() => 1;\n";
+        let b = registry
+            .parse_for_path(Path::new("lib/api.dart"), export_before)
+            .unwrap()
+            .unwrap();
+        let a = registry
+            .parse_for_path(Path::new("lib/api.dart"), export_after)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            b.classify_hunks_against(&a, &[HunkLineSpan::from_counts(1, 1, 1, 2)]),
+            vec![HunkAstKind::SemanticChange]
+        );
+
+        let q_before = "const msg = 'hello';\n";
+        let q_after = "const msg = \"hello\";\n";
+        let qb = registry
+            .parse_for_path(Path::new("lib/msg.dart"), q_before)
+            .unwrap()
+            .unwrap();
+        let qa = registry
+            .parse_for_path(Path::new("lib/msg.dart"), q_after)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            qb.classify_hunks_against(&qa, &[HunkLineSpan::from_counts(1, 1, 1, 1)]),
+            vec![HunkAstKind::FormattingOnly]
+        );
+
+        // Adjacent strings, raw strings, and interpolated strings must stay SemanticChange.
+        for (before, after) in [
+            ("const s = 'a' 'b';\n", "const s = \"a' 'b\";\n"),
+            ("const s = r'\\n';\n", "const s = '\\n';\n"),
+            (
+                "String f(String name) => 'hi $name';\n",
+                "String f(String name) => \"hi \\$name\";\n",
+            ),
+        ] {
+            let sb = registry
+                .parse_for_path(Path::new("lib/str.dart"), before)
+                .unwrap()
+                .unwrap();
+            let sa = registry
+                .parse_for_path(Path::new("lib/str.dart"), after)
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                sb.classify_hunks_against(&sa, &[HunkLineSpan::from_counts(1, 1, 1, 1)]),
+                vec![HunkAstKind::SemanticChange],
+                "expected SemanticChange for `{before}` -> `{after}`"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "lang-zig")]
+mod zig_tests {
+    use std::path::Path;
+
+    use diffvet_langs::{CaptureKind, HighlightKind, HunkAstKind, HunkLineSpan, LanguageRegistry};
+
+    use super::wave1_helpers::{Wave1PackDetails, assert_wave1_pack_details};
+
+    const SPEC: Wave1PackDetails<'static> = Wave1PackDetails {
+        path: "src/billing.zig",
+        src: r#"const std = @import("std");
+
+// Plain comment
+pub const Billing = struct {
+    pub fn charge(amount: i32) i32 {
+        // zig-lint:disable
+        std.debug.print("charging {d}\n", .{amount});
+        const v = parse(amount) catch 0;
+        return v * 2;
+    }
+};
+
+fn parse(x: i32) !i32 {
+    return x;
+}
+
+test "verifies charge" {
+    try std.testing.expectEqual(@as(i32, 20), Billing.charge(10));
+}
+"#,
+        exact_captures: &[
+            (CaptureKind::CatchBlock, 1),
+            (CaptureKind::TestFn, 1),
+            (CaptureKind::Assertion, 1),
+            (CaptureKind::LogCall, 1),
+            (CaptureKind::Visibility, 2),
+            (CaptureKind::FunctionDef, 2),
+            (CaptureKind::Suppression, 1),
+        ],
+        min_visibility: 2,
+        symbol_line: 7,
+        expected_fn: "charge",
+        expected_type: "Billing",
+        clean_path: "src/math.zig",
+        clean_src: "// Plain note\nfn add(a: i32, b: i32) i32 {\n    return a + b;\n}\n",
+        import_case: Some((
+            "src/run.zig",
+            "const std = @import(\"std\");\nfn run() i32 { return 1; }\n",
+            "const std = @import(\"std\");\nconst mem = @import(\"mem\");\nfn run() i32 { return 1; }\n",
+            HunkLineSpan::from_counts(1, 1, 1, 2),
+        )),
+        highlight_tokens: &[
+            (HighlightKind::Keyword, "pub"),
+            (HighlightKind::Type, "Billing"),
+        ],
+    };
+
+    #[test]
+    fn zig_positive_negative_captures_symbols_imports_and_highlights() {
+        assert_wave1_pack_details(&SPEC);
+    }
+
+    #[test]
+    fn zig_pub_import_reexport_is_semantic_change() {
+        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let before = "const std = @import(\"std\");\nfn run() i32 { return 1; }\n";
+        let after = "const std = @import(\"std\");\npub const api = @import(\"api.zig\");\nfn run() i32 { return 1; }\n";
+        let b = registry
+            .parse_for_path(Path::new("src/root.zig"), before)
+            .unwrap()
+            .unwrap();
+        let a = registry
+            .parse_for_path(Path::new("src/root.zig"), after)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            b.classify_hunks_against(&a, &[HunkLineSpan::from_counts(1, 1, 1, 2)]),
+            vec![HunkAstKind::SemanticChange]
+        );
+    }
+
+    #[test]
+    fn zig_catch_unreachable_marks_has_rethrow() {
+        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let src = r"fn run(x: i32) ?i32 {
+    const a = parse(x) catch unreachable;
+    const b = parse(a) catch |_| {
+        unreachable;
+    };
+    const c: ?i32 = parse(b) catch null;
+    return c;
+}
+";
+        let parsed = registry
+            .parse_for_path(Path::new("src/reach.zig"), src)
+            .unwrap()
+            .unwrap();
+        let catches = parsed.catch_blocks();
+        assert_eq!(catches.len(), 3);
+        assert!(catches[0].has_rethrow);
+        assert!(catches[1].has_rethrow);
+        assert!(!catches[2].has_rethrow);
+        assert!(catches[2].is_swallowed());
+    }
+}
+
+#[cfg(feature = "lang-lua")]
+mod lua_tests {
+    use std::path::Path;
+
+    use diffvet_langs::{
+        CaptureKind, HighlightKind, HunkAstKind, HunkLineSpan, LanguageRegistry, SymbolKind,
+    };
+
+    #[test]
+    fn lua_positive_negative_captures_symbols_imports_and_highlights() {
+        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let src = r#"local util = require("util")
+
+-- Plain comment
+---@diagnostic disable-next-line: unused-local
+local function helper(x)
+  return x + 1
+end
+
+local Billing = {
+  charge = function(amount)
+    print("charging")
+    local ok, res = pcall(helper, amount)
+    if not ok then
+      return 0
+    end
+    return res
+  end,
+}
+
+it("verifies charge", function()
+  assert.are.equal(11, Billing.charge(10))
+end)
+
+return Billing
+"#;
+        let parsed = registry
+            .parse_for_path(Path::new("lua/billing.lua"), src)
+            .expect("parse")
+            .expect("lua pack");
+        assert!(!parsed.has_syntax_errors());
+
+        assert_eq!(parsed.captures_of(CaptureKind::CatchBlock).len(), 1);
+        assert_eq!(parsed.captures_of(CaptureKind::TestFn).len(), 1);
+        assert_eq!(parsed.captures_of(CaptureKind::Assertion).len(), 1);
+        assert_eq!(parsed.captures_of(CaptureKind::LogCall).len(), 1);
+        assert_eq!(parsed.captures_of(CaptureKind::Visibility).len(), 1);
+        assert_eq!(parsed.captures_of(CaptureKind::FunctionDef).len(), 2);
+        assert_eq!(parsed.captures_of(CaptureKind::Suppression).len(), 1);
+
+        let syms = parsed.enclosing_symbols(12);
+        assert_eq!(syms.len(), 2);
+        assert_eq!(syms[0].kind, SymbolKind::Function);
+        assert_eq!(syms[0].name.as_deref(), Some("charge"));
+        assert_eq!(syms[1].kind, SymbolKind::Type);
+        assert_eq!(syms[1].name.as_deref(), Some("Billing"));
+
+        // Negative: clean file emits zero smell captures
+        let clean = "-- Plain note\nlocal function add(a, b)\n  return a + b\nend\n";
+        let clean_parsed = registry
+            .parse_for_path(Path::new("lua/math.lua"), clean)
+            .unwrap()
+            .unwrap();
+        for kind in [
+            CaptureKind::Suppression,
+            CaptureKind::TestFn,
+            CaptureKind::Assertion,
+            CaptureKind::LogCall,
+            CaptureKind::CatchBlock,
+        ] {
+            assert_eq!(clean_parsed.captures_of(kind).len(), 0, "clean {kind}");
+        }
+
+        // Import-only classification for `local x = require("...")`
+        let imp_before = "local a = require(\"a\")\nlocal function run() return 1 end\n";
+        let imp_after = "local a = require(\"a\")\nlocal b = require(\"b\")\nlocal function run() return 1 end\n";
+        let b = registry
+            .parse_for_path(Path::new("lua/run.lua"), imp_before)
+            .unwrap()
+            .unwrap();
+        let a = registry
+            .parse_for_path(Path::new("lua/run.lua"), imp_after)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            b.classify_hunks_against(&a, &[HunkLineSpan::from_counts(1, 1, 1, 2)]),
+            vec![HunkAstKind::ImportOnly]
+        );
+
+        let spans = parsed.highlight_spans();
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.kind == HighlightKind::Keyword && s.slice(src) == Some("function"))
+        );
+        assert!(
+            spans
+                .iter()
+                .any(|s| s.kind == HighlightKind::Function && s.slice(src) == Some("print"))
+        );
+    }
 }

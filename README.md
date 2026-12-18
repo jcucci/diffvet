@@ -12,7 +12,7 @@ AI coding agents make writing code cheap, shifting the real bottleneck to **revi
 
 `diffvet` combines three pieces in one fast binary + reusable Rust library:
 
-1. **Deterministic Agent-Smell Linter (`diffvet check`):** Local, sub-second diff + Tree-sitter AST analysis across C#, TypeScript/JS, Rust, Go, Python, Java, Kotlin, C/C++, Ruby, PHP, Swift, Bash/Shell, and structured data/IaC formats (JSON, YAML, TOML, HCL/Terraform, SQL, HTML, CSS)—usable locally by agents/humans or in CI.
+1. **Deterministic Agent-Smell Linter (`diffvet check`):** Local, sub-second diff + Tree-sitter AST analysis across C#, TypeScript/JS, Rust, Go, Python, Java, Kotlin, C/C++, Ruby, PHP, Swift, F#, Scala, Elixir, Dart, Zig, Lua, Bash/Shell, and structured data/IaC formats (JSON, YAML, TOML, HCL/Terraform, SQL, HTML, CSS)—usable locally by agents/humans or in CI.
 2. **Flow-First Review TUI (`diffvet` / `diffvet review`):** A Ratatui terminal interface built for Inbox-Zero momentum—risk-ordered hunks, one-keystroke bulk collapsing of mechanical noise (version bumps, lockfiles, formatting), inline smell triage, and round-2 checkpoint diffs.
 3. **Closed-Loop AIDLC Gate:** Outputs either one clean, `file:line`-anchored **Agent Feedback Prompt** (combining confirmed smells + your review notes) or a configurable **Proceed Prompt** to trigger the next step in your local workflow (commit, PR, etc.).
 

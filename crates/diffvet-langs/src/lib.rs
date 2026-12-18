@@ -2,9 +2,10 @@
 //!
 //! Language packs are gated behind Cargo features (`lang-csharp`, `lang-typescript`,
 //! `lang-rust`, `lang-go`, `lang-python`, `lang-java`, `lang-kotlin`, `lang-cpp`,
-//! `lang-ruby`, `lang-php`, `lang-swift`, `lang-json`, `lang-yaml`, `lang-toml`,
-//! `lang-hcl`, `lang-bash`, `lang-sql`, `lang-html`, `lang-css`, plus `lang-data`
-//! and `lang-infra` convenience bundles) and enabled by default.
+//! `lang-ruby`, `lang-php`, `lang-swift`, `lang-fsharp`, `lang-scala`, `lang-elixir`,
+//! `lang-dart`, `lang-zig`, `lang-lua`, `lang-json`, `lang-yaml`, `lang-toml`,
+//! `lang-hcl`, `lang-bash`, `lang-sql`, `lang-html`, `lang-css`, plus `lang-data`,
+//! `lang-infra`, and `lang-extra` convenience bundles) and enabled by default.
 
 pub mod analysis;
 pub mod ast;
@@ -69,6 +70,18 @@ pub fn enabled_language_packs() -> Vec<&'static str> {
         "php",
         #[cfg(feature = "lang-swift")]
         "swift",
+        #[cfg(feature = "lang-fsharp")]
+        "fsharp",
+        #[cfg(feature = "lang-scala")]
+        "scala",
+        #[cfg(feature = "lang-elixir")]
+        "elixir",
+        #[cfg(feature = "lang-dart")]
+        "dart",
+        #[cfg(feature = "lang-zig")]
+        "zig",
+        #[cfg(feature = "lang-lua")]
+        "lua",
         #[cfg(feature = "lang-json")]
         "json",
         #[cfg(feature = "lang-yaml")]
