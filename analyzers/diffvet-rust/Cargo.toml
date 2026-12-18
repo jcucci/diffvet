@@ -1,0 +1,46 @@
+[workspace]
+
+[package]
+name = "diffvet-rust"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "First-party Rust deep analyzer sidecar for diffvet (Protocol v1)"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/jcucci/diffvet"
+homepage = "https://github.com/jcucci/diffvet"
+authors = ["Joe Cucci"]
+keywords = ["diffvet", "rust", "clippy", "code-review", "static-analysis"]
+categories = ["command-line-utilities", "development-tools"]
+
+[[bin]]
+name = "diffvet-rust"
+path = "src/main.rs"
+
+[dependencies]
+proc-macro2 = { version = "1.0", features = ["span-locations"] }
+quote = "1.0"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+syn = { version = "2.0", features = ["full", "visit", "parsing", "printing", "extra-traits"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+unwrap_used = "warn"
+expect_used = "warn"
+panic = "warn"
+todo = "warn"
+unimplemented = "warn"
+dbg_macro = "warn"
+module_name_repetitions = "allow"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
