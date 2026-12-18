@@ -1,11 +1,26 @@
-//! `[diff]` configuration for git diff ingestion algorithm selection.
+//! `[diff]` configuration for git diff ingestion algorithm selection and structural tree-diff limits.
 
 use std::fmt;
 use std::str::FromStr;
 
+use diffvet_langs::{
+    DEFAULT_STRUCTURAL_GRAPH_LIMIT as LANG_DEFAULT_STRUCTURAL_GRAPH_LIMIT,
+    DEFAULT_STRUCTURAL_MAX_FILE_BYTES as LANG_DEFAULT_STRUCTURAL_MAX_FILE_BYTES,
+    DEFAULT_STRUCTURAL_PARSE_ERROR_LIMIT as LANG_DEFAULT_STRUCTURAL_PARSE_ERROR_LIMIT,
+    StructuralDiffOptions,
+};
 use serde::{Deserialize, Serialize};
 
 use super::error::{ConfigError, ConfigSource};
+
+/// Default maximum settled graph vertices for opt-in structural tree-diff mode.
+pub const DEFAULT_STRUCTURAL_GRAPH_LIMIT: usize = LANG_DEFAULT_STRUCTURAL_GRAPH_LIMIT;
+
+/// Default maximum Tree-sitter parse errors per file side for opt-in structural tree-diff mode.
+pub const DEFAULT_STRUCTURAL_PARSE_ERROR_LIMIT: usize = LANG_DEFAULT_STRUCTURAL_PARSE_ERROR_LIMIT;
+
+/// Default maximum file size in bytes (1 MiB) for opt-in structural tree-diff mode.
+pub const DEFAULT_STRUCTURAL_MAX_FILE_BYTES: usize = LANG_DEFAULT_STRUCTURAL_MAX_FILE_BYTES;
 
 /// Git diff algorithm passed to `git diff --diff-algorithm=<algorithm>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
@@ -78,13 +93,40 @@ impl fmt::Display for DiffAlgorithm {
 }
 
 /// Resolved `[diff]` configuration section.
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DiffConfig {
     /// Git diff algorithm used by all git-backed diff sources.
     pub algorithm: DiffAlgorithm,
+    /// Maximum settled graph vertices permitted during opt-in structural tree-diff search.
+    pub structural_graph_limit: usize,
+    /// Maximum Tree-sitter `ERROR` / `MISSING` nodes permitted per side in structural tree-diff mode.
+    pub structural_parse_error_limit: usize,
+    /// Maximum source byte size eligible for opt-in structural tree-diff mode.
+    pub structural_max_file_bytes: usize,
+}
+
+impl Default for DiffConfig {
+    fn default() -> Self {
+        Self {
+            algorithm: DiffAlgorithm::default(),
+            structural_graph_limit: DEFAULT_STRUCTURAL_GRAPH_LIMIT,
+            structural_parse_error_limit: DEFAULT_STRUCTURAL_PARSE_ERROR_LIMIT,
+            structural_max_file_bytes: DEFAULT_STRUCTURAL_MAX_FILE_BYTES,
+        }
+    }
 }
 
 impl DiffConfig {
+    /// Converts the configured structural safety limits into [`StructuralDiffOptions`].
+    #[must_use]
+    pub const fn structural_options(&self) -> StructuralDiffOptions {
+        StructuralDiffOptions {
+            graph_limit: self.structural_graph_limit,
+            parse_error_limit: self.structural_parse_error_limit,
+            max_file_bytes: self.structural_max_file_bytes,
+        }
+    }
+
     /// Applies a partial `[diff]` layer onto this configuration.
     pub(crate) fn merge_raw(
         &mut self,
@@ -95,6 +137,29 @@ impl DiffConfig {
             self.algorithm =
                 DiffAlgorithm::parse_with_context(&algorithm, source, "diff.algorithm")?;
         }
+        if let Some(limit) = raw.structural_graph_limit {
+            if limit == 0 {
+                return Err(ConfigError::InvalidValue {
+                    origin: source.clone(),
+                    field: "diff.structural_graph_limit".to_owned(),
+                    message: "must be >= 1".to_owned(),
+                });
+            }
+            self.structural_graph_limit = limit;
+        }
+        if let Some(limit) = raw.structural_parse_error_limit {
+            self.structural_parse_error_limit = limit;
+        }
+        if let Some(limit) = raw.structural_max_file_bytes {
+            if limit == 0 {
+                return Err(ConfigError::InvalidValue {
+                    origin: source.clone(),
+                    field: "diff.structural_max_file_bytes".to_owned(),
+                    message: "must be >= 1".to_owned(),
+                });
+            }
+            self.structural_max_file_bytes = limit;
+        }
         Ok(())
     }
 }
@@ -104,6 +169,9 @@ impl DiffConfig {
 #[serde(deny_unknown_fields)]
 pub(crate) struct RawDiffConfig {
     pub(crate) algorithm: Option<String>,
+    pub(crate) structural_graph_limit: Option<usize>,
+    pub(crate) structural_parse_error_limit: Option<usize>,
+    pub(crate) structural_max_file_bytes: Option<usize>,
 }
 
 #[cfg(test)]
@@ -175,28 +243,46 @@ mod tests {
     fn merge_raw_preserves_existing_value_and_reports_invalid_field() {
         let mut config = DiffConfig {
             algorithm: DiffAlgorithm::Patience,
+            ..DiffConfig::default()
         };
         let source = ConfigSource::File(PathBuf::from(".diffvet.toml"));
 
-        config
-            .merge_raw(RawDiffConfig { algorithm: None }, &source)
-            .unwrap();
+        config.merge_raw(RawDiffConfig::default(), &source).unwrap();
         assert_eq!(config.algorithm, DiffAlgorithm::Patience);
+        assert_eq!(
+            config.structural_graph_limit,
+            super::DEFAULT_STRUCTURAL_GRAPH_LIMIT
+        );
+        assert_eq!(
+            config.structural_parse_error_limit,
+            super::DEFAULT_STRUCTURAL_PARSE_ERROR_LIMIT
+        );
+        assert_eq!(
+            config.structural_max_file_bytes,
+            super::DEFAULT_STRUCTURAL_MAX_FILE_BYTES
+        );
 
         config
             .merge_raw(
                 RawDiffConfig {
                     algorithm: Some("myers".to_owned()),
+                    structural_graph_limit: Some(100_000),
+                    structural_parse_error_limit: Some(0),
+                    structural_max_file_bytes: Some(262_144),
                 },
                 &source,
             )
             .unwrap();
         assert_eq!(config.algorithm, DiffAlgorithm::Myers);
+        assert_eq!(config.structural_graph_limit, 100_000);
+        assert_eq!(config.structural_parse_error_limit, 0);
+        assert_eq!(config.structural_max_file_bytes, 262_144);
 
         let err = config
             .merge_raw(
                 RawDiffConfig {
                     algorithm: Some("minimal".to_owned()),
+                    ..RawDiffConfig::default()
                 },
                 &source,
             )
@@ -208,6 +294,34 @@ mod tests {
                 ref field,
                 ..
             } if origin == &source && field == "diff.algorithm"
+        ));
+
+        let bad_graph = config
+            .merge_raw(
+                RawDiffConfig {
+                    structural_graph_limit: Some(0),
+                    ..RawDiffConfig::default()
+                },
+                &source,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            bad_graph,
+            ConfigError::InvalidValue { ref field, .. } if field == "diff.structural_graph_limit"
+        ));
+
+        let bad_bytes = config
+            .merge_raw(
+                RawDiffConfig {
+                    structural_max_file_bytes: Some(0),
+                    ..RawDiffConfig::default()
+                },
+                &source,
+            )
+            .unwrap_err();
+        assert!(matches!(
+            bad_bytes,
+            ConfigError::InvalidValue { ref field, .. } if field == "diff.structural_max_file_bytes"
         ));
     }
 }

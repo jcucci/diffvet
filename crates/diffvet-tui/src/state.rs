@@ -18,6 +18,8 @@ use diffvet_core::{
     MechanicalReason, ReindentedBlock, ReviewComment, ReviewLane, apply_slider_shifts,
 };
 
+use diffvet_langs::StructuralFallbackReason;
+
 use crate::composer::{CommentComposer, CommentEntry, ComposerEvent, format_anchor_badge};
 use crate::context::{
     ContextExpansionOutcome, HunkContextExpansion,
@@ -28,6 +30,10 @@ use crate::highlight::{FileHighlights, build_file_highlights_with_compiled_overr
 use crate::intraline::{FileIntralineDiff, build_file_intraline_diff};
 use crate::keymap::{DispatchOutcome, KeyDispatcher, Keymap, key_event_to_stroke};
 use crate::search::{SearchDirection, SearchInputEvent, SearchMatch, SearchMatchSide, SearchState};
+use crate::structural::{
+    FileStructuralDiff, StructuralFileView, build_file_structural_diff, format_fallback_notice,
+    transform_hunk_rows_structural,
+};
 use crate::symbols::{
     FileSymbols, MIN_BREADCRUMB_PANE_HEIGHT, MIN_BREADCRUMB_PANE_WIDTH, ModifiedSymbolTarget,
     ResolvedSymbolChain, build_file_symbols_with_compiled_overrides,
@@ -117,6 +123,8 @@ pub struct ReviewSessionInput {
     pub config: Config,
     /// Optional round-2 checkpoint resolution checklist when launched with `--since-last`.
     pub checkpoint_resolution: Option<CheckpointResolution>,
+    /// Whether to start the interactive review session in opt-in structural tree-diff mode (`--structural`).
+    pub structural_mode: bool,
 }
 
 impl ReviewSessionInput {
@@ -128,6 +136,7 @@ impl ReviewSessionInput {
             report,
             config,
             checkpoint_resolution: None,
+            structural_mode: false,
         }
     }
 
@@ -135,6 +144,13 @@ impl ReviewSessionInput {
     #[must_use]
     pub fn with_checkpoint_resolution(mut self, resolution: CheckpointResolution) -> Self {
         self.checkpoint_resolution = Some(resolution);
+        self
+    }
+
+    /// Configures whether the review session starts in opt-in structural tree-diff mode (`--structural`).
+    #[must_use]
+    pub const fn with_structural_mode(mut self, enabled: bool) -> Self {
+        self.structural_mode = enabled;
         self
     }
 }
@@ -517,6 +533,38 @@ impl DiffViewState {
         expanded_reindented_blocks: &HashSet<(HunkId, usize)>,
         side_by_side: bool,
     ) -> Self {
+        Self::for_file_with_structural(
+            file_analysis,
+            file_diff,
+            findings,
+            collapsed_hunks,
+            expanded_contexts,
+            comments,
+            viewport_height,
+            raw_diff_mode,
+            expanded_reindented_blocks,
+            side_by_side,
+            None,
+        )
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Internal diff-view builder extends for_file_with_layout with optional structural AST view"
+    )]
+    fn for_file_with_structural(
+        file_analysis: &FileAnalysis,
+        file_diff: &FileDiff,
+        findings: &[Finding],
+        collapsed_hunks: &HashSet<HunkId>,
+        expanded_contexts: &HashMap<HunkId, HunkContextExpansion>,
+        comments: &[CommentEntry],
+        viewport_height: usize,
+        raw_diff_mode: bool,
+        expanded_reindented_blocks: &HashSet<(HunkId, usize)>,
+        side_by_side: bool,
+        structural_view: Option<&StructuralFileView>,
+    ) -> Self {
         let mut rows = Vec::new();
         let mut hunk_header_rows = Vec::new();
         let mut hunk_to_header_row = HashMap::new();
@@ -541,6 +589,7 @@ impl DiffViewState {
                 raw_diff_mode,
                 expanded_reindented_blocks,
                 side_by_side,
+                structural_view,
                 &mut rows,
                 &mut hunk_header_rows,
                 &mut hunk_to_header_row,
@@ -920,6 +969,13 @@ enum DiffPresentationMode {
     RawUnified,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum StructuralDiffMode {
+    #[default]
+    Off,
+    On,
+}
+
 /// Complete interactive TUI state machine for `diffvet review`.
 #[derive(Debug)]
 pub struct AppState {
@@ -939,11 +995,13 @@ pub struct AppState {
     diff_layout: DiffLayout,
     show_mechanical: bool,
     presentation_mode: DiffPresentationMode,
+    structural_mode: StructuralDiffMode,
     line_number_mode: LineNumberMode,
     compiled_language_overrides: CompiledLanguageOverrides,
     highlight_cache: HashMap<usize, FileHighlights>,
     intraline_cache: HashMap<usize, FileIntralineDiff>,
     symbol_cache: HashMap<usize, FileSymbols>,
+    structural_cache: HashMap<usize, FileStructuralDiff>,
     selected_file_idx: Option<usize>,
     sidebar_rows: Vec<SidebarRow>,
     sidebar_label_specs: Vec<crate::ui::sidebar::FileLabelSpec>,
@@ -1028,11 +1086,17 @@ impl AppState {
             diff_layout,
             show_mechanical: true,
             presentation_mode: DiffPresentationMode::Structured,
+            structural_mode: if input.structural_mode {
+                StructuralDiffMode::On
+            } else {
+                StructuralDiffMode::Off
+            },
             line_number_mode,
             compiled_language_overrides,
             highlight_cache: HashMap::new(),
             intraline_cache: HashMap::new(),
             symbol_cache: HashMap::new(),
+            structural_cache: HashMap::new(),
             selected_file_idx: None,
             sidebar_rows,
             sidebar_label_specs,
@@ -1248,6 +1312,58 @@ impl AppState {
     #[must_use]
     pub const fn is_raw_diff_mode(&self) -> bool {
         matches!(self.presentation_mode, DiffPresentationMode::RawUnified)
+    }
+
+    /// Returns `true` when opt-in structural tree-diff mode (`--structural` / `T`) is enabled.
+    #[must_use]
+    pub const fn is_structural_diff_mode(&self) -> bool {
+        matches!(self.structural_mode, StructuralDiffMode::On)
+    }
+
+    /// Returns cached structural tree-diff state for the currently selected file when structural
+    /// mode is enabled.
+    #[must_use]
+    pub fn selected_file_structural(&self) -> Option<&FileStructuralDiff> {
+        if !self.is_structural_diff_mode() {
+            return None;
+        }
+        let analysis = self.selected_file_analysis()?;
+        self.structural_cache.get(&analysis.file_index)
+    }
+
+    /// Returns the structural diff fallback reason for the currently selected file, if structural
+    /// mode is enabled and the file fell back to standard diffing.
+    #[must_use]
+    pub fn selected_file_structural_fallback(&self) -> Option<&StructuralFallbackReason> {
+        self.selected_file_structural()
+            .and_then(FileStructuralDiff::fallback_reason)
+    }
+
+    /// Toggles opt-in structural tree-diff mode (`T` / [`KeyAction::ToggleStructuralDiff`]) while
+    /// preserving the current cursor position and line coordinates.
+    pub fn toggle_structural_diff_mode(&mut self) {
+        self.structural_mode = match self.structural_mode {
+            StructuralDiffMode::Off => StructuralDiffMode::On,
+            StructuralDiffMode::On => StructuralDiffMode::Off,
+        };
+        if self.is_structural_diff_mode() {
+            // Exiting raw unified escape hatch ensures pressing `T` immediately activates `[TREE]`.
+            self.presentation_mode = DiffPresentationMode::Structured;
+            if let Some(file_index) = self.selected_file_analysis().map(|f| f.file_index) {
+                self.ensure_structural_for_file(file_index);
+            }
+            self.rebuild_current_diff_view_preserving_cursor();
+            self.status_message = Some(match self.selected_file_structural() {
+                Some(FileStructuralDiff::Ready(view)) => {
+                    format!("Structural tree-diff mode ({})", view.language_id)
+                }
+                Some(FileStructuralDiff::Fallback(reason)) => format_fallback_notice(reason),
+                None => "Structural tree-diff mode enabled".to_owned(),
+            });
+        } else {
+            self.rebuild_current_diff_view_preserving_cursor();
+            self.status_message = Some("Structural tree-diff mode disabled".to_owned());
+        }
     }
 
     /// Toggles between AST-grouped/collapsed review view and raw uncollapsed unified diff lines.
@@ -2733,6 +2849,7 @@ impl AppState {
             KeyAction::ToggleLineNumbers => self.cycle_line_number_mode(),
             KeyAction::ToggleDiffLayout => self.toggle_diff_layout(),
             KeyAction::ToggleRawDiff => self.toggle_raw_diff_mode(),
+            KeyAction::ToggleStructuralDiff => self.toggle_structural_diff_mode(),
             KeyAction::ExpandContext => self.expand_active_hunk_context(),
             KeyAction::GateVerdict => self.open_gate_verdict(),
             KeyAction::Help => {
@@ -2845,19 +2962,32 @@ impl AppState {
     /// Selects the file at `analysis_index` (an index into [`AnalysisReport::files`]) and rebuilds
     /// the diff pane buffer.
     pub fn select_file_by_analysis_index(&mut self, analysis_index: usize) {
+        let Some(file_index) = self.report.files.get(analysis_index).map(|f| f.file_index) else {
+            return;
+        };
+        if self.diff.files.get(file_index).is_none() {
+            return;
+        }
+        if self.is_structural_diff_mode() {
+            self.ensure_structural_for_file(file_index);
+        }
+
         let Some(file_analysis) = self.report.files.get(analysis_index) else {
             return;
         };
-        let Some(file_diff) = self.diff.files.get(file_analysis.file_index) else {
+        let Some(file_diff) = self.diff.files.get(file_index) else {
             return;
         };
 
-        let file_index = file_analysis.file_index;
         let prev_content_width = self.diff_view.viewport_content_width;
         let side_by_side = self.is_side_by_side_for_file(file_diff);
+        let structural_view = (self.is_structural_diff_mode() && !self.is_raw_diff_mode())
+            .then(|| self.structural_cache.get(&file_index))
+            .flatten()
+            .and_then(FileStructuralDiff::as_ready);
         self.selected_file_idx = Some(analysis_index);
         self.visited_files.insert(analysis_index);
-        self.diff_view = DiffViewState::for_file_with_layout(
+        self.diff_view = DiffViewState::for_file_with_structural(
             file_analysis,
             file_diff,
             &self.report.findings,
@@ -2868,6 +2998,7 @@ impl AppState {
             self.is_raw_diff_mode(),
             &self.expanded_reindented_blocks,
             side_by_side,
+            structural_view,
         );
         self.diff_view
             .set_viewport_content_width(prev_content_width);
@@ -2877,6 +3008,21 @@ impl AppState {
         self.ensure_intraline_for_file(file_index);
         self.ensure_symbols_for_file(file_index);
         self.ensure_sidebar_selection_visible();
+    }
+
+    fn ensure_structural_for_file(&mut self, file_index: usize) {
+        if self.structural_cache.contains_key(&file_index) {
+            return;
+        }
+        let Some(file_diff) = self.diff.files.get(file_index) else {
+            return;
+        };
+        let structural = build_file_structural_diff(
+            file_diff,
+            self.config.diff.structural_options(),
+            &self.compiled_language_overrides,
+        );
+        self.structural_cache.insert(file_index, structural);
     }
 
     fn ensure_symbols_for_file(&mut self, file_index: usize) {
@@ -3701,7 +3847,11 @@ impl AppState {
         let prev_horizontal_offset = self.diff_view.horizontal_scroll;
         let prev_content_width = self.diff_view.viewport_content_width;
         let side_by_side = self.is_side_by_side_for_file(file_diff);
-        self.diff_view = DiffViewState::for_file_with_layout(
+        let structural_view = (self.is_structural_diff_mode() && !self.is_raw_diff_mode())
+            .then(|| self.structural_cache.get(&file_analysis.file_index))
+            .flatten()
+            .and_then(FileStructuralDiff::as_ready);
+        self.diff_view = DiffViewState::for_file_with_structural(
             file_analysis,
             file_diff,
             &self.report.findings,
@@ -3712,6 +3862,7 @@ impl AppState {
             self.is_raw_diff_mode(),
             &self.expanded_reindented_blocks,
             side_by_side,
+            structural_view,
         );
         self.diff_view.scroll_offset = prev_scroll;
         self.diff_view.horizontal_scroll = prev_horizontal_offset;
@@ -3747,8 +3898,12 @@ impl AppState {
         let prev_horizontal_offset = self.diff_view.horizontal_scroll;
         let prev_content_width = self.diff_view.viewport_content_width;
         let side_by_side = self.is_side_by_side_for_file(file_diff);
+        let structural_view = (self.is_structural_diff_mode() && !self.is_raw_diff_mode())
+            .then(|| self.structural_cache.get(&file_analysis.file_index))
+            .flatten()
+            .and_then(FileStructuralDiff::as_ready);
 
-        self.diff_view = DiffViewState::for_file_with_layout(
+        self.diff_view = DiffViewState::for_file_with_structural(
             file_analysis,
             file_diff,
             &self.report.findings,
@@ -3759,6 +3914,7 @@ impl AppState {
             self.is_raw_diff_mode(),
             &self.expanded_reindented_blocks,
             side_by_side,
+            structural_view,
         );
 
         let restored_row = anchor_key
@@ -4241,6 +4397,7 @@ const fn action_allows_repeat(action: KeyAction) -> bool {
         | KeyAction::ToggleLineNumbers
         | KeyAction::ToggleDiffLayout
         | KeyAction::ToggleRawDiff
+        | KeyAction::ToggleStructuralDiff
         | KeyAction::ExpandContext
         | KeyAction::GateVerdict
         | KeyAction::Help
@@ -4442,6 +4599,7 @@ fn append_expanded_hunk_body(
     hunk_comments: &HunkComments,
     expansion: Option<&HunkContextExpansion>,
     side_by_side: bool,
+    structural_view: Option<&StructuralFileView>,
     rows: &mut Vec<DiffRow>,
     split_hunks: &mut HashSet<usize>,
     max_old_line_no: &mut u32,
@@ -4515,7 +4673,10 @@ fn append_expanded_hunk_body(
     }
 
     if side_by_side {
-        let (transformed, is_split) = crate::ui::side_by_side::transform_hunk_rows(line_rows_buf);
+        let (transformed, is_split) = match structural_view {
+            Some(view) => transform_hunk_rows_structural(line_rows_buf, view),
+            None => crate::ui::side_by_side::transform_hunk_rows(line_rows_buf),
+        };
         if is_split {
             split_hunks.insert(hunk_idx);
         }
@@ -5202,6 +5363,7 @@ fn append_file_hunk_rows(
     raw_diff_mode: bool,
     expanded_reindented_blocks: &HashSet<(HunkId, usize)>,
     side_by_side: bool,
+    structural_view: Option<&StructuralFileView>,
     rows: &mut Vec<DiffRow>,
     hunk_header_rows: &mut Vec<usize>,
     hunk_to_header_row: &mut HashMap<usize, usize>,
@@ -5268,11 +5430,12 @@ fn append_file_hunk_rows(
         ));
 
         if !collapsed {
-            let reindented_blocks: &[ReindentedBlock] = if raw_diff_mode {
-                &[]
-            } else {
-                hunk_analysis.map_or(&[], |h| h.reindented_blocks.as_slice())
-            };
+            let reindented_blocks: &[ReindentedBlock] =
+                if raw_diff_mode || structural_view.is_some() {
+                    &[]
+                } else {
+                    hunk_analysis.map_or(&[], |h| h.reindented_blocks.as_slice())
+                };
             let hunk_finding_indices: &[usize] =
                 hunk_analysis.map_or(&[], |h| h.finding_indices.as_slice());
             append_expanded_hunk_body(
@@ -5286,6 +5449,7 @@ fn append_file_hunk_rows(
                 &file_hunk_comments[hunk_idx],
                 expansion,
                 side_by_side,
+                structural_view,
                 rows,
                 split_hunks,
                 max_old_line_no,
@@ -5303,6 +5467,7 @@ fn append_file_hunk_rows(
                 expanded_reindented_blocks,
                 findings,
                 side_by_side,
+                structural_view,
                 rows,
                 split_hunks,
                 max_old_line_no,
@@ -5383,6 +5548,7 @@ fn append_grouped_member_bodies(
     expanded_reindented_blocks: &HashSet<(HunkId, usize)>,
     findings: &[Finding],
     side_by_side: bool,
+    structural_view: Option<&StructuralFileView>,
     rows: &mut Vec<DiffRow>,
     split_hunks: &mut HashSet<usize>,
     max_old_line_no: &mut u32,
@@ -5402,8 +5568,11 @@ fn append_grouped_member_bodies(
                 .and_then(|h| h.group_enclosing_kind.clone())
                 .or_else(|| primary_analysis.and_then(|h| h.group_enclosing_kind.clone())),
         });
-        let member_reindented: &[ReindentedBlock] =
-            member_analysis.map_or(&[], |h| h.reindented_blocks.as_slice());
+        let member_reindented: &[ReindentedBlock] = if structural_view.is_some() {
+            &[]
+        } else {
+            member_analysis.map_or(&[], |h| h.reindented_blocks.as_slice())
+        };
         let member_findings: &[usize] =
             member_analysis.map_or(&[], |h| h.finding_indices.as_slice());
         let member_expansion = expanded_contexts.get(&member_hunk.id);
@@ -5418,6 +5587,7 @@ fn append_grouped_member_bodies(
             &file_hunk_comments[member_idx],
             member_expansion,
             side_by_side,
+            structural_view,
             rows,
             split_hunks,
             max_old_line_no,

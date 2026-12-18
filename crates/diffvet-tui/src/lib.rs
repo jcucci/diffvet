@@ -14,6 +14,7 @@ pub mod intraline;
 pub mod keymap;
 pub mod search;
 pub mod state;
+pub mod structural;
 pub mod symbols;
 pub mod terminal;
 pub mod theme;
@@ -57,6 +58,9 @@ pub use state::{
     SIDEBAR_MIN_SPLIT_WIDTH, SIDEBAR_MIN_WIDTH, SIDEBAR_RESIZE_STEP, SidebarRow, SmellTriageState,
     SplitCell, compute_sidebar_width, default_sidebar_width, sidebar_pane_gap,
     sidebar_width_bounds,
+};
+pub use structural::{
+    FileStructuralDiff, StructuralFileView, build_file_structural_diff, format_fallback_notice,
 };
 pub use symbols::{
     BREADCRUMB_SEPARATOR, BreadcrumbPart, BreadcrumbPartRole, FileSymbols,

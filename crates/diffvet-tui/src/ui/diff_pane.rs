@@ -64,7 +64,7 @@ impl GutterMetrics {
         }
     }
 
-    const fn cell_width(self) -> usize {
+    pub(crate) const fn cell_width(self) -> usize {
         match self.mode {
             LineNumberMode::Off => 0,
             LineNumberMode::Absolute | LineNumberMode::Hybrid => {
@@ -77,6 +77,11 @@ impl GutterMetrics {
 
 /// Renders the diff pane for the currently selected file into `area`.
 pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
+    if state.is_structural_diff_mode() && !state.is_raw_diff_mode() {
+        crate::ui::structural::render(frame, area, state);
+        return;
+    }
+
     let focused = state.focus() == FocusPane::Diff;
     let inner_width_est = usize::from(area.width.saturating_sub(2));
     state.sync_diff_layout_for_pane_width(inner_width_est);
@@ -204,7 +209,7 @@ fn sync_viewport_and_breadcrumb(
     (sticky_breadcrumb, rows_height)
 }
 
-fn render_optional_breadcrumb(
+pub(crate) fn render_optional_breadcrumb(
     frame: &mut Frame<'_>,
     inner: Rect,
     chain: Option<&ResolvedSymbolChain>,
@@ -265,7 +270,7 @@ fn render_sticky_breadcrumb(
     Line::from(spans)
 }
 
-fn search_overlay_for_row<'a>(
+pub(crate) fn search_overlay_for_row<'a>(
     state: &'a AppState,
     theme: &ResolvedTheme,
     row_idx: usize,
@@ -282,7 +287,7 @@ fn search_overlay_for_row<'a>(
     })
 }
 
-fn search_overlay_for_row_side<'a>(
+pub(crate) fn search_overlay_for_row_side<'a>(
     state: &'a AppState,
     theme: &ResolvedTheme,
     row_idx: usize,
@@ -301,15 +306,15 @@ fn search_overlay_for_row_side<'a>(
 }
 
 #[derive(Debug, Clone, Copy)]
-struct RowRenderCtx {
-    cursor: usize,
-    scroll_x: usize,
-    gutter: GutterMetrics,
-    split_layout: Option<SplitLayoutMetrics>,
-    inner_width: usize,
+pub(crate) struct RowRenderCtx {
+    pub(crate) cursor: usize,
+    pub(crate) scroll_x: usize,
+    pub(crate) gutter: GutterMetrics,
+    pub(crate) split_layout: Option<SplitLayoutMetrics>,
+    pub(crate) inner_width: usize,
 }
 
-fn render_row(
+pub(crate) fn render_row(
     row: &DiffRow,
     row_idx: usize,
     ctx: RowRenderCtx,
@@ -1145,7 +1150,7 @@ fn render_diff_line(
 }
 
 /// Appends aligned dual line-number gutter spans and returns the exact rendered cell width.
-fn append_gutter_spans(
+pub(crate) fn append_gutter_spans(
     spans: &mut Vec<Span<'static>>,
     old_line_no: Option<u32>,
     new_line_no: Option<u32>,

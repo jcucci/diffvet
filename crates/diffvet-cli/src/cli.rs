@@ -72,6 +72,9 @@ pub struct ReviewArgs {
     /// Classify comment-only hunks as mechanical noise (smell rules still promote violations to Flagged).
     #[arg(long)]
     pub ignore_comments: bool,
+    /// Launch interactive review in opt-in structural tree-diff mode (Difftastic-style AST diff).
+    #[arg(long)]
+    pub structural: bool,
 }
 
 /// Arguments for `diffvet check`.
@@ -320,6 +323,7 @@ mod tests {
                 output: None,
                 trust_analyzers: false,
                 ignore_comments: false,
+                structural: false,
             }
         );
     }
@@ -367,6 +371,7 @@ mod tests {
             "--output",
             "stdout",
             "--ignore-comments",
+            "--structural",
         ])
         .unwrap();
 
@@ -379,6 +384,7 @@ mod tests {
                 output: Some("stdout".to_owned()),
                 trust_analyzers: false,
                 ignore_comments: true,
+                structural: true,
             }))
         );
 
@@ -392,6 +398,7 @@ mod tests {
                 output: None,
                 trust_analyzers: false,
                 ignore_comments: false,
+                structural: false,
             }))
         );
 
@@ -405,6 +412,7 @@ mod tests {
                 output: None,
                 trust_analyzers: false,
                 ignore_comments: false,
+                structural: false,
             }))
         );
     }
