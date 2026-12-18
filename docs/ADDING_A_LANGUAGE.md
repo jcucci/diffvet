@@ -91,9 +91,14 @@ crates/diffvet-langs/
        "lang-rust",
        "lang-go",
        "lang-python",
+       "lang-java",
+       "lang-kotlin",
+       "lang-cpp",
+       "lang-ruby",
+       "lang-php",
+       "lang-swift",
        "lang-data",
        "lang-infra",
-       "lang-ruby",
    ]
    lang-ruby = ["dep:tree-sitter-ruby"]
 
@@ -244,7 +249,7 @@ impl LanguageSupport for RubyLanguage {
             broad_catch_types: &["StandardError", "Exception"],
             noop_statement_kinds: &["empty_statement"],
             import_node_kinds: &[],
-            has_cfg_test_modules: false,
+            ..LanguageSemantics::default()
         }
     }
 }
@@ -301,7 +306,7 @@ impl LanguageSupport for TomlLanguage {
 
 > **Tier 2 & mechanical classifier automatic wiring:** For `Programming` packs, all five Tier 2 AST smell rules (`test.assertion-drop`, `err.swallowed-catch`, `api.visibility-widened`, `code.complexity-spike`, `code.duplicate-block`), public API lane detection, and formatting-only / import-only mechanical classifiers in `diffvet-core` consume `ParsedFile::analyze(...)` and `ParsedFile::classify_hunks_against(...)` automatically. For `StructuredData` packs, formatting-only AST equivalence runs automatically while Tier 2 semantic smell extraction is skipped cleanly.
 
-> **Multi-dialect grammars:** If a language ships separate grammars by extension (like TypeScript's `LANGUAGE_TYPESCRIPT` and `LANGUAGE_TSX`), override both `language_for_path(&self, path: &Path)` and `all_languages(&self)` so `LanguageRegistry` precompiles and validates the `.scm` queries against every dialect. See [`crates/diffvet-langs/src/packs/typescript.rs`](../crates/diffvet-langs/src/packs/typescript.rs) for a complete example.
+> **Multi-dialect grammars:** If a language ships separate grammars by extension (like TypeScript's `LANGUAGE_TYPESCRIPT` and `LANGUAGE_TSX`, or C/C++'s `tree-sitter-cpp` and `tree-sitter-c`), override both `language_for_path(&self, path: &Path)` and `all_languages(&self)` so `LanguageRegistry` precompiles and validates the `.scm` queries against every dialect. When secondary dialects have a narrower node vocabulary than the primary dialect (like C vs C++), attach per-dialect overrides via `QueryPack::with_dialect_overrides`. See [`crates/diffvet-langs/src/packs/typescript.rs`](../crates/diffvet-langs/src/packs/typescript.rs) and [`crates/diffvet-langs/src/packs/cpp.rs`](../crates/diffvet-langs/src/packs/cpp.rs) for complete examples.
 
 2. Wire the module and registration in [`crates/diffvet-langs/src/packs/mod.rs`](../crates/diffvet-langs/src/packs/mod.rs):
 

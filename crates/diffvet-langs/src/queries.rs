@@ -182,6 +182,13 @@ pub struct QueryPack {
     pub symbols: Option<&'static str>,
     /// Optional syntax-highlighting query source for TUI rendering.
     pub highlights: Option<&'static str>,
+    /// Optional per-dialect [`QueryPack`] overrides keyed by index in
+    /// [`crate::LanguageSupport::all_languages`].
+    ///
+    /// When a multi-dialect pack combines grammars with divergent node vocabularies (such as
+    /// C++ and C), dialect indices listed here compile their own query pack instead of the
+    /// primary queries.
+    pub dialect_overrides: &'static [(usize, Self)],
 }
 
 impl QueryPack {
@@ -193,6 +200,7 @@ impl QueryPack {
             semantic: Some(semantic),
             symbols: Some(symbols),
             highlights: None,
+            dialect_overrides: &[],
         }
     }
 
@@ -204,6 +212,7 @@ impl QueryPack {
             semantic: None,
             symbols: None,
             highlights: Some(highlights),
+            dialect_overrides: &[],
         }
     }
 
@@ -215,6 +224,7 @@ impl QueryPack {
             semantic: None,
             symbols: None,
             highlights: None,
+            dialect_overrides: &[],
         }
     }
 
@@ -237,5 +247,23 @@ impl QueryPack {
     pub const fn with_highlights(mut self, highlights: &'static str) -> Self {
         self.highlights = Some(highlights);
         self
+    }
+
+    /// Attaches per-dialect [`QueryPack`] overrides keyed by index in
+    /// [`crate::LanguageSupport::all_languages`].
+    #[must_use]
+    pub const fn with_dialect_overrides(mut self, overrides: &'static [(usize, Self)]) -> Self {
+        self.dialect_overrides = overrides;
+        self
+    }
+
+    /// Returns the effective [`QueryPack`] for dialect index `dialect_idx`, falling back to
+    /// `self` when no override is registered for that index.
+    #[must_use]
+    pub fn for_dialect(&self, dialect_idx: usize) -> Self {
+        self.dialect_overrides
+            .iter()
+            .find(|(idx, _)| *idx == dialect_idx)
+            .map_or(*self, |(_, pack)| *pack)
     }
 }

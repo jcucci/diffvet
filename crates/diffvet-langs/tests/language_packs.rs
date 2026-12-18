@@ -3378,3 +3378,710 @@ fn formatting_only_and_semantic_diffs_verified_across_all_eight_new_formats() {
         );
     }
 }
+
+#[cfg(any(
+    feature = "lang-java",
+    feature = "lang-kotlin",
+    feature = "lang-cpp",
+    feature = "lang-ruby",
+    feature = "lang-php",
+    feature = "lang-swift",
+))]
+mod wave1_helpers {
+    use std::path::Path;
+
+    use diffvet_langs::{
+        CaptureKind, HighlightKind, HunkAstKind, HunkLineSpan, LanguageRegistry, SymbolKind,
+    };
+
+    pub struct Wave1PackDetails<'a> {
+        pub path: &'a str,
+        pub src: &'a str,
+        pub exact_captures: &'a [(CaptureKind, usize)],
+        pub min_visibility: usize,
+        pub symbol_line: u32,
+        pub expected_fn: &'a str,
+        pub expected_type: &'a str,
+        pub clean_path: &'a str,
+        pub clean_src: &'a str,
+        pub import_case: Option<(&'a str, &'a str, &'a str, HunkLineSpan)>,
+        pub highlight_tokens: &'a [(HighlightKind, &'a str)],
+    }
+
+    #[expect(
+        clippy::expect_used,
+        reason = "Integration test helper asserts parse and pack lookup success"
+    )]
+    pub fn assert_wave1_pack_details(spec: &Wave1PackDetails<'_>) {
+        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let parsed = registry
+            .parse_for_path(Path::new(spec.path), spec.src)
+            .expect("parse")
+            .expect("supported pack");
+        assert!(!parsed.has_syntax_errors());
+
+        for &(kind, expected_count) in spec.exact_captures {
+            assert_eq!(parsed.captures_of(kind).len(), expected_count, "{kind}");
+        }
+        assert!(parsed.captures_of(CaptureKind::Visibility).len() >= spec.min_visibility);
+
+        let syms = parsed.enclosing_symbols(spec.symbol_line);
+        assert_eq!(syms.len(), 2);
+        assert_eq!(syms[0].kind, SymbolKind::Function);
+        assert_eq!(syms[0].name.as_deref(), Some(spec.expected_fn));
+        assert_eq!(syms[1].kind, SymbolKind::Type);
+        assert_eq!(syms[1].name.as_deref(), Some(spec.expected_type));
+
+        let clean_parsed = registry
+            .parse_for_path(Path::new(spec.clean_path), spec.clean_src)
+            .expect("parse clean")
+            .expect("supported clean");
+        for kind in [
+            CaptureKind::Suppression,
+            CaptureKind::TestFn,
+            CaptureKind::Assertion,
+            CaptureKind::LogCall,
+            CaptureKind::CatchBlock,
+        ] {
+            assert_eq!(clean_parsed.captures_of(kind).len(), 0, "clean {kind}");
+        }
+
+        if let Some((imp_path, before, after, hunk)) = spec.import_case {
+            let b = registry
+                .parse_for_path(Path::new(imp_path), before)
+                .expect("parse before")
+                .expect("supported before");
+            let a = registry
+                .parse_for_path(Path::new(imp_path), after)
+                .expect("parse after")
+                .expect("supported after");
+            assert_eq!(
+                b.classify_hunks_against(&a, &[hunk]),
+                vec![HunkAstKind::ImportOnly]
+            );
+        }
+
+        let spans = parsed.highlight_spans();
+        for &(kind, token) in spec.highlight_tokens {
+            assert!(
+                spans
+                    .iter()
+                    .any(|s| s.kind == kind && s.slice(spec.src) == Some(token)),
+                "missing highlight {kind} for `{token}`"
+            );
+        }
+    }
+}
+
+#[cfg(feature = "lang-java")]
+mod java_tests {
+    use diffvet_langs::{CaptureKind, HighlightKind, HunkLineSpan};
+
+    use super::wave1_helpers::{Wave1PackDetails, assert_wave1_pack_details};
+
+    const SPEC: Wave1PackDetails<'static> = Wave1PackDetails {
+        path: "src/OrderService.java",
+        src: r#"import java.util.List;
+
+// Normal comment
+public class OrderService {
+    private static final Logger logger = LoggerFactory.getLogger(OrderService.class);
+
+    @SuppressWarnings("unchecked")
+    public int process(int x) {
+        try {
+            logger.info("processing");
+            System.out.println("debug");
+            return x + 1;
+        } catch (Exception | Error e) {
+            return 0;
+        }
+    }
+
+    int helper(int x) {
+        return x * 2;
+    }
+
+    @Test
+    void testProcess() {
+        Assertions.assertEquals(2, process(1));
+        assertThat(process(2)).isEqualTo(3);
+    }
+}
+"#,
+        exact_captures: &[
+            (CaptureKind::CatchBlock, 1),
+            (CaptureKind::TestFn, 1),
+            (CaptureKind::Assertion, 2),
+            (CaptureKind::LogCall, 2),
+            (CaptureKind::FunctionDef, 3),
+            (CaptureKind::Suppression, 1),
+        ],
+        min_visibility: 3,
+        symbol_line: 11,
+        expected_fn: "process",
+        expected_type: "OrderService",
+        clean_path: "src/Plain.java",
+        clean_src: "// Just a note\nclass Plain {\n    int calc(int n) { return n + 1; }\n}\n",
+        import_case: Some((
+            "A.java",
+            "import java.util.List;\nimport java.util.Map;\n\nclass A { int x() { return 1; } }\n",
+            "import java.util.Map;\nimport java.util.List;\nimport java.util.Set;\n\nclass A { int x() { return 1; } }\n",
+            HunkLineSpan::from_counts(1, 2, 1, 3),
+        )),
+        highlight_tokens: &[
+            (HighlightKind::Keyword, "class"),
+            (HighlightKind::Type, "OrderService"),
+            (HighlightKind::Function, "process"),
+            (HighlightKind::String, "\"processing\""),
+        ],
+    };
+
+    #[test]
+    fn java_positive_negative_captures_symbols_imports_and_highlights() {
+        assert_wave1_pack_details(&SPEC);
+    }
+}
+
+#[cfg(feature = "lang-kotlin")]
+mod kotlin_tests {
+    use diffvet_langs::{CaptureKind, HighlightKind, HunkLineSpan};
+
+    use super::wave1_helpers::{Wave1PackDetails, assert_wave1_pack_details};
+
+    const SPEC: Wave1PackDetails<'static> = Wave1PackDetails {
+        path: "src/OrderService.kt",
+        src: r#"import kotlin.test.Test
+import kotlin.test.assertEquals
+
+// Service comment
+class OrderService {
+    @Suppress("UNUSED_PARAMETER")
+    internal fun process(x: Int): Int {
+        try {
+            println("start")
+            return x + 1
+        } catch (e: Exception) {
+            return 0
+        }
+    }
+
+    @Test
+    fun checksProcess() {
+        assertEquals(2, process(1))
+    }
+}
+"#,
+        exact_captures: &[
+            (CaptureKind::CatchBlock, 1),
+            (CaptureKind::TestFn, 1),
+            (CaptureKind::Assertion, 1),
+            (CaptureKind::LogCall, 1),
+            (CaptureKind::Visibility, 1),
+            (CaptureKind::FunctionDef, 2),
+            (CaptureKind::Suppression, 1),
+        ],
+        min_visibility: 1,
+        symbol_line: 10,
+        expected_fn: "process",
+        expected_type: "OrderService",
+        clean_path: "build.gradle.kts",
+        clean_src: "// Just a note\nfun add(a: Int, b: Int): Int = a + b\n",
+        import_case: Some((
+            "Run.kt",
+            "import kotlin.math.abs\n\nfun run(x: Int) = abs(x)\n",
+            "import kotlin.math.abs\nimport kotlin.math.max\n\nfun run(x: Int) = abs(x)\n",
+            HunkLineSpan::from_counts(1, 1, 1, 2),
+        )),
+        highlight_tokens: &[
+            (HighlightKind::Keyword, "fun"),
+            (HighlightKind::Type, "Int"),
+        ],
+    };
+
+    #[test]
+    fn kotlin_positive_negative_captures_symbols_imports_and_highlights() {
+        assert_wave1_pack_details(&SPEC);
+    }
+}
+
+#[cfg(feature = "lang-cpp")]
+mod cpp_tests {
+    use diffvet_langs::{CaptureKind, HighlightKind, HunkLineSpan};
+
+    use super::wave1_helpers::{Wave1PackDetails, assert_wave1_pack_details};
+
+    const SPEC: Wave1PackDetails<'static> = Wave1PackDetails {
+        path: "src/engine.cpp",
+        src: r#"#include <iostream>
+#include <stdexcept>
+
+#pragma GCC diagnostic ignored "-Wunused-parameter"
+
+class Engine {
+public:
+    int run(int x) {
+        try {
+            // NOLINT
+            std::cout << "run" << "\n";
+            return x + 1;
+        } catch (...) {
+            return 0;
+        }
+    }
+};
+
+TEST(EngineTest, Runs) {
+    EXPECT_EQ(2, Engine().run(1));
+}
+"#,
+        exact_captures: &[
+            (CaptureKind::CatchBlock, 1),
+            (CaptureKind::TestFn, 1),
+            (CaptureKind::Assertion, 1),
+            (CaptureKind::LogCall, 1),
+            (CaptureKind::Visibility, 1),
+            (CaptureKind::FunctionDef, 2),
+            (CaptureKind::Suppression, 2),
+        ],
+        min_visibility: 1,
+        symbol_line: 11,
+        expected_fn: "run",
+        expected_type: "Engine",
+        clean_path: "src/math.c",
+        clean_src: "// Plain comment\nint add(int a, int b) { return a + b; }\n",
+        import_case: Some((
+            "main.cpp",
+            "#include <vector>\n\nint main() { return 0; }\n",
+            "#include <vector>\n#include <string>\n\nint main() { return 0; }\n",
+            HunkLineSpan::from_counts(1, 1, 1, 2),
+        )),
+        highlight_tokens: &[
+            (HighlightKind::Keyword, "class"),
+            (HighlightKind::Type, "Engine"),
+        ],
+    };
+
+    #[test]
+    fn cpp_and_c_positive_negative_captures_symbols_imports_and_highlights() {
+        assert_wave1_pack_details(&SPEC);
+    }
+}
+
+#[cfg(feature = "lang-ruby")]
+mod ruby_tests {
+    use diffvet_langs::{CaptureKind, HighlightKind};
+
+    use super::wave1_helpers::{Wave1PackDetails, assert_wave1_pack_details};
+
+    const SPEC: Wave1PackDetails<'static> = Wave1PackDetails {
+        path: "app/billing.rb",
+        src: r"# Plain comment
+class Billing
+  def charge(amount)
+    # rubocop:disable Metrics/MethodLength
+    puts amount
+    amount * 2
+  rescue StandardError
+    0
+  end
+
+  private
+
+  def audit
+    true
+  end
+end
+
+def test_charge
+  assert_equal 20, Billing.new.charge(10)
+end
+",
+        exact_captures: &[
+            (CaptureKind::CatchBlock, 1),
+            (CaptureKind::TestFn, 1),
+            (CaptureKind::Assertion, 1),
+            (CaptureKind::LogCall, 1),
+            (CaptureKind::Visibility, 1),
+            (CaptureKind::FunctionDef, 3),
+            (CaptureKind::Suppression, 1),
+        ],
+        min_visibility: 1,
+        symbol_line: 5,
+        expected_fn: "charge",
+        expected_type: "Billing",
+        clean_path: "lib/math.rb",
+        clean_src: "# Normal comment\ndef add(a, b)\n  a + b\nend\n",
+        import_case: None,
+        highlight_tokens: &[
+            (HighlightKind::Keyword, "def"),
+            (HighlightKind::Type, "Billing"),
+        ],
+    };
+
+    #[test]
+    fn ruby_positive_negative_captures_symbols_and_highlights() {
+        assert_wave1_pack_details(&SPEC);
+    }
+}
+
+#[cfg(feature = "lang-php")]
+mod php_tests {
+    use diffvet_langs::{CaptureKind, HighlightKind, HunkLineSpan};
+
+    use super::wave1_helpers::{Wave1PackDetails, assert_wave1_pack_details};
+
+    const SPEC: Wave1PackDetails<'static> = Wave1PackDetails {
+        path: "src/Billing.php",
+        src: r"<?php
+namespace App;
+
+use App\Models\Order;
+
+// Plain comment
+class Billing {
+    public function charge(int $amount): int {
+        try {
+            // @phpstan-ignore-next-line
+            var_dump($amount);
+            return $amount * 2;
+        } catch (\Throwable $e) {
+            return 0;
+        }
+    }
+
+    public function testCharge(): void {
+        $this->assertEquals(20, $this->charge(10));
+    }
+}
+",
+        exact_captures: &[
+            (CaptureKind::CatchBlock, 1),
+            (CaptureKind::TestFn, 1),
+            (CaptureKind::Assertion, 1),
+            (CaptureKind::LogCall, 1),
+            (CaptureKind::Visibility, 2),
+            (CaptureKind::FunctionDef, 2),
+            (CaptureKind::Suppression, 1),
+        ],
+        min_visibility: 2,
+        symbol_line: 11,
+        expected_fn: "charge",
+        expected_type: "Billing",
+        clean_path: "src/math.php",
+        clean_src: "<?php\n// Normal note\nfunction add(int $a, int $b): int { return $a + $b; }\n",
+        import_case: Some((
+            "run.php",
+            "<?php\nuse App\\A;\nfunction run(): int { return 1; }\n",
+            "<?php\nuse App\\A;\nuse App\\B;\nfunction run(): int { return 1; }\n",
+            HunkLineSpan::from_counts(2, 1, 2, 2),
+        )),
+        highlight_tokens: &[
+            (HighlightKind::Keyword, "function"),
+            (HighlightKind::Type, "Billing"),
+        ],
+    };
+
+    #[test]
+    fn php_positive_negative_captures_symbols_imports_and_highlights() {
+        assert_wave1_pack_details(&SPEC);
+    }
+}
+
+#[cfg(feature = "lang-swift")]
+mod swift_tests {
+    use diffvet_langs::{CaptureKind, HighlightKind, HunkLineSpan};
+
+    use super::wave1_helpers::{Wave1PackDetails, assert_wave1_pack_details};
+
+    const SPEC: Wave1PackDetails<'static> = Wave1PackDetails {
+        path: "Sources/Billing.swift",
+        src: r#"import Foundation
+
+// Plain comment
+public class Billing {
+    public func charge(_ amount: Int) -> Int {
+        // swiftlint:disable force_try
+        do {
+            print("charging")
+            return amount * 2
+        } catch {
+            return 0
+        }
+    }
+
+    @Test
+    func verifiesCharge() {
+        #expect(charge(10) == 20)
+    }
+
+    func testLegacyCharge() {
+        XCTAssertEqual(charge(5), 10)
+    }
+}
+"#,
+        exact_captures: &[
+            (CaptureKind::CatchBlock, 1),
+            (CaptureKind::TestFn, 2),
+            (CaptureKind::Assertion, 2),
+            (CaptureKind::LogCall, 1),
+            (CaptureKind::Visibility, 2),
+            (CaptureKind::FunctionDef, 3),
+            (CaptureKind::Suppression, 1),
+        ],
+        min_visibility: 2,
+        symbol_line: 8,
+        expected_fn: "charge",
+        expected_type: "Billing",
+        clean_path: "Sources/Math.swift",
+        clean_src: "// Plain note\nfunc add(_ a: Int, _ b: Int) -> Int { return a + b }\n",
+        import_case: Some((
+            "Run.swift",
+            "import Foundation\n\nfunc run() -> Int { return 1 }\n",
+            "import Foundation\nimport Dispatch\n\nfunc run() -> Int { return 1 }\n",
+            HunkLineSpan::from_counts(1, 1, 1, 2),
+        )),
+        highlight_tokens: &[
+            (HighlightKind::Keyword, "func"),
+            (HighlightKind::Type, "Billing"),
+        ],
+    };
+
+    #[test]
+    fn swift_positive_negative_captures_symbols_imports_and_highlights() {
+        assert_wave1_pack_details(&SPEC);
+    }
+
+    #[test]
+    fn swift_fingerprints_preserve_method_names() {
+        use diffvet_langs::LanguageRegistry;
+        use std::path::Path;
+
+        let src = "\
+func first(_ svc: Service, _ value: Int) -> Int {
+    let a = svc.save(value)
+    let b = svc.commit(a)
+    let c = svc.audit(b)
+    let d = svc.publish(c)
+    let e = svc.finish(d)
+    return e + 1
+}
+
+func second(_ svc: Service, _ value: Int) -> Int {
+    let a = svc.delete(value)
+    let b = svc.rollback(a)
+    let c = svc.purge(b)
+    let d = svc.revoke(c)
+    let e = svc.abort(d)
+    return e + 1
+}
+";
+        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let parsed = registry
+            .parse_for_path(Path::new("Sources/Distinct.swift"), src)
+            .unwrap()
+            .unwrap();
+        let fps = parsed.block_fingerprints(5, 10);
+        let first = fps
+            .iter()
+            .find(|f| f.name.as_deref() == Some("first"))
+            .expect("first");
+        let second = fps
+            .iter()
+            .find(|f| f.name.as_deref() == Some("second"))
+            .expect("second");
+        assert_ne!(first.hash, second.hash);
+    }
+}
+
+#[cfg(feature = "lang-csharp")]
+#[test]
+fn csharp_static_class_keeps_internal_default_visibility() {
+    use diffvet_langs::VisibilityLevel;
+
+    let src = "static class Helper { static void Run() {} }\n";
+    let registry = LanguageRegistry::with_defaults().expect("default registry");
+    let parsed = registry
+        .parse_for_path(Path::new("Helper.cs"), src)
+        .unwrap()
+        .unwrap();
+    let vis = parsed.symbol_visibilities();
+    let helper = vis.iter().find(|s| s.name == "Helper").expect("Helper");
+    assert_eq!(helper.visibility, VisibilityLevel::Internal);
+}
+
+#[cfg(feature = "lang-cpp")]
+#[test]
+fn cpp_catch_comment_ellipsis_and_template_member_visibility() {
+    use diffvet_langs::{CatchScope, VisibilityLevel};
+
+    let src = "\
+class Box {
+public:
+    template <typename T>
+    T identity(T value) { return value; }
+};
+
+int run() {
+    try {
+        return 1;
+    } catch (const CustomError& /* ... */ err) {
+        return 0;
+    }
+}
+";
+    let registry = LanguageRegistry::with_defaults().expect("default registry");
+    let parsed = registry
+        .parse_for_path(Path::new("box.cpp"), src)
+        .unwrap()
+        .unwrap();
+
+    let catches = parsed.catch_blocks();
+    assert_eq!(catches.len(), 1);
+    assert_eq!(catches[0].scope, CatchScope::Specific);
+
+    let vis = parsed.symbol_visibilities();
+    let identity = vis.iter().find(|s| s.name == "identity").expect("identity");
+    assert_eq!(identity.visibility, VisibilityLevel::Public);
+}
+
+#[cfg(feature = "lang-ruby")]
+#[test]
+fn ruby_rethrow_receiver_singleton_visibility_and_clean_identifiers() {
+    use diffvet_langs::{CaptureKind, VisibilityLevel};
+
+    let src = "\
+class Worker
+  def run(job, debugger, private_flag)
+    private = private_flag
+    begin
+      job.execute(debugger, private)
+    rescue StandardError => e
+      job.fail(e.message)
+    end
+  end
+
+  private
+
+  def helper
+    1
+  end
+
+  def self.build
+    new
+  end
+end
+";
+    let registry = LanguageRegistry::with_defaults().expect("default registry");
+    let parsed = registry
+        .parse_for_path(Path::new("app/worker.rb"), src)
+        .unwrap()
+        .unwrap();
+
+    let catches = parsed.catch_blocks();
+    assert_eq!(catches.len(), 1);
+    assert!(!catches[0].has_rethrow);
+
+    let vis = parsed.symbol_visibilities();
+    let helper = vis.iter().find(|s| s.name == "helper").expect("helper");
+    assert_eq!(helper.visibility, VisibilityLevel::Private);
+    let build = vis.iter().find(|s| s.name == "build").expect("build");
+    assert_eq!(build.visibility, VisibilityLevel::Public);
+
+    let captures = parsed.semantic_captures();
+    assert_eq!(
+        captures
+            .iter()
+            .filter(|c| c.kind == CaptureKind::LogCall)
+            .count(),
+        0
+    );
+    assert_eq!(
+        captures
+            .iter()
+            .filter(|c| c.kind == CaptureKind::Visibility)
+            .count(),
+        1
+    );
+}
+
+#[cfg(feature = "lang-kotlin")]
+#[test]
+fn kotlin_when_else_prefix_ident_and_method_fingerprints() {
+    let src = "\
+fun classify(code: Int, elseValue: Int): Int {
+    return when (code) {
+        elseValue -> 1
+        else -> 0
+    }
+}
+
+fun first(svc: Service, value: Int): Int {
+    val a = svc.save(value)
+    val b = svc.commit(a)
+    val c = svc.audit(b)
+    val d = svc.publish(c)
+    val e = svc.finish(d)
+    return e + 1
+}
+
+fun second(svc: Service, value: Int): Int {
+    val a = svc.delete(value)
+    val b = svc.rollback(a)
+    val c = svc.purge(b)
+    val d = svc.revoke(c)
+    val e = svc.abort(d)
+    return e + 1
+}
+";
+    let registry = LanguageRegistry::with_defaults().expect("default registry");
+    let parsed = registry
+        .parse_for_path(Path::new("src/Classify.kt"), src)
+        .unwrap()
+        .unwrap();
+
+    let metrics = parsed.function_metrics();
+    let classify = metrics
+        .iter()
+        .find(|m| m.name.as_deref() == Some("classify"))
+        .expect("classify");
+    assert_eq!(classify.cyclomatic, 2);
+
+    let fps = parsed.block_fingerprints(5, 10);
+    let first = fps
+        .iter()
+        .find(|f| f.name.as_deref() == Some("first"))
+        .expect("first");
+    let second = fps
+        .iter()
+        .find(|f| f.name.as_deref() == Some("second"))
+        .expect("second");
+    assert_ne!(first.hash, second.hash);
+}
+
+#[cfg(feature = "lang-php")]
+#[test]
+fn php_log_capture_ignores_suffix_collisions_like_catalog_and_dialog() {
+    use diffvet_langs::CaptureKind;
+
+    let src = "\
+<?php
+function inspect($catalog, $dialog, $logger) {
+    $catalog->info('item');
+    $dialog->error('closed');
+    $logger->info('real log');
+}
+";
+    let registry = LanguageRegistry::with_defaults().expect("default registry");
+    let parsed = registry
+        .parse_for_path(Path::new("src/Inspect.php"), src)
+        .unwrap()
+        .unwrap();
+    let logs: Vec<_> = parsed
+        .semantic_captures()
+        .into_iter()
+        .filter(|c| c.kind == CaptureKind::LogCall)
+        .filter_map(|c| c.text(src))
+        .collect();
+    assert_eq!(logs, vec!["$logger->info('real log')"]);
+}

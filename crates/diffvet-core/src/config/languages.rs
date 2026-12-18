@@ -285,6 +285,9 @@ fn language_alias_target(lower: &str) -> Option<&'static str> {
         "rs" | "rustlang" => Some("rust"),
         "golang" => Some("go"),
         "py" | "py3" | "python3" | "python2" => Some("python"),
+        "kt" | "kts" => Some("kotlin"),
+        "c" | "c++" | "cxx" | "cc" | "h" | "hpp" => Some("cpp"),
+        "rb" | "rake" => Some("ruby"),
         _ => None,
     }
 }

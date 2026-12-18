@@ -117,20 +117,7 @@ impl LanguageRegistry {
 
         let tier = support.tier();
         let query_pack = support.queries();
-        if tier == LanguageTier::Programming {
-            if query_pack.semantic.is_none() {
-                return Err(LangError::MissingQuery {
-                    language_id: id,
-                    query_name: "semantic",
-                });
-            }
-            if query_pack.symbols.is_none() {
-                return Err(LangError::MissingQuery {
-                    language_id: id,
-                    query_name: "symbols",
-                });
-            }
-        }
+        validate_tier_queries(id, tier, query_pack)?;
 
         let primary_language = support.language();
         let mut languages = Vec::new();
@@ -144,13 +131,15 @@ impl LanguageRegistry {
         }
 
         let mut dialects = Vec::with_capacity(languages.len());
-        for language in languages {
+        for (dialect_idx, language) in languages.into_iter().enumerate() {
+            let effective = query_pack.for_dialect(dialect_idx);
+            validate_tier_queries(id, tier, effective)?;
             let semantic_query =
-                compile_optional_query(&language, id, "semantic", query_pack.semantic)?;
+                compile_optional_query(&language, id, "semantic", effective.semantic)?;
             let symbols_query =
-                compile_optional_query(&language, id, "symbols", query_pack.symbols)?;
+                compile_optional_query(&language, id, "symbols", effective.symbols)?;
             let highlights_query =
-                compile_optional_query(&language, id, "highlights", query_pack.highlights)?;
+                compile_optional_query(&language, id, "highlights", effective.highlights)?;
 
             dialects.push(CompiledDialect {
                 language,
@@ -641,6 +630,29 @@ fn parse_with_pack<'a>(
         dialect.highlights_query.as_ref(),
         pack.support.semantics(),
     ))
+}
+
+fn validate_tier_queries(
+    language_id: &'static str,
+    tier: LanguageTier,
+    pack: crate::queries::QueryPack,
+) -> Result<()> {
+    if tier != LanguageTier::Programming {
+        return Ok(());
+    }
+    if pack.semantic.is_none() {
+        return Err(LangError::MissingQuery {
+            language_id,
+            query_name: "semantic",
+        });
+    }
+    if pack.symbols.is_none() {
+        return Err(LangError::MissingQuery {
+            language_id,
+            query_name: "symbols",
+        });
+    }
+    Ok(())
 }
 
 fn normalize_extension(ext: &str) -> String {

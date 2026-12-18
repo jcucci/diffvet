@@ -2,6 +2,8 @@
 
 #[cfg(feature = "lang-bash")]
 pub mod bash;
+#[cfg(feature = "lang-cpp")]
+pub mod cpp;
 #[cfg(feature = "lang-csharp")]
 pub mod csharp;
 #[cfg(feature = "lang-css")]
@@ -12,14 +14,24 @@ pub mod go;
 pub mod hcl;
 #[cfg(feature = "lang-html")]
 pub mod html;
+#[cfg(feature = "lang-java")]
+pub mod java;
 #[cfg(feature = "lang-json")]
 pub mod json;
+#[cfg(feature = "lang-kotlin")]
+pub mod kotlin;
+#[cfg(feature = "lang-php")]
+pub mod php;
 #[cfg(feature = "lang-python")]
 pub mod python;
+#[cfg(feature = "lang-ruby")]
+pub mod ruby;
 #[cfg(feature = "lang-rust")]
 pub mod rust;
 #[cfg(feature = "lang-sql")]
 pub mod sql;
+#[cfg(feature = "lang-swift")]
+pub mod swift;
 #[cfg(feature = "lang-toml")]
 pub mod toml;
 #[cfg(feature = "lang-typescript")]
@@ -43,6 +55,18 @@ pub(crate) fn builtin_packs() -> Vec<Box<dyn LanguageSupport>> {
         Box::new(go::GoLanguage),
         #[cfg(feature = "lang-python")]
         Box::new(python::PythonLanguage),
+        #[cfg(feature = "lang-java")]
+        Box::new(java::JavaLanguage),
+        #[cfg(feature = "lang-kotlin")]
+        Box::new(kotlin::KotlinLanguage),
+        #[cfg(feature = "lang-cpp")]
+        Box::new(cpp::CppLanguage),
+        #[cfg(feature = "lang-ruby")]
+        Box::new(ruby::RubyLanguage),
+        #[cfg(feature = "lang-php")]
+        Box::new(php::PhpLanguage),
+        #[cfg(feature = "lang-swift")]
+        Box::new(swift::SwiftLanguage),
         #[cfg(feature = "lang-json")]
         Box::new(json::JsonLanguage),
         #[cfg(feature = "lang-yaml")]

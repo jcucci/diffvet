@@ -1725,3 +1725,470 @@ fn review_regressions_overload_ordering_for_visibility_and_short_overload_duplic
         "newly added long overload duplicating another method must fire even when a short overload existed"
     );
 }
+
+// ===========================================================================
+// Wave 1 Languages: All 5 Tier 2 AST rules across Java, Kotlin, C/C++, Ruby, PHP, Swift
+// ===========================================================================
+
+fn assert_all_five_tier2_rules(
+    label: &str,
+    src_path: &str,
+    src_before: &str,
+    src_after: &str,
+    test_path: &str,
+    test_before: &str,
+    test_after: &str,
+) {
+    let findings = analyze_tier2(
+        vec![
+            file_diff_from_versions(src_path, Some(src_before), src_after),
+            file_diff_from_versions(test_path, Some(test_before), test_after),
+        ],
+        &Config::default(),
+    );
+    assert_eq!(
+        findings_for(&findings, RuleId::TestAssertionDrop).len(),
+        1,
+        "{label} assertion-drop"
+    );
+    assert_eq!(
+        findings_for(&findings, RuleId::ErrSwallowedCatch).len(),
+        1,
+        "{label} swallowed-catch"
+    );
+    assert_eq!(
+        findings_for(&findings, RuleId::ApiVisibilityWidened).len(),
+        1,
+        "{label} visibility-widened"
+    );
+    assert_eq!(
+        findings_for(&findings, RuleId::CodeComplexitySpike).len(),
+        1,
+        "{label} complexity-spike"
+    );
+    assert_eq!(
+        findings_for(&findings, RuleId::CodeDuplicateBlock).len(),
+        1,
+        "{label} duplicate-block"
+    );
+}
+
+#[test]
+fn wave1_java_all_five_tier2_rules() {
+    let before = r"public class Billing {
+    private int helper(int x) {
+        return x + 1;
+    }
+
+    public int calcOrder(int price, int tier) {
+        int discount = tier > 2 ? price / 5 : price / 10;
+        int capped = discount > 50 ? 50 : discount;
+        int net = price - capped;
+        if (net < 0) {
+            net = 0;
+        }
+        return net + 1;
+    }
+}
+";
+    let after = r"public class Billing {
+    public int helper(int x) {
+        return x + 1;
+    }
+
+    public int calcOrder(int price, int tier) {
+        int discount = tier > 2 ? price / 5 : price / 10;
+        int capped = discount > 50 ? 50 : discount;
+        int net = price - capped;
+        if (net < 0) {
+            net = 0;
+        }
+        return net + 1;
+    }
+
+    public int calcInvoice(int amount, int level) {
+        int off = level > 2 ? amount / 5 : amount / 10;
+        int limit = off > 50 ? 50 : off;
+        int total = amount - limit;
+        if (total < 0) {
+            total = 0;
+        }
+        return total + 1;
+    }
+
+    public int swallowed(int x) {
+        try { return x; } catch (Exception e) { return 0; }
+    }
+
+    public int narrowHandled(int x) {
+        try { return x; } catch (IllegalArgumentException e) { return 0; }
+    }
+
+    public int nested(boolean a, boolean b, boolean c, boolean d, boolean e) {
+        if (a) { if (b) { if (c) { if (d) { if (e) { return 1; } } } } }
+        return 0;
+    }
+}
+";
+    assert_all_five_tier2_rules(
+        "java",
+        "src/Billing.java",
+        before,
+        after,
+        "tests/BillingTest.java",
+        "class BillingTest {\n    @Test void checks() {\n        Assertions.assertEquals(1, 1);\n        Assertions.assertTrue(true);\n    }\n}\n",
+        "class BillingTest {\n    @Test void checks() {\n        Assertions.assertEquals(1, 1);\n    }\n}\n",
+    );
+}
+
+#[test]
+fn wave1_kotlin_all_five_tier2_rules() {
+    let before = r"class Billing {
+    private fun helper(x: Int): Int {
+        return x + 1
+    }
+
+    fun calcOrder(price: Int, tier: Int): Int {
+        val discount = if (tier > 2) price / 5 else price / 10
+        val capped = if (discount > 50) 50 else discount
+        var net = price - capped
+        if (net < 0) {
+            net = 0
+        }
+        return net + 1
+    }
+}
+";
+    let after = r"class Billing {
+    public fun helper(x: Int): Int {
+        return x + 1
+    }
+
+    fun calcOrder(price: Int, tier: Int): Int {
+        val discount = if (tier > 2) price / 5 else price / 10
+        val capped = if (discount > 50) 50 else discount
+        var net = price - capped
+        if (net < 0) {
+            net = 0
+        }
+        return net + 1
+    }
+
+    fun calcInvoice(amount: Int, level: Int): Int {
+        val off = if (level > 2) amount / 5 else amount / 10
+        val limit = if (off > 50) 50 else off
+        var total = amount - limit
+        if (total < 0) {
+            total = 0
+        }
+        return total + 1
+    }
+
+    fun swallowed(x: Int): Int {
+        try { return x } catch (e: Exception) { return 0 }
+    }
+
+    fun narrowHandled(x: Int): Int {
+        try { return x } catch (e: IllegalArgumentException) { return 0 }
+    }
+
+    fun nested(a: Boolean, b: Boolean, c: Boolean, d: Boolean, e: Boolean): Int {
+        if (a) { if (b) { if (c) { if (d) { if (e) { return 1 } } } } }
+        return 0
+    }
+}
+";
+    assert_all_five_tier2_rules(
+        "kotlin",
+        "src/Billing.kt",
+        before,
+        after,
+        "tests/BillingTest.kt",
+        "class BillingTest {\n    @Test fun checks() {\n        assertEquals(1, 1)\n        assertTrue(true)\n    }\n}\n",
+        "class BillingTest {\n    @Test fun checks() {\n        assertEquals(1, 1)\n    }\n}\n",
+    );
+}
+
+#[test]
+fn wave1_cpp_all_five_tier2_rules() {
+    let before = r"class Billing {
+private:
+    int helper(int x) {
+        return x + 1;
+    }
+public:
+    int calc_order(int price, int tier) {
+        int discount = tier > 2 ? price / 5 : price / 10;
+        int capped = discount > 50 ? 50 : discount;
+        int net = price - capped;
+        if (net < 0) {
+            net = 0;
+        }
+        return net + 1;
+    }
+};
+";
+    let after = r"class Billing {
+public:
+    int helper(int x) {
+        return x + 1;
+    }
+    int calc_order(int price, int tier) {
+        int discount = tier > 2 ? price / 5 : price / 10;
+        int capped = discount > 50 ? 50 : discount;
+        int net = price - capped;
+        if (net < 0) {
+            net = 0;
+        }
+        return net + 1;
+    }
+    int calc_invoice(int amount, int level) {
+        int off = level > 2 ? amount / 5 : amount / 10;
+        int limit = off > 50 ? 50 : off;
+        int total = amount - limit;
+        if (total < 0) {
+            total = 0;
+        }
+        return total + 1;
+    }
+    int swallowed(int x) {
+        try { return x; } catch (const std::exception&) { return 0; }
+    }
+    int narrow_handled(int x) {
+        try { return x; } catch (const CustomError&) { return 0; }
+    }
+    int nested(bool a, bool b, bool c, bool d, bool e) {
+        if (a) { if (b) { if (c) { if (d) { if (e) { return 1; } } } } }
+        return 0;
+    }
+};
+";
+    assert_all_five_tier2_rules(
+        "cpp",
+        "src/billing.cpp",
+        before,
+        after,
+        "tests/billing_test.cpp",
+        "TEST(BillingTest, Checks) {\n    EXPECT_EQ(1, 1);\n    ASSERT_TRUE(true);\n}\n",
+        "TEST(BillingTest, Checks) {\n    EXPECT_EQ(1, 1);\n}\n",
+    );
+}
+
+#[test]
+fn wave1_ruby_all_five_tier2_rules() {
+    let before = r"class Billing
+  def calc_order(price, tier)
+    discount = tier > 2 ? price / 5 : price / 10
+    capped = discount > 50 ? 50 : discount
+    net = price - capped
+    tax = net > 100 ? net / 20 : 0
+    if net < 0
+      net = 0
+    end
+    net + tax + 1
+  end
+
+  private
+
+  def helper(x)
+    x + 1
+  end
+end
+";
+    let after = r"class Billing
+  def calc_order(price, tier)
+    discount = tier > 2 ? price / 5 : price / 10
+    capped = discount > 50 ? 50 : discount
+    net = price - capped
+    tax = net > 100 ? net / 20 : 0
+    if net < 0
+      net = 0
+    end
+    net + tax + 1
+  end
+
+  def calc_invoice(amount, level)
+    off = level > 2 ? amount / 5 : amount / 10
+    limit = off > 50 ? 50 : off
+    subtotal = amount - limit
+    fee = subtotal > 100 ? subtotal / 20 : 0
+    if subtotal < 0
+      subtotal = 0
+    end
+    subtotal + fee + 1
+  end
+
+  def helper(x)
+    x + 1
+  end
+
+  def swallowed(x)
+    begin
+      x
+    rescue StandardError
+      nil
+    end
+  end
+
+  def narrow_handled(x)
+    begin
+      x
+    rescue CustomError
+      nil
+    end
+  end
+
+  def nested(a, b, c, d, e)
+    if a; if b; if c; if d; if e; return 1; end; end; end; end; end
+    0
+  end
+end
+";
+    assert_all_five_tier2_rules(
+        "ruby",
+        "app/billing.rb",
+        before,
+        after,
+        "spec/billing_spec.rb",
+        "it 'checks' do\n  expect(1).to eq(1)\n  expect(true).to be(true)\nend\n",
+        "it 'checks' do\n  expect(1).to eq(1)\nend\n",
+    );
+}
+
+#[test]
+fn wave1_php_all_five_tier2_rules() {
+    let before = r"<?php
+class Billing {
+    private function helper(int $x): int {
+        return $x + 1;
+    }
+
+    public function calcOrder(int $price, int $tier): int {
+        $discount = $tier > 2 ? $price / 5 : $price / 10;
+        $capped = $discount > 50 ? 50 : $discount;
+        $net = $price - $capped;
+        if ($net < 0) {
+            $net = 0;
+        }
+        return $net + 1;
+    }
+}
+";
+    let after = r"<?php
+class Billing {
+    public function helper(int $x): int {
+        return $x + 1;
+    }
+
+    public function calcOrder(int $price, int $tier): int {
+        $discount = $tier > 2 ? $price / 5 : $price / 10;
+        $capped = $discount > 50 ? 50 : $discount;
+        $net = $price - $capped;
+        if ($net < 0) {
+            $net = 0;
+        }
+        return $net + 1;
+    }
+
+    public function calcInvoice(int $amount, int $level): int {
+        $off = $level > 2 ? $amount / 5 : $amount / 10;
+        $limit = $off > 50 ? 50 : $off;
+        $total = $amount - $limit;
+        if ($total < 0) {
+            $total = 0;
+        }
+        return $total + 1;
+    }
+
+    public function swallowed(int $x): int {
+        try { return $x; } catch (\Throwable $e) { return 0; }
+    }
+
+    public function narrowHandled(int $x): int {
+        try { return $x; } catch (\DomainException $e) { return 0; }
+    }
+
+    public function nested(bool $a, bool $b, bool $c, bool $d, bool $e): int {
+        if ($a) { if ($b) { if ($c) { if ($d) { if ($e) { return 1; } } } } }
+        return 0;
+    }
+}
+";
+    assert_all_five_tier2_rules(
+        "php",
+        "src/Billing.php",
+        before,
+        after,
+        "tests/BillingTest.php",
+        "<?php\nclass BillingTest {\n    public function testChecks(): void {\n        $this->assertSame(1, 1);\n        $this->assertTrue(true);\n    }\n}\n",
+        "<?php\nclass BillingTest {\n    public function testChecks(): void {\n        $this->assertSame(1, 1);\n    }\n}\n",
+    );
+}
+
+#[test]
+fn wave1_swift_all_five_tier2_rules() {
+    let before = r"public class Billing {
+    private func helper(_ x: Int) -> Int {
+        return x + 1
+    }
+
+    public func calcOrder(_ price: Int, _ tier: Int) -> Int {
+        let discount = tier > 2 ? price / 5 : price / 10
+        let capped = discount > 50 ? 50 : discount
+        var net = price - capped
+        if net < 0 {
+            net = 0
+        }
+        return net + 1
+    }
+}
+";
+    let after = r"public class Billing {
+    public func helper(_ x: Int) -> Int {
+        return x + 1
+    }
+
+    public func calcOrder(_ price: Int, _ tier: Int) -> Int {
+        let discount = tier > 2 ? price / 5 : price / 10
+        let capped = discount > 50 ? 50 : discount
+        var net = price - capped
+        if net < 0 {
+            net = 0
+        }
+        return net + 1
+    }
+
+    public func calcInvoice(_ amount: Int, _ level: Int) -> Int {
+        let off = level > 2 ? amount / 5 : amount / 10
+        let limit = off > 50 ? 50 : off
+        var total = amount - limit
+        if total < 0 {
+            total = 0
+        }
+        return total + 1
+    }
+
+    public func swallowed(_ x: Int) -> Int {
+        do { return x } catch { return 0 }
+    }
+
+    public func narrowHandled(_ x: Int) -> Int {
+        do { return x } catch BillingError.invalid { return 0 }
+    }
+
+    public func nested(_ a: Bool, _ b: Bool, _ c: Bool, _ d: Bool, _ e: Bool) -> Int {
+        if a { if b { if c { if d { if e { return 1 } } } } }
+        return 0
+    }
+}
+";
+    assert_all_five_tier2_rules(
+        "swift",
+        "Sources/Billing.swift",
+        before,
+        after,
+        "Tests/BillingTests.swift",
+        "class BillingTests {\n    func testChecks() {\n        XCTAssertEqual(1, 1)\n        XCTAssertTrue(true)\n    }\n}\n",
+        "class BillingTests {\n    func testChecks() {\n        XCTAssertEqual(1, 1)\n    }\n}\n",
+    );
+}

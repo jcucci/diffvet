@@ -4,7 +4,7 @@ use crate::config::RuleId;
 use crate::diff::{DiffLineKind, FileStatus};
 use crate::rules::helpers::{
     consume_removed_match, is_doc_file, is_ident_byte, removed_line_counts, single_quote_mode,
-    split_line_code_and_comments,
+    split_line_code_and_comments, strip_string_literal_contents,
 };
 use crate::rules::heuristics::{LanguageHeuristics, SyntaxHook};
 use crate::rules::{AnalysisContext, Finding, Rule, RuleCategory};
@@ -110,6 +110,19 @@ fn detect_test_skip_marker(line: &str, profile: &LanguageHeuristics) -> Option<&
 
     if profile.has_hook(SyntaxHook::JsDotSkipCall) && has_js_test_skip_call(code) {
         return Some(".skip(");
+    }
+
+    if profile.has_hook(SyntaxHook::RubyTestSkip)
+        && has_ruby_skip_call(&strip_string_literal_contents(
+            code,
+            single_quote_mode(Some(profile)),
+        ))
+    {
+        return Some("skip");
+    }
+
+    if profile.has_hook(SyntaxHook::CppGTestDisabled) && has_cpp_gtest_disabled(code) {
+        return Some("DISABLED_");
     }
 
     for pat in profile.test_skips {
@@ -245,6 +258,95 @@ fn has_js_test_skip_call(code: &str) -> bool {
             return true;
         }
 
+        start = idx + 1;
+    }
+    false
+}
+
+fn has_ruby_skip_call(code: &str) -> bool {
+    if code.trim() == "skip" {
+        return true;
+    }
+    let bytes = code.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = code[start..].find("skip") {
+        let idx = start + rel;
+        start = idx + 1;
+        let before_ok = idx == 0
+            || (!is_ident_byte(bytes[idx - 1]) && bytes[idx - 1] != b'.' && bytes[idx - 1] != b':');
+        let prev_word = code[..idx]
+            .trim_end()
+            .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .next()
+            .unwrap_or("");
+        if !before_ok || prev_word == "def" {
+            continue;
+        }
+        if ruby_skip_tail_is_call(&code[idx + "skip".len()..]) {
+            return true;
+        }
+    }
+    false
+}
+
+fn ruby_skip_tail_is_call(after: &str) -> bool {
+    if after.starts_with('(') || after.trim_start().starts_with(';') {
+        return true;
+    }
+    let Some(rest) = after.strip_prefix(' ').or_else(|| after.strip_prefix('\t')) else {
+        return false;
+    };
+    let arg = rest.trim_start();
+    arg.starts_with('"') || arg.starts_with('\'') || arg.starts_with("if ")
+}
+
+const GTEST_MACRO_NAMES: &[&str] = &[
+    "TEST",
+    "TEST_F",
+    "TEST_P",
+    "TYPED_TEST",
+    "TYPED_TEST_P",
+    "INSTANTIATE_TEST_SUITE_P",
+    "INSTANTIATE_TEST_CASE_P",
+];
+
+fn has_cpp_gtest_disabled(code: &str) -> bool {
+    let bytes = code.as_bytes();
+    for macro_name in GTEST_MACRO_NAMES {
+        let mut start = 0;
+        while let Some(rel) = code[start..].find(macro_name) {
+            let idx = start + rel;
+            start = idx + 1;
+            let before_ok = idx == 0
+                || (!is_ident_byte(bytes[idx - 1])
+                    && bytes[idx - 1] != b'.'
+                    && bytes[idx - 1] != b':');
+            if !before_ok {
+                continue;
+            }
+            let after_name = code[idx + macro_name.len()..].trim_start();
+            let Some(after_open) = after_name.strip_prefix('(') else {
+                continue;
+            };
+            let args = after_open
+                .split_once(')')
+                .map_or(after_open, |(inner, _)| inner);
+            if contains_leading_ident_prefix(args, "DISABLED_") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn contains_leading_ident_prefix(haystack: &str, prefix: &str) -> bool {
+    let bytes = haystack.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(prefix) {
+        let idx = start + rel;
+        if idx == 0 || !is_ident_byte(bytes[idx - 1]) {
+            return true;
+        }
         start = idx + 1;
     }
     false

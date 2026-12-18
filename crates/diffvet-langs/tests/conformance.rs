@@ -961,3 +961,444 @@ mod css_conformance {
         }
     );
 }
+
+#[cfg(feature = "lang-java")]
+mod java_conformance {
+    use diffvet_langs::{CaptureKind, HighlightKind};
+
+    use crate::common::ProgrammingPackConformance;
+
+    programming_pack_conformance_test!(
+        java_pack_meets_conformance,
+        ProgrammingPackConformance {
+            id: "java",
+            sample_path: "src/Service.java",
+            sample_source: r#"import java.util.List;
+
+// Service logic
+public class Service {
+    @SuppressWarnings("unchecked")
+    public int compute(int x) {
+        try {
+            System.out.println("start");
+            return x + 1;
+        } catch (Exception e) {
+            return 0;
+        }
+    }
+
+    @Test
+    void computesValue() {
+        Assertions.assertEquals(2, compute(1));
+    }
+}
+"#,
+            expected_captures: &[
+                CaptureKind::CatchBlock,
+                CaptureKind::TestFn,
+                CaptureKind::Assertion,
+                CaptureKind::LogCall,
+                CaptureKind::Visibility,
+                CaptureKind::FunctionDef,
+                CaptureKind::Suppression,
+            ],
+            symbol_line: 9,
+            expected_highlights: &[
+                HighlightKind::Comment,
+                HighlightKind::Keyword,
+                HighlightKind::Function,
+                HighlightKind::Type,
+                HighlightKind::String,
+                HighlightKind::Number,
+                HighlightKind::Operator,
+            ],
+            format_before: "public class C { public int add(int a, int b) { return a + b; } }\n",
+            format_after: "public class C {\n    public int add(\n        int a,\n        int b\n    ) {\n        return a + b;\n    }\n}\n",
+            semantic_after: "public class C { public int add(int a, int b) { return a - b; } }\n",
+        }
+    );
+}
+
+#[cfg(feature = "lang-kotlin")]
+mod kotlin_conformance {
+    use diffvet_langs::{CaptureKind, HighlightKind};
+
+    use crate::common::ProgrammingPackConformance;
+
+    programming_pack_conformance_test!(
+        kotlin_pack_meets_conformance,
+        ProgrammingPackConformance {
+            id: "kotlin",
+            sample_path: "src/Service.kt",
+            sample_source: r#"import kotlin.test.Test
+
+// Service logic
+class Service {
+    @Suppress("UNUSED_PARAMETER")
+    public fun compute(x: Int): Int {
+        try {
+            println("start")
+            return x + 1
+        } catch (e: Exception) {
+            return 0
+        }
+    }
+
+    @Test
+    fun computesValue() {
+        assertEquals(2, compute(1))
+    }
+}
+"#,
+            expected_captures: &[
+                CaptureKind::CatchBlock,
+                CaptureKind::TestFn,
+                CaptureKind::Assertion,
+                CaptureKind::LogCall,
+                CaptureKind::Visibility,
+                CaptureKind::FunctionDef,
+                CaptureKind::Suppression,
+            ],
+            symbol_line: 8,
+            expected_highlights: &[
+                HighlightKind::Comment,
+                HighlightKind::Keyword,
+                HighlightKind::Function,
+                HighlightKind::Type,
+                HighlightKind::String,
+                HighlightKind::Number,
+                HighlightKind::Operator,
+            ],
+            format_before: "class C { fun add(a: Int, b: Int): Int { return a + b } }\n",
+            format_after: "class C {\n    fun add(\n        a: Int,\n        b: Int\n    ): Int {\n        return a + b\n    }\n}\n",
+            semantic_after: "class C { fun add(a: Int, b: Int): Int { return a - b } }\n",
+        }
+    );
+}
+
+#[cfg(feature = "lang-cpp")]
+mod cpp_conformance {
+    use std::path::Path;
+
+    use diffvet_langs::{CaptureKind, HighlightKind, LanguageRegistry};
+
+    use crate::common::ProgrammingPackConformance;
+
+    programming_pack_conformance_test!(
+        cpp_pack_meets_conformance,
+        ProgrammingPackConformance {
+            id: "cpp",
+            sample_path: "src/service.cpp",
+            sample_source: r#"#include <iostream>
+#include <stdexcept>
+
+// Service logic
+class Service {
+public:
+    int compute(int x) {
+        try {
+            // NOLINT(bugprone-branch-clone)
+            std::cout << "start" << "\n";
+            return x + 1;
+        } catch (const std::exception&) {
+            return 0;
+        }
+    }
+};
+
+TEST(ServiceTest, ComputesValue) {
+    EXPECT_EQ(2, Service().compute(1));
+}
+"#,
+            expected_captures: &[
+                CaptureKind::CatchBlock,
+                CaptureKind::TestFn,
+                CaptureKind::Assertion,
+                CaptureKind::LogCall,
+                CaptureKind::Visibility,
+                CaptureKind::FunctionDef,
+                CaptureKind::Suppression,
+            ],
+            symbol_line: 10,
+            expected_highlights: &[
+                HighlightKind::Comment,
+                HighlightKind::Keyword,
+                HighlightKind::Function,
+                HighlightKind::Type,
+                HighlightKind::String,
+                HighlightKind::Number,
+                HighlightKind::Operator,
+            ],
+            format_before: "int add(int a, int b) { return a + b; }\n",
+            format_after: "int add(\n    int a,\n    int b\n) {\n    return a + b;\n}\n",
+            semantic_after: "int add(int a, int b) { return a - b; }\n",
+        }
+    );
+
+    #[test]
+    fn c_dialect_parses_captures_symbols_and_highlights_cleanly() {
+        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let src = r#"#include <stdio.h>
+#include <assert.h>
+
+// Helper function
+static int compute(int x) {
+    // NOLINT
+    printf("val=%d\n", x);
+    return x + 1;
+}
+
+void test_compute(void) {
+    assert(compute(1) == 2);
+}
+"#;
+        let parsed = registry
+            .parse_for_path(Path::new("src/service.c"), src)
+            .expect("parse succeeds")
+            .expect("c resolves to cpp pack");
+        assert_eq!(parsed.language_id(), "cpp");
+        assert!(!parsed.has_syntax_errors());
+
+        let captures = parsed.semantic_captures();
+        for expected in [
+            CaptureKind::TestFn,
+            CaptureKind::Assertion,
+            CaptureKind::LogCall,
+            CaptureKind::Visibility,
+            CaptureKind::FunctionDef,
+            CaptureKind::Suppression,
+        ] {
+            assert!(
+                captures.iter().any(|c| c.kind == expected),
+                "C dialect missing capture {expected}"
+            );
+        }
+        assert_eq!(
+            parsed
+                .enclosing_function(7)
+                .and_then(|s| s.name.as_deref().map(str::to_owned)),
+            Some("compute".to_owned())
+        );
+        assert!(
+            !parsed.highlight_spans().is_empty(),
+            "expected non-empty C highlight spans"
+        );
+    }
+}
+
+#[cfg(feature = "lang-ruby")]
+mod ruby_conformance {
+    use std::path::Path;
+
+    use diffvet_langs::{CaptureKind, HighlightKind, LanguageRegistry};
+
+    use crate::common::ProgrammingPackConformance;
+
+    programming_pack_conformance_test!(
+        ruby_pack_meets_conformance,
+        ProgrammingPackConformance {
+            id: "ruby",
+            sample_path: "app/service.rb",
+            sample_source: r#"# Service logic
+class Service
+  def compute(x)
+    # rubocop:disable Metrics/AbcSize
+    puts "start"
+    x + 1
+  rescue StandardError
+    0
+  end
+
+  private
+
+  def helper
+    42
+  end
+end
+
+it "computes value" do
+  expect(Service.new.compute(1)).to eq(2)
+end
+"#,
+            expected_captures: &[
+                CaptureKind::CatchBlock,
+                CaptureKind::TestFn,
+                CaptureKind::Assertion,
+                CaptureKind::LogCall,
+                CaptureKind::Visibility,
+                CaptureKind::FunctionDef,
+                CaptureKind::Suppression,
+            ],
+            symbol_line: 6,
+            expected_highlights: &[
+                HighlightKind::Comment,
+                HighlightKind::Keyword,
+                HighlightKind::Function,
+                HighlightKind::Type,
+                HighlightKind::String,
+                HighlightKind::Number,
+                HighlightKind::Operator,
+            ],
+            format_before: "def add(a, b)\n  a + b\nend\n",
+            format_after: "def add(\n  a,\n  b\n)\n  a + b\nend\n",
+            semantic_after: "def add(a, b)\n  a - b\nend\n",
+        }
+    );
+
+    #[test]
+    fn sniffs_extensionless_ruby_scripts_and_exact_filenames() {
+        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let src = "#!/usr/bin/env ruby\ndef greet(name)\n  puts \"hi #{name}\"\nend\n";
+        let parsed = registry
+            .parse_for_path(Path::new("bin/release"), src)
+            .expect("parse succeeds")
+            .expect("ruby shebang resolves");
+        assert_eq!(parsed.language_id(), "ruby");
+        assert!(!parsed.has_syntax_errors());
+        assert_eq!(
+            parsed
+                .enclosing_function(3)
+                .and_then(|s| s.name.as_deref().map(str::to_owned)),
+            Some("greet".to_owned())
+        );
+
+        for name in ["Gemfile", "Rakefile", "tasks/build.rake"] {
+            let pack = registry.for_path(Path::new(name)).expect("matches ruby");
+            assert_eq!(pack.id(), "ruby", "{name}");
+        }
+    }
+}
+
+#[cfg(feature = "lang-php")]
+mod php_conformance {
+    use std::path::Path;
+
+    use diffvet_langs::{CaptureKind, HighlightKind, LanguageRegistry};
+
+    use crate::common::ProgrammingPackConformance;
+
+    programming_pack_conformance_test!(
+        php_pack_meets_conformance,
+        ProgrammingPackConformance {
+            id: "php",
+            sample_path: "src/Service.php",
+            sample_source: r"<?php
+namespace App;
+
+use Psr\Log\LoggerInterface;
+
+// Service logic
+class Service {
+    public function compute(int $x): int {
+        try {
+            // @phpstan-ignore-next-line
+            var_dump($x);
+            return $x + 1;
+        } catch (\Throwable $e) {
+            return 0;
+        }
+    }
+
+    public function testCompute(): void {
+        $this->assertSame(2, $this->compute(1));
+    }
+}
+",
+            expected_captures: &[
+                CaptureKind::CatchBlock,
+                CaptureKind::TestFn,
+                CaptureKind::Assertion,
+                CaptureKind::LogCall,
+                CaptureKind::Visibility,
+                CaptureKind::FunctionDef,
+                CaptureKind::Suppression,
+            ],
+            symbol_line: 12,
+            expected_highlights: &[
+                HighlightKind::Comment,
+                HighlightKind::Keyword,
+                HighlightKind::Function,
+                HighlightKind::Type,
+                HighlightKind::Number,
+                HighlightKind::Operator,
+            ],
+            format_before: "<?php\nfunction add(int $a, int $b): int { return $a + $b; }\n",
+            format_after: "<?php\nfunction add(\n    int $a,\n    int $b\n): int {\n    return $a + $b;\n}\n",
+            semantic_after: "<?php\nfunction add(int $a, int $b): int { return $a - $b; }\n",
+        }
+    );
+
+    #[test]
+    fn sniffs_extensionless_php_scripts() {
+        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let src = "#!/usr/bin/env php\n<?php\nfunction run(): int { return 1; }\n";
+        let parsed = registry
+            .parse_for_path(Path::new("bin/worker"), src)
+            .expect("parse succeeds")
+            .expect("php shebang resolves");
+        assert_eq!(parsed.language_id(), "php");
+        assert!(!parsed.has_syntax_errors());
+        assert_eq!(
+            parsed
+                .enclosing_function(3)
+                .and_then(|s| s.name.as_deref().map(str::to_owned)),
+            Some("run".to_owned())
+        );
+    }
+}
+
+#[cfg(feature = "lang-swift")]
+mod swift_conformance {
+    use diffvet_langs::{CaptureKind, HighlightKind};
+
+    use crate::common::ProgrammingPackConformance;
+
+    programming_pack_conformance_test!(
+        swift_pack_meets_conformance,
+        ProgrammingPackConformance {
+            id: "swift",
+            sample_path: "Sources/Service.swift",
+            sample_source: r#"import Foundation
+
+// Service logic
+public class Service {
+    public func compute(_ x: Int) -> Int {
+        // swiftlint:disable force_try
+        do {
+            print("start")
+            return x + 1
+        } catch {
+            return 0
+        }
+    }
+
+    func testCompute() {
+        XCTAssertEqual(compute(1), 2)
+    }
+}
+"#,
+            expected_captures: &[
+                CaptureKind::CatchBlock,
+                CaptureKind::TestFn,
+                CaptureKind::Assertion,
+                CaptureKind::LogCall,
+                CaptureKind::Visibility,
+                CaptureKind::FunctionDef,
+                CaptureKind::Suppression,
+            ],
+            symbol_line: 9,
+            expected_highlights: &[
+                HighlightKind::Comment,
+                HighlightKind::Keyword,
+                HighlightKind::Function,
+                HighlightKind::Type,
+                HighlightKind::String,
+                HighlightKind::Number,
+                HighlightKind::Operator,
+            ],
+            format_before: "func add(_ a: Int, _ b: Int) -> Int { return a + b }\n",
+            format_after: "func add(\n    _ a: Int,\n    _ b: Int\n) -> Int {\n    return a + b\n}\n",
+            semantic_after: "func add(_ a: Int, _ b: Int) -> Int { return a - b }\n",
+        }
+    );
+}

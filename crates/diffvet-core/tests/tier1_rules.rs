@@ -1801,3 +1801,273 @@ fn bash_heuristics_avoid_false_positives_on_safe_shell_constructs() {
         "clean shell script must not produce false positives: {findings:?}"
     );
 }
+
+#[test]
+fn wave1_jvm_heuristics_detect_suppressions_skips_logging_and_debug_bursts() {
+    let patch = [
+        build_file_diff(
+            "src/OrderService.java",
+            &[(
+                1,
+                1,
+                "",
+                &[
+                    "-logger.severe(\"order failed\");",
+                    "+@SuppressWarnings(\"unchecked\")",
+                    "+System.out.println(\"a\");",
+                    "+System.out.println(\"b\");",
+                    "+System.out.println(\"c\");",
+                ],
+            )],
+        ),
+        build_file_diff(
+            "src/OrderServiceTest.java",
+            &[(1, 1, "", &["+@Disabled(\"flaky\")"])],
+        ),
+        build_file_diff(
+            "src/Billing.kt",
+            &[(
+                1,
+                1,
+                "",
+                &[
+                    "+@Suppress(\"UNUSED_PARAMETER\")",
+                    "+println(\"k1\")",
+                    "+println(\"k2\")",
+                    "+print(\"k3\")",
+                    "+TODO(\"implement\")",
+                ],
+            )],
+        ),
+        build_file_diff("src/BillingTest.kt", &[(1, 1, "", &["+@Ignore"])]),
+    ]
+    .concat();
+
+    let findings = analyze_patch(&patch, &Config::default());
+    assert_eq!(findings_for(&findings, RuleId::LogRemovedLogging).len(), 1);
+    assert_eq!(findings_for(&findings, RuleId::LogVerboseDebug).len(), 2);
+    assert_eq!(
+        findings_for(&findings, RuleId::LintSuppressionAdded).len(),
+        2
+    );
+    assert_eq!(
+        findings_for(&findings, RuleId::TestSkippedOrDisabled).len(),
+        2
+    );
+    assert_eq!(findings_for(&findings, RuleId::CodeStubOrSleep).len(), 1);
+}
+
+#[test]
+fn wave1_cpp_heuristics_detect_suppressions_skips_logging_and_debug_bursts() {
+    let patch = [
+        build_file_diff(
+            "src/engine.cpp",
+            &[(
+                1,
+                1,
+                "",
+                &[
+                    "-SPDLOG_ERROR(\"engine failed\");",
+                    "+#pragma GCC diagnostic ignored \"-Wunused-variable\"",
+                    "+int x = 1; // NOLINTNEXTLINE",
+                    "+printf(\"1\");",
+                    "+std::cout << 2;",
+                    "+std::cout << 3;",
+                ],
+            )],
+        ),
+        build_file_diff(
+            "tests/engine_test.cpp",
+            &[(
+                1,
+                1,
+                "",
+                &[
+                    "+TEST(Engine, DISABLED_SlowPath) {",
+                    "+  GTEST_SKIP() << \"skipping\";",
+                ],
+            )],
+        ),
+    ]
+    .concat();
+
+    let findings = analyze_patch(&patch, &Config::default());
+    assert_eq!(findings_for(&findings, RuleId::LogRemovedLogging).len(), 1);
+    assert_eq!(findings_for(&findings, RuleId::LogVerboseDebug).len(), 1);
+    assert_eq!(
+        findings_for(&findings, RuleId::LintSuppressionAdded).len(),
+        2
+    );
+    assert_eq!(
+        findings_for(&findings, RuleId::TestSkippedOrDisabled).len(),
+        2
+    );
+}
+
+#[test]
+fn wave1_ruby_php_and_swift_heuristics_detect_suppressions_skips_logging_and_debug_bursts() {
+    let patch = [
+        build_file_diff(
+            "app/orders.rb",
+            &[(
+                1,
+                1,
+                "",
+                &[
+                    "-Rails.logger.error \"failed\"",
+                    "+x = 1 # rubocop:disable Metrics/AbcSize",
+                    "+puts \"r1\"",
+                    "+p payload",
+                    "+binding.pry",
+                ],
+            )],
+        ),
+        build_file_diff(
+            "spec/orders_spec.rb",
+            &[(1, 1, "", &["+skip \"flaky\"", "+xit \"works\" do"])],
+        ),
+        build_file_diff(
+            "src/Orders.php",
+            &[(
+                1,
+                1,
+                "",
+                &[
+                    "-$this->logger->error('failed');",
+                    "+// @phpstan-ignore-next-line",
+                    "+// @psalm-suppress MixedAssignment",
+                    "+// phpcs:ignore",
+                    "+var_dump($a);",
+                    "+dd($b);",
+                    "+print_r($c);",
+                ],
+            )],
+        ),
+        build_file_diff(
+            "tests/OrdersTest.php",
+            &[(1, 1, "", &["+$this->markTestSkipped('flaky');"])],
+        ),
+        build_file_diff(
+            "Sources/Orders.swift",
+            &[(
+                1,
+                1,
+                "",
+                &[
+                    "-logger.fault(\"failed\")",
+                    "+// swiftlint:disable force_cast",
+                    "+print(\"s1\")",
+                    "+print(\"s2\")",
+                    "+debugPrint(\"s3\")",
+                ],
+            )],
+        ),
+        build_file_diff(
+            "Tests/OrdersTests.swift",
+            &[(1, 1, "", &["+throw XCTSkip(\"flaky\")"])],
+        ),
+    ]
+    .concat();
+
+    let findings = analyze_patch(&patch, &Config::default());
+    assert_eq!(findings_for(&findings, RuleId::LogRemovedLogging).len(), 3);
+    assert_eq!(findings_for(&findings, RuleId::LogVerboseDebug).len(), 3);
+    assert_eq!(
+        findings_for(&findings, RuleId::LintSuppressionAdded).len(),
+        5
+    );
+    assert_eq!(
+        findings_for(&findings, RuleId::TestSkippedOrDisabled).len(),
+        4
+    );
+}
+
+#[test]
+fn wave1_heuristics_avoid_false_positives_on_clean_code() {
+    let patch = [
+        build_file_diff(
+            "app/clean.rb",
+            &[(
+                1,
+                1,
+                "",
+                &[
+                    "+p = 1",
+                    "+result = p + 2",
+                    "+items.skip_empty",
+                    "+def skip_header; end",
+                    "+msg1 = \"use p value\"",
+                    "+msg2 = \"another p item\"",
+                    "+msg3 = 'third p arg'",
+                    "+err = \"skip 'item'\"",
+                    "+note = 'skip \"this\"'",
+                    "+# rubocop note about style",
+                ],
+            )],
+        ),
+        build_file_diff(
+            "src/clean.cpp",
+            &[(
+                1,
+                1,
+                "",
+                &[
+                    "+#define DISABLED_FEATURE 1",
+                    "+enum Mode { DISABLED_STATE = 0 };",
+                    "+int count = 1'000'000; // comment",
+                    "+snprintf(buf, sizeof(buf), \"%d\", count);",
+                ],
+            )],
+        ),
+        build_file_diff(
+            "Sources/Clean.swift",
+            &[(
+                1,
+                1,
+                "",
+                &["+func print(_ msg: String) {}", "+obj.print(1)"],
+            )],
+        ),
+    ]
+    .concat();
+
+    let findings = analyze_patch(&patch, &Config::default());
+    assert_eq!(
+        findings,
+        Vec::<Finding>::new(),
+        "clean Wave 1 code should not trigger false positives: {findings:?}"
+    );
+}
+
+#[test]
+fn wave1_lockfiles_flag_unpaired_and_collapse_when_manifest_is_present() {
+    let cases = [
+        ("gradle.lockfile", "build.gradle.kts"),
+        ("gradle.lockfile", "pom.xml"),
+        ("Gemfile.lock", "Gemfile"),
+        ("composer.lock", "composer.json"),
+        ("Package.resolved", "Package.swift"),
+    ];
+
+    for (lockfile, manifest) in cases {
+        let unpaired_patch = build_file_diff(lockfile, &[(1, 1, "", &[" old", "+new"])]);
+        let unpaired = analyze_patch(&unpaired_patch, &Config::default());
+        assert_eq!(
+            findings_for(&unpaired, RuleId::DepsUnexpectedLockfile).len(),
+            1,
+            "unpaired `{lockfile}` should fire deps.unexpected-lockfile"
+        );
+
+        let paired_patch = [
+            build_file_diff(lockfile, &[(1, 1, "", &[" old", "+new"])]),
+            build_file_diff(manifest, &[(1, 1, "", &[" dep1", "+dep2"])]),
+        ]
+        .concat();
+        let paired = analyze_patch(&paired_patch, &Config::default());
+        assert_eq!(
+            findings_for(&paired, RuleId::DepsUnexpectedLockfile).len(),
+            0,
+            "`{lockfile}` paired with `{manifest}` should not fire"
+        );
+    }
+}
