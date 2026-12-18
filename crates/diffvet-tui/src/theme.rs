@@ -189,6 +189,19 @@ impl ResolvedTheme {
             .add_modifier(Modifier::BOLD)
     }
 
+    /// Muted highlight style for secondary metadata (such as directory hints) inside a selected row.
+    ///
+    /// Keeps `SelectionFg` on `SelectionBg` with [`Modifier::DIM`] (and without `BOLD`) so visual
+    /// hierarchy between primary filename and directory hint remains crisp and legible across all
+    /// built-in theme presets (`ansi`, `dark`, `light`, `catppuccin`, `tokyo-night`).
+    #[must_use]
+    pub fn selection_muted_style(&self) -> Style {
+        Style::default()
+            .fg(self.color(ThemeToken::SelectionFg))
+            .bg(self.color(ThemeToken::SelectionBg))
+            .add_modifier(Modifier::DIM)
+    }
+
     /// Color style for a [`ReviewLane`] badge or section header.
     #[must_use]
     pub fn lane_style(&self, lane: ReviewLane) -> Style {
