@@ -11,6 +11,7 @@ pub mod analysis;
 pub mod ast;
 pub mod custom_query;
 pub mod diff;
+pub mod embedded;
 pub mod error;
 pub mod grouping;
 pub mod highlight;
@@ -30,6 +31,10 @@ pub use custom_query::{
     DEFAULT_CUSTOM_QUERY_MATCH_LIMIT, MAX_CUSTOM_QUERY_MATCHES_PER_FILE, compile_custom_query,
 };
 pub use diff::{DiffEquivalenceOptions, HunkAstKind, HunkLineSpan};
+pub use embedded::{
+    EmbeddedRegion, EmbeddedSection, MAX_EMBEDDED_DEPTH, MAX_EMBEDDED_REGIONS, SubLanguageSpec,
+    extract_markdown_fenced_blocks, normalize_language_token,
+};
 pub use error::{LangError, Result};
 pub use grouping::{
     FileHunkGrouping, GroupingDiffLine, GroupingHunkInput, GroupingLineKind, HunkGroup,
@@ -96,6 +101,14 @@ pub fn enabled_language_packs() -> Vec<&'static str> {
         "sql",
         #[cfg(feature = "lang-html")]
         "html",
+        #[cfg(feature = "lang-html")]
+        "vue",
+        #[cfg(feature = "lang-html")]
+        "svelte",
+        #[cfg(feature = "lang-html")]
+        "razor",
+        #[cfg(feature = "lang-html")]
+        "markdown",
         #[cfg(feature = "lang-css")]
         "css",
     ]

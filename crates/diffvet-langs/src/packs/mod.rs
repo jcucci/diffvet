@@ -28,10 +28,14 @@ pub mod json;
 pub mod kotlin;
 #[cfg(feature = "lang-lua")]
 pub mod lua;
+#[cfg(feature = "lang-html")]
+pub mod markdown;
 #[cfg(feature = "lang-php")]
 pub mod php;
 #[cfg(feature = "lang-python")]
 pub mod python;
+#[cfg(feature = "lang-html")]
+pub mod razor;
 #[cfg(feature = "lang-ruby")]
 pub mod ruby;
 #[cfg(feature = "lang-rust")]
@@ -40,12 +44,16 @@ pub mod rust;
 pub mod scala;
 #[cfg(feature = "lang-sql")]
 pub mod sql;
+#[cfg(feature = "lang-html")]
+pub mod svelte;
 #[cfg(feature = "lang-swift")]
 pub mod swift;
 #[cfg(feature = "lang-toml")]
 pub mod toml;
 #[cfg(feature = "lang-typescript")]
 pub mod typescript;
+#[cfg(feature = "lang-html")]
+pub mod vue;
 #[cfg(feature = "lang-yaml")]
 pub mod yaml;
 #[cfg(feature = "lang-zig")]
@@ -105,6 +113,14 @@ pub(crate) fn builtin_packs() -> Vec<Box<dyn LanguageSupport>> {
         Box::new(sql::SqlLanguage),
         #[cfg(feature = "lang-html")]
         Box::new(html::HtmlLanguage),
+        #[cfg(feature = "lang-html")]
+        Box::new(vue::VueLanguage),
+        #[cfg(feature = "lang-html")]
+        Box::new(svelte::SvelteLanguage),
+        #[cfg(feature = "lang-html")]
+        Box::new(razor::RazorLanguage),
+        #[cfg(feature = "lang-html")]
+        Box::new(markdown::MarkdownLanguage),
         #[cfg(feature = "lang-css")]
         Box::new(css::CssLanguage),
     ]

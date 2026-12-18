@@ -2,11 +2,16 @@
 
 use tree_sitter::Language;
 
+use crate::embedded::SubLanguageSpec;
 use crate::queries::QueryPack;
 use crate::support::{LanguageSemantics, LanguageSupport, LanguageTier};
 
 const HIGHLIGHTS_QUERY: &str = include_str!("../../queries/html/highlights.scm");
 const SYMBOLS_QUERY: &str = include_str!("../../queries/html/symbols.scm");
+const SUB_LANGUAGES: &[SubLanguageSpec] = &[
+    SubLanguageSpec::html_script(),
+    SubLanguageSpec::html_style(),
+];
 
 /// Built-in Tree-sitter structured-data pack for HTML (`.html`, `.htm`).
 #[derive(Debug, Default, Clone, Copy)]
@@ -49,5 +54,9 @@ impl LanguageSupport for HtmlLanguage {
             normalize_string_quotes: true,
             ..LanguageSemantics::structured_data()
         }
+    }
+
+    fn sub_languages(&self) -> &'static [SubLanguageSpec] {
+        SUB_LANGUAGES
     }
 }

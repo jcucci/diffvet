@@ -8,6 +8,7 @@ use std::collections::HashMap;
 
 use tree_sitter::{Node, Point, Query, QueryCursor, StreamingIterator};
 
+use crate::embedded::EmbeddedTree;
 use crate::queries::HighlightKind;
 
 /// Non-overlapping syntax highlight span over UTF-8 byte offsets of the full source buffer.
@@ -47,22 +48,52 @@ struct RawCapture {
     end_byte: usize,
     kind: HighlightKind,
     pattern_index: usize,
+    layer: u8,
 }
 
-/// Runs `highlights_query` over the full tree rooted at `root` and returns flat, sorted,
-/// non-overlapping [`HighlightSpan`]s.
+/// Runs `highlights_query` over the full tree rooted at `root`, merges optional lightweight host
+/// highlight spans and embedded sub-language captures, and returns flat, sorted, non-overlapping
+/// [`HighlightSpan`]s.
 #[must_use]
 pub(crate) fn extract_highlight_spans(
     source: &str,
     root: Node<'_>,
-    highlights_query: &Query,
+    highlights_query: Option<&Query>,
+    host_highlights: &[HighlightSpan],
+    embedded: &[EmbeddedTree<'_>],
 ) -> Vec<HighlightSpan> {
-    let raw = collect_raw_captures(source, root, highlights_query, None);
+    let mut raw = Vec::new();
+    let mut cursor = QueryCursor::new();
+    let mut capture_cache: HashMap<usize, Vec<Option<HighlightKind>>> = HashMap::new();
+    if let Some(query) = highlights_query {
+        let kinds = cached_capture_kinds(&mut capture_cache, query);
+        collect_raw_captures_with_cursor(
+            source,
+            root,
+            query,
+            kinds,
+            &mut cursor,
+            None,
+            0,
+            &mut raw,
+        );
+    }
+    push_host_highlight_spans(host_highlights, source.len(), None, &mut raw);
+    collect_embedded_raw_captures(
+        source,
+        embedded,
+        None,
+        2,
+        &mut cursor,
+        &mut capture_cache,
+        &mut raw,
+    );
     flatten_captures(raw)
 }
 
-/// Runs `highlights_query` over the inclusive 1-based line ranges in `ranges` and returns
-/// per-line [`LineHighlightSpan`] lists keyed by 1-based line number.
+/// Runs `highlights_query` (plus optional lightweight host spans and embedded sub-language
+/// highlights) over the inclusive 1-based line ranges in `ranges` and returns per-line
+/// [`LineHighlightSpan`] lists keyed by 1-based line number.
 ///
 /// Uses `QueryCursor::set_point_range` for each merged line range so highlighting a small hunk
 /// inside a 10,000+ line file only inspects matching AST subtrees.
@@ -70,7 +101,9 @@ pub(crate) fn extract_highlight_spans(
 pub(crate) fn extract_highlight_line_ranges(
     source: &str,
     root: Node<'_>,
-    highlights_query: &Query,
+    highlights_query: Option<&Query>,
+    host_highlights: &[HighlightSpan],
+    embedded: &[EmbeddedTree<'_>],
     ranges: &[(u32, u32)],
 ) -> HashMap<u32, Vec<LineHighlightSpan>> {
     if source.is_empty() || ranges.is_empty() {
@@ -88,12 +121,8 @@ pub(crate) fn extract_highlight_line_ranges(
         return HashMap::new();
     }
 
-    let capture_kinds: Vec<Option<HighlightKind>> = highlights_query
-        .capture_names()
-        .iter()
-        .map(|name| HighlightKind::from_capture_name(name))
-        .collect();
     let mut cursor = QueryCursor::new();
+    let mut capture_cache: HashMap<usize, Vec<Option<HighlightKind>>> = HashMap::new();
     let mut per_line: HashMap<u32, Vec<LineHighlightSpan>> = HashMap::new();
 
     for (start_line, end_line) in merged_ranges {
@@ -101,14 +130,46 @@ pub(crate) fn extract_highlight_line_ranges(
         let end_row = usize::try_from(end_line).unwrap_or(usize::MAX);
         let point_range = Point::new(start_row, 0)..Point::new(end_row, 0);
 
-        let raw = collect_raw_captures_with_cursor(
-            source,
-            root,
-            highlights_query,
-            &capture_kinds,
-            &mut cursor,
-            Some(point_range),
+        let mut raw = Vec::new();
+        if let Some(query) = highlights_query {
+            let kinds = cached_capture_kinds(&mut capture_cache, query);
+            collect_raw_captures_with_cursor(
+                source,
+                root,
+                query,
+                kinds,
+                &mut cursor,
+                Some(point_range),
+                0,
+                &mut raw,
+            );
+        }
+
+        let start_byte_bound = line_bounds
+            .get(start_row)
+            .map_or(0, |&(line_start, _)| line_start);
+        let end_line_idx = usize::try_from(end_line.saturating_sub(1))
+            .unwrap_or(line_bounds.len().saturating_sub(1))
+            .min(line_bounds.len().saturating_sub(1));
+        let end_byte_bound = line_bounds
+            .get(end_line_idx)
+            .map_or(source.len(), |&(_, line_end)| line_end);
+        push_host_highlight_spans(
+            host_highlights,
+            source.len(),
+            Some((start_byte_bound, end_byte_bound)),
+            &mut raw,
         );
+        collect_embedded_raw_captures(
+            source,
+            embedded,
+            Some((start_line, end_line)),
+            2,
+            &mut cursor,
+            &mut capture_cache,
+            &mut raw,
+        );
+
         let flat = flatten_captures(raw);
         project_spans_onto_lines(&flat, &line_bounds, start_line, end_line, &mut per_line);
     }
@@ -116,28 +177,150 @@ pub(crate) fn extract_highlight_line_ranges(
     per_line
 }
 
-fn collect_raw_captures(
-    source: &str,
-    root: Node<'_>,
-    highlights_query: &Query,
-    point_range: Option<std::ops::Range<Point>>,
-) -> Vec<RawCapture> {
-    let capture_kinds: Vec<Option<HighlightKind>> = highlights_query
-        .capture_names()
-        .iter()
-        .map(|name| HighlightKind::from_capture_name(name))
-        .collect();
-    let mut cursor = QueryCursor::new();
-    collect_raw_captures_with_cursor(
-        source,
-        root,
-        highlights_query,
-        &capture_kinds,
-        &mut cursor,
-        point_range,
-    )
+fn cached_capture_kinds<'cache>(
+    cache: &'cache mut HashMap<usize, Vec<Option<HighlightKind>>>,
+    query: &Query,
+) -> &'cache [Option<HighlightKind>] {
+    let key = std::ptr::from_ref(query) as usize;
+    cache
+        .entry(key)
+        .or_insert_with(|| {
+            query
+                .capture_names()
+                .iter()
+                .map(|name| HighlightKind::from_capture_name(name))
+                .collect()
+        })
+        .as_slice()
 }
 
+fn push_host_highlight_spans(
+    spans: &[HighlightSpan],
+    source_len: usize,
+    byte_window: Option<(usize, usize)>,
+    out: &mut Vec<RawCapture>,
+) {
+    for (idx, span) in spans.iter().enumerate() {
+        let start_byte = span.start_byte.min(source_len);
+        let end_byte = span.end_byte.min(source_len);
+        if start_byte >= end_byte {
+            continue;
+        }
+        if let Some((win_start, win_end)) = byte_window {
+            if end_byte <= win_start || start_byte >= win_end {
+                continue;
+            }
+        }
+        out.push(RawCapture {
+            start_byte,
+            end_byte,
+            kind: span.kind,
+            pattern_index: idx,
+            layer: 1,
+        });
+    }
+}
+
+fn collect_embedded_raw_captures(
+    host_source: &str,
+    embedded: &[EmbeddedTree<'_>],
+    line_window: Option<(u32, u32)>,
+    layer: u8,
+    cursor: &mut QueryCursor,
+    capture_cache: &mut HashMap<usize, Vec<Option<HighlightKind>>>,
+    out: &mut Vec<RawCapture>,
+) {
+    for sub in embedded {
+        let point_range = match line_window {
+            Some((start_line, end_line)) => {
+                let Some(pr) = sub.source_mode.host_line_range_to_point_range(
+                    start_line,
+                    end_line,
+                    sub.start_line,
+                    sub.end_line,
+                ) else {
+                    continue;
+                };
+                Some(pr)
+            }
+            None => None,
+        };
+
+        if let Some(query) = sub.highlights_query {
+            collect_single_embedded_captures(
+                host_source,
+                sub,
+                query,
+                point_range,
+                layer,
+                cursor,
+                capture_cache,
+                out,
+            );
+        }
+
+        if !sub.nested.is_empty() {
+            collect_embedded_raw_captures(
+                host_source,
+                &sub.nested,
+                line_window,
+                layer.saturating_add(1),
+                cursor,
+                capture_cache,
+                out,
+            );
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Internal single-sub-tree highlight collector reuses shared cursor and capture_kinds cache"
+)]
+fn collect_single_embedded_captures(
+    host_source: &str,
+    sub: &EmbeddedTree<'_>,
+    query: &Query,
+    point_range: Option<std::ops::Range<Point>>,
+    layer: u8,
+    cursor: &mut QueryCursor,
+    capture_cache: &mut HashMap<usize, Vec<Option<HighlightKind>>>,
+    out: &mut Vec<RawCapture>,
+) {
+    let host_len = host_source.len();
+    let sub_source = sub.source_mode.parse_source(host_source);
+    let kinds = cached_capture_kinds(capture_cache, query);
+    let mut sub_raw = Vec::new();
+    collect_raw_captures_with_cursor(
+        sub_source,
+        sub.tree.root_node(),
+        query,
+        kinds,
+        cursor,
+        point_range,
+        layer,
+        &mut sub_raw,
+    );
+    for mut cap in sub_raw {
+        let Some((mapped_start, mapped_end)) =
+            sub.source_mode.map_byte_range(cap.start_byte, cap.end_byte)
+        else {
+            continue;
+        };
+        let s = mapped_start.min(host_len);
+        let e = mapped_end.min(host_len);
+        if s < e && host_source.is_char_boundary(s) && host_source.is_char_boundary(e) {
+            cap.start_byte = s;
+            cap.end_byte = e;
+            out.push(cap);
+        }
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Internal query cursor capture collector avoids reallocating QueryCursor or capture_kinds across line ranges"
+)]
 fn collect_raw_captures_with_cursor(
     source: &str,
     root: Node<'_>,
@@ -145,14 +328,18 @@ fn collect_raw_captures_with_cursor(
     capture_kinds: &[Option<HighlightKind>],
     cursor: &mut QueryCursor,
     point_range: Option<std::ops::Range<Point>>,
-) -> Vec<RawCapture> {
+    layer: u8,
+    raw: &mut Vec<RawCapture>,
+) {
+    // Always reset or set the point range when reusing a shared QueryCursor across trees.
     if let Some(range) = point_range {
         cursor.set_point_range(range);
+    } else {
+        cursor.set_point_range(Point::new(0, 0)..Point::new(usize::MAX, usize::MAX));
     }
 
     let source_bytes = source.as_bytes();
     let source_len = source_bytes.len();
-    let mut raw = Vec::new();
 
     let mut captures = cursor.captures(highlights_query, root, source_bytes);
     while let Some((query_match, capture_idx)) = captures.next() {
@@ -174,10 +361,9 @@ fn collect_raw_captures_with_cursor(
             end_byte,
             kind: *kind,
             pattern_index: query_match.pattern_index,
+            layer,
         });
     }
-
-    raw
 }
 
 /// Resolves nested and overlapping captures into sorted, non-overlapping [`HighlightSpan`]s.
@@ -245,9 +431,11 @@ fn select_winning_capture(active: &[RawCapture]) -> Option<RawCapture> {
     active.iter().copied().min_by(|a, b| {
         let len_a = a.end_byte.saturating_sub(a.start_byte);
         let len_b = b.end_byte.saturating_sub(b.start_byte);
-        // Smaller byte span wins; for equal byte span, higher pattern_index wins.
-        len_a
-            .cmp(&len_b)
+        // Embedded sub-language captures (higher layer) override host captures; within the same
+        // layer, smaller byte span wins and for equal byte span higher pattern_index wins.
+        b.layer
+            .cmp(&a.layer)
+            .then_with(|| len_a.cmp(&len_b))
             .then_with(|| b.pattern_index.cmp(&a.pattern_index))
     })
 }
@@ -415,6 +603,7 @@ mod tests {
                 end_byte: 20,
                 kind: HighlightKind::String,
                 pattern_index: 0,
+                layer: 0,
             },
             // Inner narrower span 8..12 overrides outer string
             RawCapture {
@@ -422,6 +611,7 @@ mod tests {
                 end_byte: 12,
                 kind: HighlightKind::Function,
                 pattern_index: 1,
+                layer: 0,
             },
             // Equal span 8..12 with higher pattern_index overrides Function with Type
             RawCapture {
@@ -429,6 +619,7 @@ mod tests {
                 end_byte: 12,
                 kind: HighlightKind::Type,
                 pattern_index: 5,
+                layer: 0,
             },
         ];
 

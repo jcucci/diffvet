@@ -1,6 +1,7 @@
 //! Parsed Tree-sitter syntax tree wrappers, semantic capture execution, and enclosing-symbol lookup.
 
 use std::collections::HashMap;
+use std::ops::Range as ByteRange;
 
 use tree_sitter::{Node, Point, Query, QueryCursor, StreamingIterator, Tree};
 
@@ -10,7 +11,10 @@ use crate::ast::{
     extract_catch_blocks_only, extract_function_metrics_only, extract_symbol_visibilities_only,
     extract_test_functions_only,
 };
-use crate::diff::{DiffEquivalenceOptions, HunkAstKind, HunkLineSpan, classify_hunks};
+use crate::diff::{
+    DiffEquivalenceOptions, DiffTreeInput, HunkAstKind, HunkLineSpan, classify_hunks,
+};
+use crate::embedded::{EmbeddedSection, EmbeddedTree, SYNTHETIC_RAZOR_CLASS_NAME};
 use crate::grouping::{
     FileHunkGrouping, GroupingHunkInput, HunkGroupingOptions, analyze_file_hunk_grouping,
 };
@@ -163,14 +167,19 @@ pub struct ParsedFile<'a> {
     symbols_query: Option<&'a Query>,
     highlights_query: Option<&'a Query>,
     semantics: LanguageSemantics,
+    embedded: Vec<EmbeddedTree<'a>>,
+    host_highlights: Vec<HighlightSpan>,
+    host_covered_spans: Option<Vec<ByteRange<usize>>>,
+    host_comment_spans: Vec<ByteRange<usize>>,
+    preserve_uncovered_blank_lines: bool,
 }
 
 impl<'a> ParsedFile<'a> {
     #[expect(
         clippy::too_many_arguments,
-        reason = "Internal constructor receives precompiled optional queries and metadata from LanguageRegistry"
+        reason = "Internal constructor receives precompiled optional queries, embedded trees, and metadata from LanguageRegistry"
     )]
-    pub(crate) const fn new(
+    pub(crate) fn new(
         language_id: &'static str,
         tier: LanguageTier,
         source: &'a str,
@@ -179,6 +188,11 @@ impl<'a> ParsedFile<'a> {
         symbols_query: Option<&'a Query>,
         highlights_query: Option<&'a Query>,
         semantics: LanguageSemantics,
+        embedded: Vec<EmbeddedTree<'a>>,
+        host_highlights: Vec<HighlightSpan>,
+        host_covered_spans: Option<Vec<ByteRange<usize>>>,
+        host_comment_spans: Vec<ByteRange<usize>>,
+        preserve_uncovered_blank_lines: bool,
     ) -> Self {
         Self {
             language_id,
@@ -189,7 +203,22 @@ impl<'a> ParsedFile<'a> {
             symbols_query,
             highlights_query,
             semantics,
+            embedded,
+            host_highlights,
+            host_covered_spans,
+            host_comment_spans,
+            preserve_uncovered_blank_lines,
         }
+    }
+
+    /// Returns metadata for all successfully parsed embedded sub-language sections inside this
+    /// file (including bounded nested sections), ordered by source start offset.
+    #[must_use]
+    pub fn embedded_sections(&self) -> Vec<EmbeddedSection> {
+        let mut sections = Vec::new();
+        collect_embedded_sections(&self.embedded, &mut sections);
+        sections.sort_by_key(|s| (s.span.start_byte, s.span.end_byte));
+        sections
     }
 
     /// Returns the identifier of the language pack that parsed this file.
@@ -263,37 +292,21 @@ impl<'a> ParsedFile<'a> {
     }
 
     fn collect_semantic_captures(&self, filter_kind: Option<CaptureKind>) -> Vec<SemanticCapture> {
-        if !self.tier.supports_semantic_analysis() {
-            return Vec::new();
-        }
-        let Some(semantic_query) = self.semantic_query else {
-            return Vec::new();
-        };
-        let capture_names = semantic_query.capture_names();
-        let mut cursor = QueryCursor::new();
         let mut captures = Vec::new();
-        let source_bytes = self.source.as_bytes();
-
-        let mut matches = cursor.matches(semantic_query, self.tree.root_node(), source_bytes);
-        while let Some(query_match) = matches.next() {
-            for capture in query_match.captures {
-                let Some(name) = capture_names.get(capture.index as usize) else {
-                    continue;
-                };
-                let Some(kind) = CaptureKind::from_capture_name(name) else {
-                    continue;
-                };
-                if filter_kind.is_some_and(|wanted| wanted != kind) {
-                    continue;
-                }
-
-                captures.push(SemanticCapture {
-                    kind,
-                    span: TextSpan::from_node_in_source(capture.node, self.source),
-                    node_kind: capture.node.kind(),
-                });
+        if self.tier.supports_semantic_analysis() {
+            if let Some(semantic_query) = self.semantic_query {
+                collect_tree_semantic_captures(
+                    self.source,
+                    self.tree.root_node(),
+                    semantic_query,
+                    filter_kind,
+                    None,
+                    &mut captures,
+                );
             }
         }
+
+        collect_embedded_semantic_captures(&self.embedded, self.source, filter_kind, &mut captures);
 
         captures.sort_by_key(|item| (item.span.start_byte, item.span.end_byte, item.kind));
         captures.dedup_by(|a, b| {
@@ -338,59 +351,19 @@ impl<'a> ParsedFile<'a> {
     }
 
     fn collect_symbols(&self, line_filter: Option<u32>) -> Vec<EnclosingSymbol> {
-        let Some(symbols_query) = self.symbols_query else {
-            return Vec::new();
-        };
-        let capture_names = symbols_query.capture_names();
-        let mut cursor = QueryCursor::new();
-        if let Some(line) = line_filter {
-            let row = usize::try_from(line.saturating_sub(1)).unwrap_or(usize::MAX);
-            cursor.set_point_range(Point::new(row, 0)..Point::new(row.saturating_add(1), 0));
-        }
-
         let mut symbols = Vec::new();
-        let source_bytes = self.source.as_bytes();
-
-        let mut matches = cursor.matches(symbols_query, self.tree.root_node(), source_bytes);
-        while let Some(query_match) = matches.next() {
-            let mut primary: Option<(SymbolKind, Node<'_>)> = None;
-            let mut name_node: Option<Node<'_>> = None;
-
-            for capture in query_match.captures {
-                let Some(name) = capture_names.get(capture.index as usize) else {
-                    continue;
-                };
-                match *name {
-                    "symbol.function" => primary = Some((SymbolKind::Function, capture.node)),
-                    "symbol.type" => primary = Some((SymbolKind::Type, capture.node)),
-                    "symbol.name" => name_node = Some(capture.node),
-                    _ => {}
-                }
-            }
-
-            let Some((kind, node)) = primary else {
-                continue;
-            };
-            let span = TextSpan::from_node_in_source(node, self.source);
-            if line_filter.is_some_and(|line| !span.contains_line(line)) {
-                continue;
-            }
-
-            let symbol_name = name_node.and_then(|n| {
-                self.source
-                    .get(n.start_byte()..n.end_byte())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-            });
-
-            symbols.push(EnclosingSymbol {
-                kind,
-                name: symbol_name,
-                span,
-                node_kind: node.kind(),
-            });
+        if let Some(symbols_query) = self.symbols_query {
+            collect_tree_symbols(
+                self.source,
+                self.tree.root_node(),
+                symbols_query,
+                line_filter,
+                None,
+                &mut symbols,
+            );
         }
+
+        collect_embedded_symbols(&self.embedded, self.source, line_filter, &mut symbols);
 
         dedup_symbols(&mut symbols);
         symbols
@@ -413,20 +386,31 @@ impl<'a> ParsedFile<'a> {
             .find(|symbol| symbol.kind == SymbolKind::Type)
     }
 
-    /// Runs a single-pass Tier 2 AST extraction over this parsed file, producing test
-    /// functions, catch blocks, symbol visibilities, function complexity metrics, and
-    /// optional normalized block fingerprints.
+    /// Runs a single-pass Tier 2 AST extraction over this parsed file (including cleanly parsed
+    /// executable embedded sub-language sections such as HTML/Vue/Svelte `<script>` and Razor
+    /// `@code` blocks), producing test functions, catch blocks, symbol visibilities, function
+    /// complexity metrics, and optional normalized block fingerprints.
     ///
-    /// For [`LanguageTier::StructuredData`] packs (or packs without semantic queries), returns
-    /// an empty [`FileAstAnalysis`] while preserving `language_id` and `has_syntax_errors`.
+    /// For [`LanguageTier::StructuredData`] packs without executable embedded programming regions,
+    /// returns an empty [`FileAstAnalysis`] while preserving `language_id` and `has_syntax_errors`.
     #[must_use]
     pub fn analyze(&self, options: AstAnalysisOptions) -> FileAstAnalysis {
-        let (true, Some(semantic_query), Some(symbols_query)) = (
+        let mut merged = if let (true, Some(semantic_query), Some(symbols_query)) = (
             self.tier.supports_semantic_analysis(),
             self.semantic_query,
             self.symbols_query,
-        ) else {
-            return FileAstAnalysis {
+        ) {
+            analyze_parsed_file(
+                self.language_id,
+                self.source,
+                self.tree.root_node(),
+                semantic_query,
+                symbols_query,
+                self.semantics,
+                options,
+            )
+        } else {
+            FileAstAnalysis {
                 language_id: self.language_id,
                 has_syntax_errors: self.tree.root_node().has_error(),
                 test_functions: Vec::new(),
@@ -434,156 +418,189 @@ impl<'a> ParsedFile<'a> {
                 symbol_visibilities: Vec::new(),
                 function_metrics: Vec::new(),
                 block_fingerprints: Vec::new(),
-            };
+            }
         };
-        analyze_parsed_file(
-            self.language_id,
-            self.source,
-            self.tree.root_node(),
-            semantic_query,
-            symbols_query,
-            self.semantics,
-            options,
-        )
+
+        merge_embedded_analysis(&self.embedded, self.source, options, &mut merged);
+        merged
     }
 
-    /// Extracts all test functions and their direct assertion counts.
+    /// Extracts all test functions and their direct assertion counts (including executable
+    /// embedded sub-language sections).
     ///
     /// Callers needing multiple Tier 2 views on the same file should prefer [`Self::analyze`].
     #[must_use]
     pub fn test_functions(&self) -> Vec<TestFunctionInfo> {
-        if !self.tier.supports_semantic_analysis() {
-            return Vec::new();
-        }
-        let (Some(semantic_query), Some(symbols_query)) = (self.semantic_query, self.symbols_query)
-        else {
-            return Vec::new();
+        let mut out = if let (true, Some(semantic_query), Some(symbols_query)) = (
+            self.tier.supports_semantic_analysis(),
+            self.semantic_query,
+            self.symbols_query,
+        ) {
+            extract_test_functions_only(
+                self.source,
+                self.tree.root_node(),
+                semantic_query,
+                symbols_query,
+            )
+        } else {
+            Vec::new()
         };
-        extract_test_functions_only(
-            self.source,
-            self.tree.root_node(),
-            semantic_query,
-            symbols_query,
-        )
+        collect_embedded_test_functions(&self.embedded, self.source, &mut out);
+        out
     }
 
-    /// Extracts and classifies all `@catch_block` error handlers in this file.
+    /// Extracts and classifies all `@catch_block` error handlers in this file (including
+    /// executable embedded sub-language sections).
     ///
     /// Callers needing multiple Tier 2 views on the same file should prefer [`Self::analyze`].
     #[must_use]
     pub fn catch_blocks(&self) -> Vec<CatchBlockInfo> {
-        if !self.tier.supports_semantic_analysis() {
-            return Vec::new();
-        }
-        let Some(semantic_query) = self.semantic_query else {
-            return Vec::new();
+        let mut out = if let (true, Some(semantic_query)) =
+            (self.tier.supports_semantic_analysis(), self.semantic_query)
+        {
+            extract_catch_blocks_only(
+                self.source,
+                self.tree.root_node(),
+                semantic_query,
+                self.semantics,
+            )
+        } else {
+            Vec::new()
         };
-        extract_catch_blocks_only(
-            self.source,
-            self.tree.root_node(),
-            semantic_query,
-            self.semantics,
-        )
+        collect_embedded_catch_blocks(&self.embedded, self.source, &mut out);
+        out
     }
 
-    /// Extracts all declared symbols and their classified visibility tiers.
+    /// Extracts all declared symbols and their classified visibility tiers (including executable
+    /// embedded sub-language sections).
     ///
     /// Callers needing multiple Tier 2 views on the same file should prefer [`Self::analyze`].
     #[must_use]
     pub fn symbol_visibilities(&self) -> Vec<SymbolVisibility> {
-        if !self.tier.supports_semantic_analysis() {
-            return Vec::new();
-        }
-        let (Some(semantic_query), Some(symbols_query)) = (self.semantic_query, self.symbols_query)
-        else {
-            return Vec::new();
+        let mut out = if let (true, Some(semantic_query), Some(symbols_query)) = (
+            self.tier.supports_semantic_analysis(),
+            self.semantic_query,
+            self.symbols_query,
+        ) {
+            extract_symbol_visibilities_only(
+                self.source,
+                self.tree.root_node(),
+                semantic_query,
+                symbols_query,
+                self.semantics,
+            )
+        } else {
+            Vec::new()
         };
-        extract_symbol_visibilities_only(
-            self.source,
-            self.tree.root_node(),
-            semantic_query,
-            symbols_query,
-            self.semantics,
-        )
+        collect_embedded_symbol_visibilities(&self.embedded, self.source, &mut out);
+        out
     }
 
     /// Extracts structural complexity metrics (line count, nesting depth, cyclomatic complexity)
-    /// for all `@function_def` nodes in this file.
+    /// for all `@function_def` nodes in this file (including executable embedded sections).
     ///
     /// Callers needing multiple Tier 2 views on the same file should prefer [`Self::analyze`].
     #[must_use]
     pub fn function_metrics(&self) -> Vec<FunctionMetrics> {
-        if !self.tier.supports_semantic_analysis() {
-            return Vec::new();
-        }
-        let (Some(semantic_query), Some(symbols_query)) = (self.semantic_query, self.symbols_query)
-        else {
-            return Vec::new();
+        let mut out = if let (true, Some(semantic_query), Some(symbols_query)) = (
+            self.tier.supports_semantic_analysis(),
+            self.semantic_query,
+            self.symbols_query,
+        ) {
+            extract_function_metrics_only(
+                self.source,
+                self.tree.root_node(),
+                semantic_query,
+                symbols_query,
+            )
+        } else {
+            Vec::new()
         };
-        extract_function_metrics_only(
-            self.source,
-            self.tree.root_node(),
-            semantic_query,
-            symbols_query,
-        )
+        collect_embedded_function_metrics(&self.embedded, self.source, &mut out);
+        out
     }
 
     /// Computes normalized AST/token fingerprints for functions and compound blocks meeting
-    /// `min_lines` and `min_tokens`.
+    /// `min_lines` and `min_tokens` (including executable embedded sections).
     ///
     /// Callers needing multiple Tier 2 views on the same file should prefer [`Self::analyze`].
     #[must_use]
     pub fn block_fingerprints(&self, min_lines: usize, min_tokens: usize) -> Vec<BlockFingerprint> {
-        if !self.tier.supports_semantic_analysis() {
-            return Vec::new();
-        }
-        let (Some(semantic_query), Some(symbols_query)) = (self.semantic_query, self.symbols_query)
-        else {
-            return Vec::new();
+        let mut out = if let (true, Some(semantic_query), Some(symbols_query)) = (
+            self.tier.supports_semantic_analysis(),
+            self.semantic_query,
+            self.symbols_query,
+        ) {
+            extract_block_fingerprints_only(
+                self.language_id,
+                self.source,
+                self.tree.root_node(),
+                semantic_query,
+                symbols_query,
+                min_lines,
+                min_tokens,
+            )
+        } else {
+            Vec::new()
         };
-        extract_block_fingerprints_only(
-            self.language_id,
+        collect_embedded_block_fingerprints(
+            &self.embedded,
             self.source,
-            self.tree.root_node(),
-            semantic_query,
-            symbols_query,
             min_lines,
             min_tokens,
+            &mut out,
+        );
+        out
+    }
+
+    /// Returns `true` if this parsed file can produce syntax-highlighting spans (via host
+    /// `highlights.scm`, lightweight host highlights, or any parsed embedded sub-language).
+    #[must_use]
+    pub fn has_highlights(&self) -> bool {
+        self.highlights_query.is_some()
+            || !self.host_highlights.is_empty()
+            || has_embedded_highlights(&self.embedded)
+    }
+
+    /// Executes the pack's `highlights.scm` query over the full file, merges any embedded
+    /// sub-language highlights, and returns sorted, non-overlapping [`HighlightSpan`]s.
+    ///
+    /// Returns an empty vector if neither the host pack nor any embedded pack defines highlights.
+    #[must_use]
+    pub fn highlight_spans(&self) -> Vec<HighlightSpan> {
+        if !self.has_highlights() {
+            return Vec::new();
+        }
+        extract_highlight_spans(
+            self.source,
+            self.tree.root_node(),
+            self.highlights_query,
+            &self.host_highlights,
+            &self.embedded,
         )
     }
 
-    /// Returns `true` if this language pack includes a compiled syntax-highlighting query.
-    #[must_use]
-    pub const fn has_highlights(&self) -> bool {
-        self.highlights_query.is_some()
-    }
-
-    /// Executes the pack's `highlights.scm` query over the full file and returns sorted,
-    /// non-overlapping [`HighlightSpan`]s.
+    /// Executes the pack's `highlights.scm` query (and any embedded sub-language highlights)
+    /// restricted to the inclusive 1-based line `ranges` and projects each capture onto 0-based
+    /// line-relative [`LineHighlightSpan`]s keyed by 1-based line number.
     ///
-    /// Returns an empty vector if the pack does not define a syntax-highlighting query.
-    #[must_use]
-    pub fn highlight_spans(&self) -> Vec<HighlightSpan> {
-        let Some(query) = self.highlights_query else {
-            return Vec::new();
-        };
-        extract_highlight_spans(self.source, self.tree.root_node(), query)
-    }
-
-    /// Executes the pack's `highlights.scm` query restricted to the inclusive 1-based line
-    /// `ranges` and projects each capture onto 0-based line-relative [`LineHighlightSpan`]s
-    /// keyed by 1-based line number.
-    ///
-    /// Returns an empty map if the pack does not define a syntax-highlighting query.
+    /// Returns an empty map if neither the host pack nor any embedded pack defines highlights.
     #[must_use]
     pub fn highlight_line_ranges(
         &self,
         ranges: &[(u32, u32)],
     ) -> HashMap<u32, Vec<LineHighlightSpan>> {
-        let Some(query) = self.highlights_query else {
+        if !self.has_highlights() {
             return HashMap::new();
-        };
-        extract_highlight_line_ranges(self.source, self.tree.root_node(), query, ranges)
+        }
+        extract_highlight_line_ranges(
+            self.source,
+            self.tree.root_node(),
+            self.highlights_query,
+            &self.host_highlights,
+            &self.embedded,
+            ranges,
+        )
     }
 
     /// Classifies each diff hunk in `hunks` by comparing this parsed file (`before`) against
@@ -607,16 +624,25 @@ impl<'a> ParsedFile<'a> {
         hunks: &[HunkLineSpan],
         options: DiffEquivalenceOptions,
     ) -> Vec<HunkAstKind> {
-        classify_hunks(
-            self.source,
-            self.tree.root_node(),
-            self.semantics,
-            after.source,
-            after.tree.root_node(),
-            after.semantics,
-            hunks,
-            options,
-        )
+        let before_input = DiffTreeInput {
+            source: self.source,
+            root: self.tree.root_node(),
+            semantics: self.semantics,
+            embedded: &self.embedded,
+            host_covered_spans: self.host_covered_spans.as_deref(),
+            host_comment_spans: &self.host_comment_spans,
+            preserve_uncovered_blank_lines: self.preserve_uncovered_blank_lines,
+        };
+        let after_input = DiffTreeInput {
+            source: after.source,
+            root: after.tree.root_node(),
+            semantics: after.semantics,
+            embedded: &after.embedded,
+            host_covered_spans: after.host_covered_spans.as_deref(),
+            host_comment_spans: &after.host_comment_spans,
+            preserve_uncovered_blank_lines: after.preserve_uncovered_blank_lines,
+        };
+        classify_hunks(before_input, after_input, hunks, options)
     }
 
     /// Runs AST-aware slider boundary refinement, re-indented unchanged-interior collapsing,
@@ -638,6 +664,498 @@ impl<'a> ParsedFile<'a> {
             options,
         )
     }
+}
+
+fn collect_embedded_sections(embedded: &[EmbeddedTree<'_>], out: &mut Vec<EmbeddedSection>) {
+    for sub in embedded {
+        out.push(sub.to_section());
+        if !sub.nested.is_empty() {
+            collect_embedded_sections(&sub.nested, out);
+        }
+    }
+}
+
+fn has_embedded_highlights(embedded: &[EmbeddedTree<'_>]) -> bool {
+    embedded
+        .iter()
+        .any(|sub| sub.highlights_query.is_some() || has_embedded_highlights(&sub.nested))
+}
+
+fn collect_tree_semantic_captures(
+    source: &str,
+    root: Node<'_>,
+    semantic_query: &Query,
+    filter_kind: Option<CaptureKind>,
+    sub_mapping: Option<(&EmbeddedTree<'_>, &str)>,
+    out: &mut Vec<SemanticCapture>,
+) {
+    let capture_names = semantic_query.capture_names();
+    let mut cursor = QueryCursor::new();
+    let source_bytes = source.as_bytes();
+
+    let mut matches = cursor.matches(semantic_query, root, source_bytes);
+    while let Some(query_match) = matches.next() {
+        for capture in query_match.captures {
+            let Some(name) = capture_names.get(capture.index as usize) else {
+                continue;
+            };
+            let Some(kind) = CaptureKind::from_capture_name(name) else {
+                continue;
+            };
+            if filter_kind.is_some_and(|wanted| wanted != kind) {
+                continue;
+            }
+
+            let raw_span = TextSpan::from_node_in_source(capture.node, source);
+            let span = match sub_mapping {
+                Some((sub, host_source)) => {
+                    let Some(mapped) = sub.source_mode.map_text_span(raw_span, host_source) else {
+                        continue;
+                    };
+                    mapped
+                }
+                None => raw_span,
+            };
+
+            out.push(SemanticCapture {
+                kind,
+                span,
+                node_kind: capture.node.kind(),
+            });
+        }
+    }
+}
+
+fn collect_embedded_semantic_captures(
+    embedded: &[EmbeddedTree<'_>],
+    host_source: &str,
+    filter_kind: Option<CaptureKind>,
+    out: &mut Vec<SemanticCapture>,
+) {
+    for sub in embedded {
+        if sub.run_semantic_analysis
+            && sub.tier.supports_semantic_analysis()
+            && !sub.tree.root_node().has_error()
+        {
+            if let Some(query) = sub.semantic_query {
+                let sub_source = sub.source_mode.parse_source(host_source);
+                collect_tree_semantic_captures(
+                    sub_source,
+                    sub.tree.root_node(),
+                    query,
+                    filter_kind,
+                    Some((sub, host_source)),
+                    out,
+                );
+            }
+        }
+        if !sub.nested.is_empty() {
+            collect_embedded_semantic_captures(&sub.nested, host_source, filter_kind, out);
+        }
+    }
+}
+
+fn symbol_point_range(
+    line: u32,
+    sub_mapping: Option<(&EmbeddedTree<'_>, &str)>,
+) -> Option<std::ops::Range<Point>> {
+    if let Some((sub, _)) = sub_mapping {
+        sub.source_mode
+            .host_line_range_to_point_range(line, line, sub.start_line, sub.end_line)
+    } else {
+        let row = usize::try_from(line.saturating_sub(1)).unwrap_or(usize::MAX);
+        Some(Point::new(row, 0)..Point::new(row.saturating_add(1), 0))
+    }
+}
+
+fn collect_tree_symbols(
+    source: &str,
+    root: Node<'_>,
+    symbols_query: &Query,
+    line_filter: Option<u32>,
+    sub_mapping: Option<(&EmbeddedTree<'_>, &str)>,
+    out: &mut Vec<EnclosingSymbol>,
+) {
+    let capture_names = symbols_query.capture_names();
+    let mut cursor = QueryCursor::new();
+    if let Some(line) = line_filter {
+        let Some(point_range) = symbol_point_range(line, sub_mapping) else {
+            return;
+        };
+        cursor.set_point_range(point_range);
+    }
+
+    let mut matches = cursor.matches(symbols_query, root, source.as_bytes());
+    while let Some(query_match) = matches.next() {
+        let mut primary: Option<(SymbolKind, Node<'_>)> = None;
+        let mut name_node: Option<Node<'_>> = None;
+
+        for capture in query_match.captures {
+            let Some(name) = capture_names.get(capture.index as usize) else {
+                continue;
+            };
+            match *name {
+                "symbol.function" => primary = Some((SymbolKind::Function, capture.node)),
+                "symbol.type" => primary = Some((SymbolKind::Type, capture.node)),
+                "symbol.name" => name_node = Some(capture.node),
+                _ => {}
+            }
+        }
+
+        let Some((kind, node)) = primary else {
+            continue;
+        };
+        let raw_span = TextSpan::from_node_in_source(node, source);
+        let span = match sub_mapping {
+            Some((sub, host_source)) => {
+                let Some(mapped) = sub.source_mode.map_text_span(raw_span, host_source) else {
+                    continue;
+                };
+                mapped
+            }
+            None => raw_span,
+        };
+        if line_filter.is_some_and(|line| !span.contains_line(line)) {
+            continue;
+        }
+
+        let symbol_name = name_node.and_then(|n| {
+            source
+                .get(n.start_byte()..n.end_byte())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        });
+        if symbol_name.as_deref() == Some(SYNTHETIC_RAZOR_CLASS_NAME) {
+            continue;
+        }
+
+        out.push(EnclosingSymbol {
+            kind,
+            name: symbol_name,
+            span,
+            node_kind: node.kind(),
+        });
+    }
+}
+
+fn collect_embedded_symbols(
+    embedded: &[EmbeddedTree<'_>],
+    host_source: &str,
+    line_filter: Option<u32>,
+    out: &mut Vec<EnclosingSymbol>,
+) {
+    for sub in embedded {
+        if !sub.tree.root_node().has_error() {
+            if let Some(query) = sub.symbols_query {
+                let sub_source = sub.source_mode.parse_source(host_source);
+                collect_tree_symbols(
+                    sub_source,
+                    sub.tree.root_node(),
+                    query,
+                    line_filter,
+                    Some((sub, host_source)),
+                    out,
+                );
+            }
+        }
+        if !sub.nested.is_empty() {
+            collect_embedded_symbols(&sub.nested, host_source, line_filter, out);
+        }
+    }
+}
+
+fn strip_synthetic_scope(scope: &mut Vec<String>) {
+    scope.retain(|item| item != SYNTHETIC_RAZOR_CLASS_NAME);
+}
+
+fn merge_embedded_analysis(
+    embedded: &[EmbeddedTree<'_>],
+    host_source: &str,
+    options: AstAnalysisOptions,
+    merged: &mut FileAstAnalysis,
+) {
+    for sub in embedded {
+        if sub.run_semantic_analysis
+            && sub.tier.supports_semantic_analysis()
+            && !sub.tree.root_node().has_error()
+        {
+            if let (Some(sem), Some(sym)) = (sub.semantic_query, sub.symbols_query) {
+                let sub_source = sub.source_mode.parse_source(host_source);
+                let sub_analysis = analyze_parsed_file(
+                    sub.language_id,
+                    sub_source,
+                    sub.tree.root_node(),
+                    sem,
+                    sym,
+                    sub.semantics,
+                    options,
+                );
+                append_remapped_test_functions(
+                    sub_analysis.test_functions,
+                    sub,
+                    host_source,
+                    &mut merged.test_functions,
+                );
+                append_remapped_catch_blocks(
+                    sub_analysis.catch_blocks,
+                    sub,
+                    host_source,
+                    &mut merged.catch_blocks,
+                );
+                append_remapped_symbol_visibilities(
+                    sub_analysis.symbol_visibilities,
+                    sub,
+                    host_source,
+                    &mut merged.symbol_visibilities,
+                );
+                append_remapped_function_metrics(
+                    sub_analysis.function_metrics,
+                    sub,
+                    host_source,
+                    &mut merged.function_metrics,
+                );
+                append_remapped_block_fingerprints(
+                    sub_analysis.block_fingerprints,
+                    sub,
+                    host_source,
+                    &mut merged.block_fingerprints,
+                );
+            }
+        }
+        if !sub.nested.is_empty() {
+            merge_embedded_analysis(&sub.nested, host_source, options, merged);
+        }
+    }
+}
+
+fn collect_embedded_test_functions(
+    embedded: &[EmbeddedTree<'_>],
+    host_source: &str,
+    out: &mut Vec<TestFunctionInfo>,
+) {
+    for sub in embedded {
+        if sub.run_semantic_analysis
+            && sub.tier.supports_semantic_analysis()
+            && !sub.tree.root_node().has_error()
+        {
+            if let (Some(sem), Some(sym)) = (sub.semantic_query, sub.symbols_query) {
+                let items = extract_test_functions_only(
+                    sub.source_mode.parse_source(host_source),
+                    sub.tree.root_node(),
+                    sem,
+                    sym,
+                );
+                append_remapped_test_functions(items, sub, host_source, out);
+            }
+        }
+        if !sub.nested.is_empty() {
+            collect_embedded_test_functions(&sub.nested, host_source, out);
+        }
+    }
+}
+
+fn collect_embedded_catch_blocks(
+    embedded: &[EmbeddedTree<'_>],
+    host_source: &str,
+    out: &mut Vec<CatchBlockInfo>,
+) {
+    for sub in embedded {
+        if sub.run_semantic_analysis
+            && sub.tier.supports_semantic_analysis()
+            && !sub.tree.root_node().has_error()
+        {
+            if let Some(sem) = sub.semantic_query {
+                let items = extract_catch_blocks_only(
+                    sub.source_mode.parse_source(host_source),
+                    sub.tree.root_node(),
+                    sem,
+                    sub.semantics,
+                );
+                append_remapped_catch_blocks(items, sub, host_source, out);
+            }
+        }
+        if !sub.nested.is_empty() {
+            collect_embedded_catch_blocks(&sub.nested, host_source, out);
+        }
+    }
+}
+
+fn collect_embedded_symbol_visibilities(
+    embedded: &[EmbeddedTree<'_>],
+    host_source: &str,
+    out: &mut Vec<SymbolVisibility>,
+) {
+    for sub in embedded {
+        if sub.run_semantic_analysis
+            && sub.tier.supports_semantic_analysis()
+            && !sub.tree.root_node().has_error()
+        {
+            if let (Some(sem), Some(sym)) = (sub.semantic_query, sub.symbols_query) {
+                let items = extract_symbol_visibilities_only(
+                    sub.source_mode.parse_source(host_source),
+                    sub.tree.root_node(),
+                    sem,
+                    sym,
+                    sub.semantics,
+                );
+                append_remapped_symbol_visibilities(items, sub, host_source, out);
+            }
+        }
+        if !sub.nested.is_empty() {
+            collect_embedded_symbol_visibilities(&sub.nested, host_source, out);
+        }
+    }
+}
+
+fn collect_embedded_function_metrics(
+    embedded: &[EmbeddedTree<'_>],
+    host_source: &str,
+    out: &mut Vec<FunctionMetrics>,
+) {
+    for sub in embedded {
+        if sub.run_semantic_analysis
+            && sub.tier.supports_semantic_analysis()
+            && !sub.tree.root_node().has_error()
+        {
+            if let (Some(sem), Some(sym)) = (sub.semantic_query, sub.symbols_query) {
+                let items = extract_function_metrics_only(
+                    sub.source_mode.parse_source(host_source),
+                    sub.tree.root_node(),
+                    sem,
+                    sym,
+                );
+                append_remapped_function_metrics(items, sub, host_source, out);
+            }
+        }
+        if !sub.nested.is_empty() {
+            collect_embedded_function_metrics(&sub.nested, host_source, out);
+        }
+    }
+}
+
+fn collect_embedded_block_fingerprints(
+    embedded: &[EmbeddedTree<'_>],
+    host_source: &str,
+    min_lines: usize,
+    min_tokens: usize,
+    out: &mut Vec<BlockFingerprint>,
+) {
+    for sub in embedded {
+        if sub.run_semantic_analysis
+            && sub.tier.supports_semantic_analysis()
+            && !sub.tree.root_node().has_error()
+        {
+            if let (Some(sem), Some(sym)) = (sub.semantic_query, sub.symbols_query) {
+                let items = extract_block_fingerprints_only(
+                    sub.language_id,
+                    sub.source_mode.parse_source(host_source),
+                    sub.tree.root_node(),
+                    sem,
+                    sym,
+                    min_lines,
+                    min_tokens,
+                );
+                append_remapped_block_fingerprints(items, sub, host_source, out);
+            }
+        }
+        if !sub.nested.is_empty() {
+            collect_embedded_block_fingerprints(
+                &sub.nested,
+                host_source,
+                min_lines,
+                min_tokens,
+                out,
+            );
+        }
+    }
+}
+
+fn append_remapped_scoped<T>(
+    items: Vec<T>,
+    sub: &EmbeddedTree<'_>,
+    host_source: &str,
+    out: &mut Vec<T>,
+    parts: impl Fn(&mut T) -> (&mut TextSpan, &mut Vec<String>),
+) {
+    for mut item in items {
+        let (span_slot, scope_slot) = parts(&mut item);
+        if let Some(mapped) = sub.source_mode.map_text_span(*span_slot, host_source) {
+            *span_slot = mapped;
+            strip_synthetic_scope(scope_slot);
+            out.push(item);
+        }
+    }
+}
+
+fn append_remapped_test_functions(
+    items: Vec<TestFunctionInfo>,
+    sub: &EmbeddedTree<'_>,
+    host_source: &str,
+    out: &mut Vec<TestFunctionInfo>,
+) {
+    append_remapped_scoped(items, sub, host_source, out, |item| {
+        (&mut item.span, &mut item.scope)
+    });
+}
+
+fn append_remapped_catch_blocks(
+    items: Vec<CatchBlockInfo>,
+    sub: &EmbeddedTree<'_>,
+    host_source: &str,
+    out: &mut Vec<CatchBlockInfo>,
+) {
+    for mut item in items {
+        if let Some(span) = sub.source_mode.map_text_span(item.span, host_source) {
+            item.span = span;
+            out.push(item);
+        }
+    }
+}
+
+fn append_remapped_symbol_visibilities(
+    items: Vec<SymbolVisibility>,
+    sub: &EmbeddedTree<'_>,
+    host_source: &str,
+    out: &mut Vec<SymbolVisibility>,
+) {
+    for mut item in items {
+        if item.name == SYNTHETIC_RAZOR_CLASS_NAME {
+            continue;
+        }
+        let Some(span) = sub.source_mode.map_text_span(item.span, host_source) else {
+            continue;
+        };
+        let Some(header_span) = sub.source_mode.map_text_span(item.header_span, host_source) else {
+            continue;
+        };
+        item.span = span;
+        item.header_span = header_span;
+        strip_synthetic_scope(&mut item.scope);
+        out.push(item);
+    }
+}
+
+fn append_remapped_function_metrics(
+    items: Vec<FunctionMetrics>,
+    sub: &EmbeddedTree<'_>,
+    host_source: &str,
+    out: &mut Vec<FunctionMetrics>,
+) {
+    append_remapped_scoped(items, sub, host_source, out, |item| {
+        (&mut item.span, &mut item.scope)
+    });
+}
+
+fn append_remapped_block_fingerprints(
+    items: Vec<BlockFingerprint>,
+    sub: &EmbeddedTree<'_>,
+    host_source: &str,
+    out: &mut Vec<BlockFingerprint>,
+) {
+    append_remapped_scoped(items, sub, host_source, out, |item| {
+        (&mut item.span, &mut item.scope)
+    });
 }
 
 fn dedup_symbols(symbols: &mut Vec<EnclosingSymbol>) {

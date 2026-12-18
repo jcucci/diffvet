@@ -9,10 +9,12 @@
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::HashSet;
+use std::ops::Range as ByteRange;
 
 use tree_sitter::Node;
 
 use crate::analysis::TextSpan;
+use crate::embedded::{EmbeddedSource, EmbeddedTree, LineIndex, merge_byte_ranges};
 use crate::support::LanguageSemantics;
 
 /// 1-based inclusive before/after line ranges describing a diff hunk for AST equivalence checks.
@@ -88,6 +90,7 @@ pub enum HunkAstKind {
 struct CanonicalToken<'a> {
     start_line: u32,
     end_line: u32,
+    sort_byte: usize,
     ancestor_hash: u128,
     kind: &'static str,
     text: Cow<'a, str>,
@@ -188,20 +191,24 @@ impl<'a> IndexedTokens<'a> {
     }
 }
 
+/// Input bundle describing one side (before or after) of a parsed file for AST hunk classification.
+#[derive(Clone, Copy)]
+pub(crate) struct DiffTreeInput<'a> {
+    pub(crate) source: &'a str,
+    pub(crate) root: Node<'a>,
+    pub(crate) semantics: LanguageSemantics,
+    pub(crate) embedded: &'a [EmbeddedTree<'a>],
+    pub(crate) host_covered_spans: Option<&'a [ByteRange<usize>]>,
+    pub(crate) host_comment_spans: &'a [ByteRange<usize>],
+    pub(crate) preserve_uncovered_blank_lines: bool,
+}
+
 /// Classifies each hunk in `hunks` by comparing canonical AST token streams extracted once
-/// from `before_root` and `after_root`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "Internal AST diff entrypoint receives before/after roots, sources, semantics, hunks, and options directly"
-)]
+/// from `before` and `after` (including any cleanly parsed embedded sub-language trees).
 #[must_use]
 pub(crate) fn classify_hunks(
-    before_source: &str,
-    before_root: Node<'_>,
-    before_semantics: LanguageSemantics,
-    after_source: &str,
-    after_root: Node<'_>,
-    after_semantics: LanguageSemantics,
+    before: DiffTreeInput<'_>,
+    after: DiffTreeInput<'_>,
     hunks: &[HunkLineSpan],
     options: DiffEquivalenceOptions,
 ) -> Vec<HunkAstKind> {
@@ -209,9 +216,8 @@ pub(crate) fn classify_hunks(
         return Vec::new();
     }
 
-    let before_tokens =
-        extract_canonical_tokens(before_root, before_source, before_semantics, options);
-    let after_tokens = extract_canonical_tokens(after_root, after_source, after_semantics, options);
+    let before_tokens = extract_file_canonical_tokens(before, options);
+    let after_tokens = extract_file_canonical_tokens(after, options);
 
     // Whole-file fast path: if the entire before and after ASTs are semantically identical,
     // every hunk in the file is guaranteed formatting-only.
@@ -311,36 +317,333 @@ enum ExtractStep<'tree> {
 const MAX_UNORDERED_MAP_DEPTH: usize = 64;
 
 #[derive(Clone, Copy)]
-struct ExtractContext<'a> {
-    source: &'a str,
+struct ExtractContext<'src, 'ctx> {
+    source: &'src str,
     semantics: LanguageSemantics,
     options: DiffEquivalenceOptions,
+    skip_spans: &'ctx [ByteRange<usize>],
+    byte_window: Option<(usize, usize)>,
+    fixed_sort_byte: Option<usize>,
+    source_mode: Option<&'ctx EmbeddedSource>,
 }
 
-fn extract_canonical_tokens<'a>(
-    root: Node<'_>,
-    source: &'a str,
-    semantics: LanguageSemantics,
+impl ExtractContext<'_, '_> {
+    fn is_skipped(&self, start_byte: usize, end_byte: usize) -> bool {
+        if let Some((win_start, win_end)) = self.byte_window {
+            if start_byte < win_start || end_byte > win_end {
+                return true;
+            }
+        }
+        self.skip_spans
+            .iter()
+            .any(|span| start_byte >= span.start && end_byte <= span.end)
+    }
+
+    fn map_line(&self, line: u32) -> u32 {
+        self.source_mode.map_or(line, |mode| mode.map_line(line))
+    }
+
+    fn sort_byte_for(&self, start_byte: usize) -> usize {
+        self.fixed_sort_byte.unwrap_or(start_byte)
+    }
+}
+
+fn extract_file_canonical_tokens<'a>(
+    input: DiffTreeInput<'a>,
     options: DiffEquivalenceOptions,
 ) -> Vec<CanonicalToken<'a>> {
+    if input.embedded.is_empty()
+        && input.host_covered_spans.is_none()
+        && input.host_comment_spans.is_empty()
+    {
+        return extract_canonical_tokens(
+            input.root,
+            input.source,
+            input.semantics,
+            options,
+            &[],
+            None,
+            None,
+            None,
+            FNV_OFFSET_BASIS,
+        );
+    }
+
+    let mut clean_embedded: Vec<&'a EmbeddedTree<'_>> = Vec::new();
+    collect_clean_embedded_trees(input.embedded, &mut clean_embedded);
+
+    // Spans handled by cleanly parsed embedded trees override host raw-text leaves.
+    let mut embedded_spans: Vec<ByteRange<usize>> = Vec::new();
+    for sub in &clean_embedded {
+        for range in &sub.ranges {
+            if range.start_byte < range.end_byte {
+                embedded_spans.push(range.start_byte..range.end_byte);
+            }
+        }
+    }
+    let merged_embedded_spans = merge_byte_ranges(&embedded_spans, input.source.len());
+
+    let host_skip_spans = build_host_skip_spans(
+        input.source.len(),
+        &merged_embedded_spans,
+        input.host_covered_spans,
+    );
+
+    // 1. Host AST tokens outside excluded and embedded-covered ranges.
+    let mut tokens = extract_canonical_tokens(
+        input.root,
+        input.source,
+        input.semantics,
+        options,
+        &host_skip_spans,
+        None,
+        None,
+        None,
+        FNV_OFFSET_BASIS,
+    );
+
+    // 2. Embedded sub-language AST tokens (using each embedded language's own semantics).
+    append_embedded_canonical_tokens(input.source, &clean_embedded, options, &mut tokens);
+
+    // 3. Host-level comment spans and uncovered literal prose/directive tokens.
+    if input.host_covered_spans.is_some() || !input.host_comment_spans.is_empty() {
+        let index = LineIndex::new(input.source);
+        append_host_comment_and_literal_tokens(input, &merged_embedded_spans, &index, &mut tokens);
+    }
+
+    tokens.sort_by_key(|t| t.sort_byte);
+    tokens
+}
+
+fn build_host_skip_spans(
+    source_len: usize,
+    merged_embedded_spans: &[ByteRange<usize>],
+    host_covered_spans: Option<&[ByteRange<usize>]>,
+) -> Vec<ByteRange<usize>> {
+    let mut host_skip_raw = merged_embedded_spans.to_vec();
+    if let Some(host_spans) = host_covered_spans {
+        let merged_host = merge_byte_ranges(host_spans, source_len);
+        let mut cursor = 0usize;
+        for span in merged_host {
+            if span.start > cursor {
+                host_skip_raw.push(cursor..span.start);
+            }
+            cursor = cursor.max(span.end);
+        }
+        if cursor < source_len {
+            host_skip_raw.push(cursor..source_len);
+        }
+    }
+    merge_byte_ranges(&host_skip_raw, source_len)
+}
+
+fn collect_clean_nested_spans(sub: &EmbeddedTree<'_>) -> Vec<ByteRange<usize>> {
+    sub.nested
+        .iter()
+        .filter(|nested| !nested.tree.root_node().has_error())
+        .flat_map(|nested| nested.ranges.iter())
+        .filter(|r| r.start_byte < r.end_byte)
+        .map(|r| r.start_byte..r.end_byte)
+        .collect()
+}
+
+fn append_embedded_canonical_tokens<'a>(
+    host_source: &'a str,
+    clean_embedded: &[&'a EmbeddedTree<'_>],
+    options: DiffEquivalenceOptions,
+    tokens: &mut Vec<CanonicalToken<'a>>,
+) {
+    for sub in clean_embedded {
+        let nested_spans = collect_clean_nested_spans(sub);
+        let sub_source = sub.source_mode.parse_source(host_source);
+        let sub_tokens = extract_canonical_tokens(
+            sub.tree.root_node(),
+            sub_source,
+            sub.semantics,
+            options,
+            &nested_spans,
+            sub.source_mode.inner_byte_window(),
+            Some(sub.start_byte),
+            Some(&sub.source_mode),
+            extend_hash(FNV_OFFSET_BASIS, sub.language_id),
+        );
+        tokens.extend(sub_tokens);
+    }
+}
+
+fn append_host_comment_and_literal_tokens<'a>(
+    input: DiffTreeInput<'a>,
+    merged_embedded_spans: &[ByteRange<usize>],
+    index: &LineIndex,
+    tokens: &mut Vec<CanonicalToken<'a>>,
+) {
+    for span in input.host_comment_spans {
+        if let Some(raw) = input.source.get(span.start..span.end) {
+            let start_pt = index.point_at(span.start);
+            let end_pt = index.point_at(span.end.saturating_sub(1).max(span.start));
+            tokens.push(CanonicalToken {
+                start_line: u32::try_from(start_pt.row.saturating_add(1)).unwrap_or(u32::MAX),
+                end_line: u32::try_from(end_pt.row.saturating_add(1)).unwrap_or(u32::MAX),
+                sort_byte: span.start,
+                ancestor_hash: FNV_OFFSET_BASIS,
+                kind: "comment",
+                text: normalize_comment_text(raw),
+                is_import: false,
+                is_comment: true,
+            });
+        }
+    }
+
+    if let Some(host_spans) = input.host_covered_spans {
+        let mut covered = Vec::with_capacity(
+            host_spans.len() + merged_embedded_spans.len() + input.host_comment_spans.len(),
+        );
+        covered.extend(host_spans.iter().cloned());
+        covered.extend(merged_embedded_spans.iter().cloned());
+        covered.extend(input.host_comment_spans.iter().cloned());
+        let merged_covered = merge_byte_ranges(&covered, input.source.len());
+        emit_uncovered_literal_tokens(
+            input.source,
+            &merged_covered,
+            index,
+            input.preserve_uncovered_blank_lines,
+            tokens,
+        );
+    }
+}
+
+fn collect_clean_embedded_trees<'a>(
+    embedded: &'a [EmbeddedTree<'a>],
+    out: &mut Vec<&'a EmbeddedTree<'a>>,
+) {
+    for sub in embedded {
+        if !sub.tree.root_node().has_error() {
+            out.push(sub);
+        }
+        if !sub.nested.is_empty() {
+            collect_clean_embedded_trees(&sub.nested, out);
+        }
+    }
+}
+
+fn emit_uncovered_literal_tokens<'a>(
+    source: &'a str,
+    covered: &[ByteRange<usize>],
+    index: &LineIndex,
+    preserve_blank_lines: bool,
+    tokens: &mut Vec<CanonicalToken<'a>>,
+) {
+    let mut cursor = 0usize;
+    for span in covered {
+        if span.start > cursor {
+            emit_literal_lines_for_slice(
+                source,
+                cursor,
+                span.start,
+                index,
+                preserve_blank_lines,
+                tokens,
+            );
+        }
+        cursor = cursor.max(span.end);
+    }
+    if cursor < source.len() {
+        emit_literal_lines_for_slice(
+            source,
+            cursor,
+            source.len(),
+            index,
+            preserve_blank_lines,
+            tokens,
+        );
+    }
+}
+
+fn emit_literal_lines_for_slice<'a>(
+    source: &'a str,
+    start: usize,
+    end: usize,
+    index: &LineIndex,
+    preserve_blank_lines: bool,
+    tokens: &mut Vec<CanonicalToken<'a>>,
+) {
+    let Some(slice) = source.get(start..end) else {
+        return;
+    };
+    let mut rel = 0usize;
+    while rel < slice.len() {
+        let rest = &slice[rel..];
+        let (line_len, next_rel) = match rest.find('\n') {
+            Some(nl) => (nl, rel + nl + 1),
+            None => (rest.len(), slice.len()),
+        };
+        let raw_line = &rest[..line_len];
+        let trimmed_cr = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        let is_blank = trimmed_cr.trim().is_empty();
+        if !is_blank || preserve_blank_lines {
+            let abs_start = start + rel;
+            let pt = index.point_at(abs_start);
+            let line_no = u32::try_from(pt.row.saturating_add(1)).unwrap_or(u32::MAX);
+            tokens.push(CanonicalToken {
+                start_line: line_no,
+                end_line: line_no,
+                sort_byte: abs_start,
+                ancestor_hash: FNV_OFFSET_BASIS,
+                kind: if is_blank {
+                    "blank_line"
+                } else {
+                    "raw_literal"
+                },
+                text: if is_blank {
+                    Cow::Borrowed("")
+                } else {
+                    Cow::Borrowed(trimmed_cr)
+                },
+                is_import: false,
+                is_comment: false,
+            });
+        }
+        rel = next_rel;
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Internal canonical token extractor accepts optional embedded skip/window/mapping parameters"
+)]
+fn extract_canonical_tokens<'src>(
+    root: Node<'_>,
+    source: &'src str,
+    semantics: LanguageSemantics,
+    options: DiffEquivalenceOptions,
+    skip_spans: &[ByteRange<usize>],
+    byte_window: Option<(usize, usize)>,
+    fixed_sort_byte: Option<usize>,
+    source_mode: Option<&EmbeddedSource>,
+    initial_ancestor_hash: u128,
+) -> Vec<CanonicalToken<'src>> {
     let ctx = ExtractContext {
         source,
         semantics,
         options,
+        skip_spans,
+        byte_window,
+        fixed_sort_byte,
+        source_mode,
     };
     let mut tokens = Vec::new();
-    let mut ancestor_hashes = vec![FNV_OFFSET_BASIS];
+    let mut ancestor_hashes = vec![initial_ancestor_hash];
     extract_subtree_tokens(root, ctx, &mut ancestor_hashes, 0, 0, &mut tokens);
     tokens
 }
 
-fn extract_subtree_tokens<'a>(
+fn extract_subtree_tokens<'src>(
     root: Node<'_>,
-    ctx: ExtractContext<'a>,
+    ctx: ExtractContext<'src, '_>,
     ancestor_hashes: &mut Vec<u128>,
     mut import_depth: usize,
     map_depth: usize,
-    tokens: &mut Vec<CanonicalToken<'a>>,
+    tokens: &mut Vec<CanonicalToken<'src>>,
 ) {
     let mut stack = vec![ExtractStep::Enter(root)];
     while let Some(step) = stack.pop() {
@@ -363,17 +666,66 @@ fn extract_subtree_tokens<'a>(
                 end_line,
                 kind,
             } => {
-                let raw = ctx.source.get(start_byte..end_byte).unwrap_or("");
-                let ancestor_hash = *ancestor_hashes.last().unwrap_or(&FNV_OFFSET_BASIS);
-                tokens.push(CanonicalToken {
-                    start_line,
-                    end_line,
-                    ancestor_hash,
-                    kind,
-                    text: Cow::Borrowed(raw),
-                    is_import: import_depth > 0,
-                    is_comment: false,
-                });
+                if ctx.skip_spans.is_empty() && ctx.byte_window.is_none() {
+                    let raw = ctx.source.get(start_byte..end_byte).unwrap_or("");
+                    let ancestor_hash = *ancestor_hashes.last().unwrap_or(&FNV_OFFSET_BASIS);
+                    tokens.push(CanonicalToken {
+                        start_line: ctx.map_line(start_line),
+                        end_line: ctx.map_line(end_line),
+                        sort_byte: ctx.sort_byte_for(start_byte),
+                        ancestor_hash,
+                        kind,
+                        text: Cow::Borrowed(raw),
+                        is_import: import_depth > 0,
+                        is_comment: false,
+                    });
+                } else {
+                    // Clip gap against byte_window and subtract any skipped/excluded spans so
+                    // disjoint host included-range gaps never leak excluded or embedded bytes.
+                    let (win_start, win_end) =
+                        ctx.byte_window.map_or((start_byte, end_byte), |(ws, we)| {
+                            (start_byte.max(ws), end_byte.min(we))
+                        });
+                    if win_start < win_end {
+                        let ancestor_hash = *ancestor_hashes.last().unwrap_or(&FNV_OFFSET_BASIS);
+                        let mut cur = win_start;
+                        for skip in ctx.skip_spans {
+                            if skip.end <= cur {
+                                continue;
+                            }
+                            if skip.start >= win_end {
+                                break;
+                            }
+                            if skip.start > cur {
+                                push_clipped_gap_token(
+                                    ctx,
+                                    start_byte,
+                                    start_line,
+                                    cur,
+                                    skip.start,
+                                    ancestor_hash,
+                                    kind,
+                                    import_depth > 0,
+                                    tokens,
+                                );
+                            }
+                            cur = cur.max(skip.end);
+                        }
+                        if cur < win_end {
+                            push_clipped_gap_token(
+                                ctx,
+                                start_byte,
+                                start_line,
+                                cur,
+                                win_end,
+                                ancestor_hash,
+                                kind,
+                                import_depth > 0,
+                                tokens,
+                            );
+                        }
+                    }
+                }
             }
             ExtractStep::Enter(node) => enter_ast_node(
                 node,
@@ -388,14 +740,65 @@ fn extract_subtree_tokens<'a>(
     }
 }
 
-fn enter_ast_node<'tree, 'a>(
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Internal gap token emission helper forwards clipped byte span and context metadata"
+)]
+fn push_clipped_gap_token<'src>(
+    ctx: ExtractContext<'src, '_>,
+    gap_start_byte: usize,
+    gap_start_line: u32,
+    start_byte: usize,
+    end_byte: usize,
+    ancestor_hash: u128,
+    kind: &'static str,
+    is_import: bool,
+    tokens: &mut Vec<CanonicalToken<'src>>,
+) {
+    let Some(raw) = ctx.source.get(start_byte..end_byte) else {
+        return;
+    };
+    let keep = if is_whitespace_significant_literal(kind) {
+        !raw.is_empty()
+    } else {
+        !raw.trim().is_empty()
+    };
+    if !keep {
+        return;
+    }
+    let leading_newlines = ctx
+        .source
+        .get(gap_start_byte..start_byte)
+        .map_or(0usize, |prefix| {
+            prefix.bytes().filter(|&b| b == b'\n').count()
+        });
+    let clipped_start_line =
+        gap_start_line.saturating_add(u32::try_from(leading_newlines).unwrap_or(u32::MAX));
+    let trimmed_for_end = raw.strip_suffix('\n').unwrap_or(raw);
+    let inner_newlines = trimmed_for_end.bytes().filter(|&b| b == b'\n').count();
+    let clipped_end_line =
+        clipped_start_line.saturating_add(u32::try_from(inner_newlines).unwrap_or(u32::MAX));
+
+    tokens.push(CanonicalToken {
+        start_line: ctx.map_line(clipped_start_line),
+        end_line: ctx.map_line(clipped_end_line),
+        sort_byte: ctx.sort_byte_for(start_byte),
+        ancestor_hash,
+        kind,
+        text: Cow::Borrowed(raw),
+        is_import,
+        is_comment: false,
+    });
+}
+
+fn enter_ast_node<'tree, 'src>(
     node: Node<'tree>,
-    ctx: ExtractContext<'a>,
+    ctx: ExtractContext<'src, '_>,
     stack: &mut Vec<ExtractStep<'tree>>,
     ancestor_hashes: &mut Vec<u128>,
     import_depth: &mut usize,
     map_depth: usize,
-    tokens: &mut Vec<CanonicalToken<'a>>,
+    tokens: &mut Vec<CanonicalToken<'src>>,
 ) {
     let kind = node.kind();
     if kind == "line_continuation" {
@@ -471,22 +874,26 @@ fn try_unwrap_transparent_container<'tree>(
 
 /// Emits a single canonical token for comment nodes and quote-normalized plain string literals.
 /// Returns `true` when `node` was fully handled and should not be descended into.
-fn try_emit_atomic_node<'a>(
+fn try_emit_atomic_node<'src>(
     node: Node<'_>,
-    ctx: ExtractContext<'a>,
+    ctx: ExtractContext<'src, '_>,
     ancestor_hash: u128,
     is_import: bool,
-    tokens: &mut Vec<CanonicalToken<'a>>,
+    tokens: &mut Vec<CanonicalToken<'src>>,
 ) -> bool {
     if is_comment_node(node) {
+        if ctx.is_skipped(node.start_byte(), node.end_byte()) {
+            return true;
+        }
         let raw = ctx
             .source
             .get(node.start_byte()..node.end_byte())
             .unwrap_or("");
         let span = TextSpan::from_node_in_source(node, ctx.source);
         tokens.push(CanonicalToken {
-            start_line: span.start_line,
-            end_line: span.end_line,
+            start_line: ctx.map_line(span.start_line),
+            end_line: ctx.map_line(span.end_line),
+            sort_byte: ctx.sort_byte_for(node.start_byte()),
             ancestor_hash,
             kind: "comment",
             text: normalize_comment_text(raw),
@@ -498,10 +905,14 @@ fn try_emit_atomic_node<'a>(
 
     if ctx.semantics.normalize_string_quotes {
         if let Some((canonical_kind, normalized)) = try_normalize_string_node(node, ctx.source) {
+            if ctx.is_skipped(node.start_byte(), node.end_byte()) {
+                return true;
+            }
             let span = TextSpan::from_node_in_source(node, ctx.source);
             tokens.push(CanonicalToken {
-                start_line: span.start_line,
-                end_line: span.end_line,
+                start_line: ctx.map_line(span.start_line),
+                end_line: ctx.map_line(span.end_line),
+                sort_byte: ctx.sort_byte_for(node.start_byte()),
                 ancestor_hash,
                 kind: canonical_kind,
                 text: normalized,
@@ -517,13 +928,16 @@ fn try_emit_atomic_node<'a>(
 
 /// Emits a canonical token for a leaf AST node, skipping pure-whitespace layout tokens, optional
 /// trailing commas, and (when enabled by `semantics`) optional statement-terminating semicolons.
-fn emit_leaf_token<'a>(
+fn emit_leaf_token<'src>(
     node: Node<'_>,
-    ctx: ExtractContext<'a>,
+    ctx: ExtractContext<'src, '_>,
     ancestor_hash: u128,
     is_import: bool,
-    tokens: &mut Vec<CanonicalToken<'a>>,
+    tokens: &mut Vec<CanonicalToken<'src>>,
 ) {
+    if ctx.is_skipped(node.start_byte(), node.end_byte()) {
+        return;
+    }
     let raw = ctx
         .source
         .get(node.start_byte()..node.end_byte())
@@ -552,8 +966,9 @@ fn emit_leaf_token<'a>(
 
     let span = TextSpan::from_node_in_source(node, ctx.source);
     tokens.push(CanonicalToken {
-        start_line: span.start_line,
-        end_line: span.end_line,
+        start_line: ctx.map_line(span.start_line),
+        end_line: ctx.map_line(span.end_line),
+        sort_byte: ctx.sort_byte_for(node.start_byte()),
         ancestor_hash,
         kind: node.kind(),
         text: Cow::Borrowed(raw),
@@ -1112,14 +1527,14 @@ fn unquote_map_key_segment(segment: &str, yaml_single_quote_escape: bool) -> Str
     trimmed.to_owned()
 }
 
-fn extract_sorted_map_entries<'a>(
+fn extract_sorted_map_entries<'src>(
     node: Node<'_>,
-    ctx: ExtractContext<'a>,
+    ctx: ExtractContext<'src, '_>,
     ancestor_hashes: &mut Vec<u128>,
     import_depth: usize,
     next_map_depth: usize,
     entry_kind: &'static str,
-) -> Vec<Vec<CanonicalToken<'a>>> {
+) -> Vec<Vec<CanonicalToken<'src>>> {
     let count = u32::try_from(node.child_count()).unwrap_or(0);
     let mut entries = Vec::new();
     for idx in 0..count {
@@ -1143,14 +1558,14 @@ fn extract_sorted_map_entries<'a>(
     entries
 }
 
-fn extract_unordered_map_node<'a>(
+fn extract_unordered_map_node<'src>(
     node: Node<'_>,
-    ctx: ExtractContext<'a>,
+    ctx: ExtractContext<'src, '_>,
     ancestor_hashes: &mut Vec<u128>,
     import_depth: usize,
     map_depth: usize,
     spec: UnorderedMapSpec,
-    tokens: &mut Vec<CanonicalToken<'a>>,
+    tokens: &mut Vec<CanonicalToken<'src>>,
 ) {
     let pushed_ancestor = node.is_named();
     if pushed_ancestor {

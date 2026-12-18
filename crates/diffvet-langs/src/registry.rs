@@ -8,6 +8,11 @@ use std::sync::OnceLock;
 use tree_sitter::{Language, Parser, Query};
 
 use crate::analysis::{EnclosingSymbol, ParsedFile};
+use crate::embedded::{
+    EmbeddedRegion, EmbeddedSource, EmbeddedTree, EmbeddedWrapKind, HostPreScan,
+    MAX_EMBEDDED_DEPTH, MAX_EMBEDDED_REGIONS, extract_ast_regions, pre_scan_host,
+    sanitize_included_ranges,
+};
 use crate::error::{LangError, Result};
 use crate::highlight::HighlightSpan;
 use crate::packs;
@@ -262,7 +267,7 @@ impl LanguageRegistry {
         };
 
         let target_language = pack.support.language_for_path(path);
-        let parsed = parse_with_pack(pack, &target_language, source)?;
+        let parsed = self.parse_with_pack(pack, &target_language, source)?;
         Ok(Some(parsed))
     }
 
@@ -288,7 +293,7 @@ impl LanguageRegistry {
         };
 
         let target_language = pack.support.language();
-        parse_with_pack(pack, &target_language, source)
+        self.parse_with_pack(pack, &target_language, source)
     }
 
     /// Parses `source` using the language pack with canonical identifier `language_id`,
@@ -315,7 +320,7 @@ impl LanguageRegistry {
         };
 
         let target_language = pack.support.language_for_path(path);
-        parse_with_pack(pack, &target_language, source)
+        self.parse_with_pack(pack, &target_language, source)
     }
 
     /// Convenience helper returning all enclosing symbols (innermost to outermost) covering
@@ -473,6 +478,200 @@ impl LanguageRegistry {
 
         None
     }
+
+    fn resolve_embedded_pack(&self, region: &EmbeddedRegion) -> Option<&RegisteredPack> {
+        if let Some(&idx) = self.by_id.get(region.language_hint.as_str()) {
+            return self.packs.get(idx);
+        }
+        let normalized_hint = normalize_extension(&region.language_hint);
+        if let Some(&idx) = self.by_extension.get(&normalized_hint) {
+            return self.packs.get(idx);
+        }
+        if let Some(ext) = region.dialect_ext.as_deref() {
+            let normalized_ext = normalize_extension(ext);
+            if let Some(&idx) = self.by_extension.get(&normalized_ext) {
+                return self.packs.get(idx);
+            }
+        }
+        None
+    }
+
+    fn parse_with_pack<'a>(
+        &'a self,
+        pack: &'a RegisteredPack,
+        target_language: &Language,
+        source: &'a str,
+    ) -> Result<ParsedFile<'a>> {
+        let language_id = pack.support.id();
+        let Some(dialect) = pack.dialect_for(target_language) else {
+            return Err(LangError::GrammarLoad {
+                language_id,
+                message: "grammar returned by language_for_path was not declared in all_languages"
+                    .to_owned(),
+            });
+        };
+
+        let specs = pack.support.sub_languages();
+        let pre_scan = if specs.is_empty() {
+            HostPreScan::default()
+        } else {
+            pre_scan_host(source, specs)
+        };
+
+        let mut parser = Parser::new();
+        parser
+            .set_language(&dialect.language)
+            .map_err(|err| LangError::GrammarLoad {
+                language_id,
+                message: err.to_string(),
+            })?;
+
+        if let Some(host_ranges) = &pre_scan.host_included_ranges {
+            let _ = parser.set_included_ranges(host_ranges);
+        }
+
+        let tree = parser
+            .parse(source, None)
+            .ok_or(LangError::ParseFailed { language_id })?;
+
+        let embedded = if specs.is_empty() {
+            Vec::new()
+        } else {
+            let mut regions = pre_scan.regions;
+            regions.extend(extract_ast_regions(source, tree.root_node(), specs));
+            let mut total_parsed = 0usize;
+            self.parse_embedded_regions(source, language_id, &regions, 0, &mut total_parsed)
+        };
+
+        Ok(ParsedFile::new(
+            language_id,
+            pack.support.tier(),
+            source,
+            tree,
+            dialect.semantic_query.as_ref(),
+            dialect.symbols_query.as_ref(),
+            dialect.highlights_query.as_ref(),
+            pack.support.semantics(),
+            embedded,
+            pre_scan.host_highlights,
+            pre_scan.host_covered_spans,
+            pre_scan.host_comment_spans,
+            pre_scan.preserve_uncovered_blank_lines,
+        ))
+    }
+
+    fn parse_embedded_regions<'a>(
+        &'a self,
+        source: &'a str,
+        host_language_id: &'static str,
+        regions: &[EmbeddedRegion],
+        depth: usize,
+        total_parsed: &mut usize,
+    ) -> Vec<EmbeddedTree<'a>> {
+        if depth >= MAX_EMBEDDED_DEPTH || regions.is_empty() {
+            return Vec::new();
+        }
+
+        let mut out = Vec::new();
+        for region in regions {
+            if *total_parsed >= MAX_EMBEDDED_REGIONS {
+                break;
+            }
+            if let Some(tree) = self.parse_single_embedded_region(
+                source,
+                host_language_id,
+                region,
+                depth,
+                total_parsed,
+            ) {
+                out.push(tree);
+            }
+        }
+        out
+    }
+
+    fn parse_single_embedded_region<'a>(
+        &'a self,
+        source: &'a str,
+        host_language_id: &'static str,
+        region: &EmbeddedRegion,
+        depth: usize,
+        total_parsed: &mut usize,
+    ) -> Option<EmbeddedTree<'a>> {
+        let sub_pack = self.resolve_embedded_pack(region)?;
+        // Prevent direct self-recursion (e.g., ```markdown nested inside Markdown).
+        if sub_pack.support.id() == host_language_id {
+            return None;
+        }
+        let sanitized = sanitize_included_ranges(source, &region.ranges);
+        if sanitized.is_empty() {
+            return None;
+        }
+
+        let target_lang = match region.dialect_ext.as_deref() {
+            Some(ext) if !ext.is_empty() => {
+                let synthetic = format!("embedded.{ext}");
+                sub_pack.support.language_for_path(Path::new(&synthetic))
+            }
+            _ => sub_pack.support.language(),
+        };
+        let dialect = sub_pack.dialect_for(&target_lang)?;
+        let (sub_tree, source_mode) =
+            parse_embedded_tree(source, &dialect.language, &sanitized, region.wrap_kind)?;
+        *total_parsed = total_parsed.saturating_add(1);
+
+        let nested = if depth + 1 < MAX_EMBEDDED_DEPTH
+            && matches!(source_mode, EmbeddedSource::HostBuffer)
+            && !sub_pack.support.sub_languages().is_empty()
+        {
+            let nested_regions = extract_ast_regions(
+                source,
+                sub_tree.root_node(),
+                sub_pack.support.sub_languages(),
+            );
+            self.parse_embedded_regions(
+                source,
+                sub_pack.support.id(),
+                &nested_regions,
+                depth + 1,
+                total_parsed,
+            )
+        } else {
+            Vec::new()
+        };
+
+        let (start_byte, end_byte, start_line, end_line) = embedded_range_bounds(&sanitized);
+        Some(EmbeddedTree {
+            language_id: sub_pack.support.id(),
+            tier: sub_pack.support.tier(),
+            ranges: sanitized,
+            start_byte,
+            end_byte,
+            start_line,
+            end_line,
+            tree: sub_tree,
+            source_mode,
+            semantic_query: dialect.semantic_query.as_ref(),
+            symbols_query: dialect.symbols_query.as_ref(),
+            highlights_query: dialect.highlights_query.as_ref(),
+            semantics: sub_pack.support.semantics(),
+            run_semantic_analysis: region.run_semantic_analysis,
+            nested,
+        })
+    }
+}
+
+fn embedded_range_bounds(sanitized: &[tree_sitter::Range]) -> (usize, usize, u32, u32) {
+    let first = sanitized[0];
+    let last = sanitized[sanitized.len() - 1];
+    let start_line = u32::try_from(first.start_point.row.saturating_add(1)).unwrap_or(u32::MAX);
+    let end_row = if last.end_point.row > first.start_point.row && last.end_point.column == 0 {
+        last.end_point.row
+    } else {
+        last.end_point.row.saturating_add(1)
+    };
+    let end_line = u32::try_from(end_row).unwrap_or(u32::MAX);
+    (first.start_byte, last.end_byte, start_line, end_line)
 }
 
 /// Extracts the interpreter basename from a leading `#!` shebang line, if present.
@@ -594,42 +793,30 @@ fn compile_optional_query(
     }
 }
 
-fn parse_with_pack<'a>(
-    pack: &'a RegisteredPack,
-    target_language: &Language,
-    source: &'a str,
-) -> Result<ParsedFile<'a>> {
-    let language_id = pack.support.id();
-    let Some(dialect) = pack.dialect_for(target_language) else {
-        return Err(LangError::GrammarLoad {
-            language_id,
-            message: "grammar returned by language_for_path was not declared in all_languages"
-                .to_owned(),
-        });
-    };
+fn parse_embedded_tree(
+    source: &str,
+    language: &Language,
+    sanitized_ranges: &[tree_sitter::Range],
+    wrap_kind: EmbeddedWrapKind,
+) -> Option<(tree_sitter::Tree, EmbeddedSource)> {
+    // Razor `@code { ... }` and `@functions { ... }` blocks are always class-body members in
+    // the generated component class. Wrapping unconditionally keeps before/after AST shapes
+    // consistent across modifier changes (e.g., `void M()` <-> `public void M()`) and avoids
+    // double-parsing.
+    if wrap_kind == EmbeddedWrapKind::CSharpMemberBlock && sanitized_ranges.len() == 1 {
+        if let Some(wrapper) = EmbeddedSource::csharp_member_wrapper(source, sanitized_ranges[0]) {
+            let mut wrapped_parser = Parser::new();
+            wrapped_parser.set_language(language).ok()?;
+            let wrapped_tree = wrapped_parser.parse(wrapper.parse_source(source), None)?;
+            return Some((wrapped_tree, wrapper));
+        }
+    }
 
     let mut parser = Parser::new();
-    parser
-        .set_language(&dialect.language)
-        .map_err(|err| LangError::GrammarLoad {
-            language_id,
-            message: err.to_string(),
-        })?;
-
-    let tree = parser
-        .parse(source, None)
-        .ok_or(LangError::ParseFailed { language_id })?;
-
-    Ok(ParsedFile::new(
-        language_id,
-        pack.support.tier(),
-        source,
-        tree,
-        dialect.semantic_query.as_ref(),
-        dialect.symbols_query.as_ref(),
-        dialect.highlights_query.as_ref(),
-        pack.support.semantics(),
-    ))
+    parser.set_language(language).ok()?;
+    parser.set_included_ranges(sanitized_ranges).ok()?;
+    let direct_tree = parser.parse(source, None)?;
+    Some((direct_tree, EmbeddedSource::HostBuffer))
 }
 
 fn validate_tier_queries(
