@@ -11,6 +11,9 @@ use crate::ast::{
     extract_test_functions_only,
 };
 use crate::diff::{HunkAstKind, HunkLineSpan, classify_hunks};
+use crate::grouping::{
+    FileHunkGrouping, GroupingHunkInput, HunkGroupingOptions, analyze_file_hunk_grouping,
+};
 use crate::highlight::{
     HighlightSpan, LineHighlightSpan, extract_highlight_line_ranges, extract_highlight_spans,
 };
@@ -600,6 +603,26 @@ impl<'a> ParsedFile<'a> {
             after.tree.root_node(),
             after.semantics,
             hunks,
+        )
+    }
+
+    /// Runs AST-aware slider boundary refinement, re-indented unchanged-interior collapsing,
+    /// and orphan-delimiter hunk grouping comparing this parsed file (`before`) against `after`.
+    #[must_use]
+    pub fn analyze_hunk_grouping_against(
+        &self,
+        after: &ParsedFile<'_>,
+        hunks: &[GroupingHunkInput<'_>],
+        options: HunkGroupingOptions,
+    ) -> FileHunkGrouping {
+        analyze_file_hunk_grouping(
+            after.language_id,
+            self.source,
+            self.tree.root_node(),
+            after.source,
+            after.tree.root_node(),
+            hunks,
+            options,
         )
     }
 }

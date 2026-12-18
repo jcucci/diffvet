@@ -744,6 +744,8 @@ generated_globs = [
   "**/dist/**",
 ]
 collapse_paired_lockfiles = true
+group_delimiter_hunks = true
+collapse_reindented_lines = true
 
 # AIDLC review gate prompt templates
 [aidlc]
@@ -813,6 +815,7 @@ approve_prompt = "Code review approved via diffvet. Proceed with committing thes
 # sidebar_grow = ">"
 # sidebar_shrink = "<"
 # toggle_line_numbers = "#"
+# toggle_raw_diff = "R"
 # gate_verdict = "v"
 "##;
 

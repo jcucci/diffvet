@@ -83,6 +83,8 @@ pub enum KeyAction {
     SidebarShrink,
     /// Cycle diff pane line-number gutter mode (`#`).
     ToggleLineNumbers,
+    /// Toggle raw uncollapsed unified diff view (`R`).
+    ToggleRawDiff,
     /// Expand surrounding diff/AST context (`e`).
     ExpandContext,
     /// Open the Gate Verdict screen (`v`).
@@ -132,6 +134,7 @@ impl KeyAction {
         Self::SidebarGrow,
         Self::SidebarShrink,
         Self::ToggleLineNumbers,
+        Self::ToggleRawDiff,
         Self::ExpandContext,
         Self::GateVerdict,
         Self::Help,
@@ -178,6 +181,7 @@ impl KeyAction {
             Self::SidebarGrow => "sidebar_grow",
             Self::SidebarShrink => "sidebar_shrink",
             Self::ToggleLineNumbers => "toggle_line_numbers",
+            Self::ToggleRawDiff => "toggle_raw_diff",
             Self::ExpandContext => "expand_context",
             Self::GateVerdict => "gate_verdict",
             Self::Help => "help",
@@ -225,6 +229,7 @@ impl KeyAction {
             Self::SidebarGrow => ">",
             Self::SidebarShrink => "<",
             Self::ToggleLineNumbers => "#",
+            Self::ToggleRawDiff => "R",
             Self::ExpandContext => "e",
             Self::GateVerdict => "v",
             Self::Help => "?",
@@ -274,6 +279,7 @@ impl FromStr for KeyAction {
             "sidebar_grow" => Ok(Self::SidebarGrow),
             "sidebar_shrink" => Ok(Self::SidebarShrink),
             "toggle_line_numbers" => Ok(Self::ToggleLineNumbers),
+            "toggle_raw_diff" => Ok(Self::ToggleRawDiff),
             "expand_context" => Ok(Self::ExpandContext),
             "gate_verdict" => Ok(Self::GateVerdict),
             "help" => Ok(Self::Help),

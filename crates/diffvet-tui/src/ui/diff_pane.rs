@@ -8,7 +8,8 @@
 use std::fmt::Write as _;
 
 use diffvet_core::{
-    DiffLineKind, FileAnalysis, FileStatus, Finding, LineNumberMode, RuleSeverity, ThemeToken,
+    DiffLineKind, FileAnalysis, FileStatus, Finding, KeyAction, LineNumberMode, RuleSeverity,
+    ThemeToken,
 };
 use ratatui::Frame;
 use ratatui::layout::Rect;
@@ -73,7 +74,12 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     }
 
     let theme = state.theme();
-    let title = build_diff_title(state.selected_file_analysis(), theme, focused);
+    let title = build_diff_title(
+        state.selected_file_analysis(),
+        theme,
+        focused,
+        state.is_raw_diff_mode(),
+    );
     let block = Block::default()
         .title(title)
         .borders(Borders::ALL)
@@ -184,78 +190,79 @@ fn render_row(
     let search_overlay = search_overlay_for_row(state, theme, row_idx);
 
     match row {
-        DiffRow::HunkHeader {
-            hunk_id,
-            lane,
+        DiffRow::HunkHeader { .. } => {
+            render_hunk_header_row(row, is_cursor, inner_width, search_overlay, state, theme)
+        }
+        DiffRow::GroupedHunkSeparator {
             header,
-            additions,
-            deletions,
-            mechanical_reason,
-            finding_count,
-            comment_count,
-            collapsed,
-            hidden_line_count,
-            expanded_label,
+            enclosing_kind,
+            ..
+        } => render_grouped_hunk_separator(
+            header,
+            enclosing_kind.as_deref(),
+            is_cursor,
+            inner_width,
+            theme,
+        ),
+        DiffRow::CollapsedReindented {
+            line_count,
+            old_line_span,
+            new_line_span,
             ..
         } => {
-            let review_state = state.hunk_state(hunk_id);
-            render_hunk_header(
-                header,
-                *lane,
-                review_state,
-                *additions,
-                *deletions,
-                *mechanical_reason,
-                *finding_count,
-                *comment_count,
-                *collapsed,
-                *hidden_line_count,
-                expanded_label.as_deref(),
-                is_cursor,
+            let expand_key = state.keymap().binding_label(KeyAction::ExpandContext);
+            render_collapsed_reindented_row(
+                *line_count,
+                *old_line_span,
+                *new_line_span,
+                &expand_key,
+                row_idx,
+                cursor,
+                gutter,
                 inner_width,
+                theme,
+            )
+        }
+        DiffRow::ReindentedLine {
+            old_line_no,
+            new_line_no,
+            content,
+            ..
+        }
+        | DiffRow::ExpandedContext {
+            old_line_no,
+            new_line_no,
+            content,
+            ..
+        } => {
+            let marker = if matches!(row, DiffRow::ReindentedLine { .. }) {
+                "≈"
+            } else {
+                "·"
+            };
+            render_dimmed_context_line(
+                *old_line_no,
+                *new_line_no,
+                content,
+                marker,
+                row_idx,
+                cursor,
+                scroll_x,
+                gutter,
+                inner_width,
+                state.selected_file_highlights(),
                 search_overlay,
                 theme,
             )
         }
-        DiffRow::ExpandedContext {
-            old_line_no,
-            new_line_no,
-            content,
-            ..
-        } => render_expanded_context_line(
-            *old_line_no,
-            *new_line_no,
-            content,
+        DiffRow::DiffLine { .. } => render_diff_line_row(
+            row,
             row_idx,
             cursor,
             scroll_x,
             gutter,
             inner_width,
-            state.selected_file_highlights(),
-            search_overlay,
-            theme,
-        ),
-        DiffRow::DiffLine {
-            hunk_index,
-            line_index,
-            kind,
-            old_line_no,
-            new_line_no,
-            content,
-        } => render_diff_line(
-            *hunk_index,
-            *line_index,
-            *kind,
-            *old_line_no,
-            *new_line_no,
-            content,
-            row_idx,
-            cursor,
-            scroll_x,
-            gutter,
-            inner_width,
-            state.selected_file_highlights(),
-            state.selected_file_intraline(),
+            state,
             search_overlay,
             theme,
         ),
@@ -270,23 +277,125 @@ fn render_row(
             || Line::from(""),
             |entry| render_inline_comment(entry, is_cursor, inner_width, theme),
         ),
-        DiffRow::Notice(msg) => Line::from(vec![
-            Span::styled(
-                if is_cursor { "▸ " } else { "  " },
-                theme.line_number_style(is_cursor),
-            ),
-            Span::styled(
-                truncate_right(msg, inner_width.saturating_sub(2)),
-                theme.muted_style(),
-            ),
-        ]),
+        DiffRow::Notice(msg) => render_notice_row(msg, is_cursor, inner_width, theme),
     }
+}
+
+fn render_notice_row(
+    msg: &str,
+    is_cursor: bool,
+    inner_width: usize,
+    theme: &ResolvedTheme,
+) -> Line<'static> {
+    Line::from(vec![
+        Span::styled(
+            if is_cursor { "▸ " } else { "  " },
+            theme.line_number_style(is_cursor),
+        ),
+        Span::styled(
+            truncate_right(msg, inner_width.saturating_sub(2)),
+            theme.muted_style(),
+        ),
+    ])
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Thin dispatch wrapper unpacks DiffRow::DiffLine fields into render_diff_line"
+)]
+fn render_diff_line_row(
+    row: &DiffRow,
+    row_idx: usize,
+    cursor: usize,
+    scroll_x: usize,
+    gutter: GutterMetrics,
+    inner_width: usize,
+    state: &AppState,
+    search_overlay: Option<SearchHighlightOverlay<'_>>,
+    theme: &ResolvedTheme,
+) -> Line<'static> {
+    let DiffRow::DiffLine {
+        hunk_index,
+        line_index,
+        kind,
+        old_line_no,
+        new_line_no,
+        content,
+    } = row
+    else {
+        return Line::from("");
+    };
+    render_diff_line(
+        *hunk_index,
+        *line_index,
+        *kind,
+        *old_line_no,
+        *new_line_no,
+        content,
+        row_idx,
+        cursor,
+        scroll_x,
+        gutter,
+        inner_width,
+        state.selected_file_highlights(),
+        state.selected_file_intraline(),
+        search_overlay,
+        theme,
+    )
+}
+
+fn render_hunk_header_row(
+    row: &DiffRow,
+    is_cursor: bool,
+    inner_width: usize,
+    search_overlay: Option<SearchHighlightOverlay<'_>>,
+    state: &AppState,
+    theme: &ResolvedTheme,
+) -> Line<'static> {
+    let DiffRow::HunkHeader {
+        hunk_id,
+        lane,
+        header,
+        additions,
+        deletions,
+        mechanical_reason,
+        finding_count,
+        comment_count,
+        collapsed,
+        hidden_line_count,
+        expanded_label,
+        grouped_member_count,
+        ..
+    } = row
+    else {
+        return Line::from("");
+    };
+    let review_state = state.hunk_state(hunk_id);
+    render_hunk_header(
+        header,
+        *lane,
+        review_state,
+        *additions,
+        *deletions,
+        *mechanical_reason,
+        *finding_count,
+        *comment_count,
+        *collapsed,
+        *hidden_line_count,
+        expanded_label.as_deref(),
+        *grouped_member_count,
+        is_cursor,
+        inner_width,
+        search_overlay,
+        theme,
+    )
 }
 
 fn build_diff_title(
     file: Option<&FileAnalysis>,
     theme: &ResolvedTheme,
     focused: bool,
+    raw_diff_mode: bool,
 ) -> Line<'static> {
     let Some(file) = file else {
         return Line::from(Span::styled(
@@ -314,7 +423,7 @@ fn build_diff_title(
         None => sanitize_display_text(&file.path.display().to_string()),
     };
 
-    Line::from(vec![
+    let mut spans = vec![
         Span::raw(" "),
         Span::styled(format!("[{status_tag}] "), theme.accent_bold_style()),
         Span::styled(
@@ -340,8 +449,16 @@ fn build_diff_title(
             format!("-{}", file.deletions),
             Style::default().fg(theme.color(ThemeToken::DiffDelFg)),
         ),
-        Span::raw(" "),
-    ])
+    ];
+    if raw_diff_mode {
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(
+            "[RAW]",
+            theme.severity_style(RuleSeverity::Warn),
+        ));
+    }
+    spans.push(Span::raw(" "));
+    Line::from(spans)
 }
 
 #[expect(
@@ -360,6 +477,7 @@ fn render_hunk_header(
     collapsed: bool,
     hidden_line_count: usize,
     expanded_label: Option<&str>,
+    grouped_member_count: usize,
     is_cursor: bool,
     inner_width: usize,
     search_overlay: Option<SearchHighlightOverlay<'_>>,
@@ -373,6 +491,9 @@ fn render_hunk_header(
     };
 
     let mut suffix = format!(" +{additions}/-{deletions}");
+    if grouped_member_count > 0 {
+        let _ = write!(suffix, " [grouped +{grouped_member_count}]");
+    }
     if let Some(reason) = mechanical_reason {
         let _ = write!(suffix, " [{reason}]");
     }
@@ -438,14 +559,88 @@ fn render_hunk_header(
     Line::from(spans)
 }
 
+fn render_grouped_hunk_separator(
+    header: &str,
+    enclosing_kind: Option<&str>,
+    is_cursor: bool,
+    inner_width: usize,
+    theme: &ResolvedTheme,
+) -> Line<'static> {
+    let cursor_prefix = if is_cursor { "▸ " } else { "  " };
+    let clean_header = sanitize_display_text(header);
+    let label = match enclosing_kind {
+        Some(kind) => format!(
+            "┄ grouped closing hunk · {clean_header} ({})",
+            sanitize_display_text(kind)
+        ),
+        None => format!("┄ grouped closing hunk · {clean_header}"),
+    };
+    let style = if is_cursor {
+        theme.selection_style()
+    } else {
+        theme.muted_style().add_modifier(Modifier::DIM)
+    };
+    Line::from(vec![
+        Span::styled(cursor_prefix, theme.line_number_style(is_cursor)),
+        Span::styled(truncate_right(&label, inner_width.saturating_sub(2)), style),
+    ])
+}
+
 #[expect(
     clippy::too_many_arguments,
-    reason = "Pure expanded-context line formatter mirrors render_diff_line gutter layout"
+    reason = "Pure foldable re-indented summary row mirrors diff-line gutter alignment"
 )]
-fn render_expanded_context_line(
+fn render_collapsed_reindented_row(
+    line_count: usize,
+    old_line_span: Option<(u32, u32)>,
+    new_line_span: Option<(u32, u32)>,
+    expand_key: &str,
+    row_idx: usize,
+    cursor_row: usize,
+    gutter: GutterMetrics,
+    inner_width: usize,
+    theme: &ResolvedTheme,
+) -> Line<'static> {
+    let is_cursor = row_idx == cursor_row;
+    let cursor_glyph = if is_cursor { "▸" } else { " " };
+    let mut spans = vec![Span::styled(
+        cursor_glyph,
+        theme.line_number_style(is_cursor),
+    )];
+    let gutter_width = append_gutter_spans(
+        &mut spans,
+        old_line_span.map(|(s, _)| s),
+        new_line_span.map(|(s, _)| s),
+        row_idx,
+        cursor_row,
+        gutter,
+        theme,
+    );
+
+    let noun = if line_count == 1 { "line" } else { "lines" };
+    let summary = format!(
+        "⋯ {line_count} unchanged re-indented {noun} (press {} to expand)",
+        sanitize_display_text(expand_key)
+    );
+    let budget = inner_width.saturating_sub(1 + gutter_width);
+    let style = if is_cursor {
+        theme.selection_style()
+    } else {
+        theme.muted_style().add_modifier(Modifier::DIM)
+    };
+    spans.push(Span::styled(truncate_right(&summary, budget), style));
+    Line::from(spans)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Pure dimmed-context line formatter serves both ExpandedContext and ReindentedLine rows"
+)]
+fn render_dimmed_context_line(
     old_line_no: Option<u32>,
     new_line_no: Option<u32>,
     content: &str,
+    marker: &'static str,
     row_idx: usize,
     cursor_row: usize,
     scroll_x: usize,
@@ -480,7 +675,7 @@ fn render_expanded_context_line(
     if let Some(bg) = row_bg {
         marker_style = marker_style.bg(bg);
     }
-    spans.push(Span::styled("·", marker_style));
+    spans.push(Span::styled(marker, marker_style));
 
     let syntax_active =
         highlights.is_some_and(|h| h.is_active_for_expanded(old_line_no, new_line_no));
