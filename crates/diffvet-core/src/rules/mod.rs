@@ -7,6 +7,7 @@
 //! backed by [`diffvet_langs::LanguageRegistry`].
 
 pub mod ast_diff;
+pub mod custom;
 pub(crate) mod helpers;
 pub mod heuristics;
 pub mod metadata;
@@ -32,6 +33,7 @@ use crate::config::{
 use crate::diff::{DiffSet, FileDiff, HunkId};
 
 pub use ast_diff::{AstDiffRunner, AstDiffSet, AstFileDiff, AstSkipReason, HunkLineMap};
+pub use custom::evaluate_custom_rules;
 pub use heuristics::{
     CodeMatchKind, CodePattern, CommentDirective, CommentDirectiveKind, HeuristicRegistry,
     LanguageHeuristics, LockfileSpec, SingleQuoteMode, SyntaxHook, builtin_language_heuristics,
@@ -557,12 +559,17 @@ impl RuleEngine {
 
         let compiled_language_overrides = config.languages.compile_overrides();
 
+        let language_registry =
+            if (needs_ast || !config.custom_rules.is_empty()) && !diff.is_empty() {
+                self.custom_languages
+                    .as_ref()
+                    .or_else(|| LanguageRegistry::shared_defaults().ok())
+            } else {
+                None
+            };
+
         let ast_diff = if needs_ast && !diff.is_empty() {
-            let registry = self
-                .custom_languages
-                .as_ref()
-                .or_else(|| LanguageRegistry::shared_defaults().ok());
-            registry.map(|reg| {
+            language_registry.map(|reg| {
                 let (duplicate_min_lines, duplicate_min_tokens) =
                     match config.rules.get(RuleId::CodeDuplicateBlock).thresholds {
                         RuleThresholds::DuplicateBlock {
@@ -614,6 +621,15 @@ impl RuleEngine {
                 finding.severity = effective_severity;
                 findings.push(finding);
             }
+        }
+
+        if let Some(reg) = language_registry {
+            findings.extend(custom::evaluate_custom_rules_with_ast(
+                diff,
+                config,
+                reg,
+                ast_diff.as_ref(),
+            ));
         }
 
         let mut analyzer_output = run_analyzers(diff, config);

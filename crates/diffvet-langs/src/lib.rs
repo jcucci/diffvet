@@ -5,6 +5,7 @@
 
 pub mod analysis;
 pub mod ast;
+pub mod custom_query;
 pub mod diff;
 pub mod error;
 pub mod highlight;
@@ -18,6 +19,10 @@ pub use ast::{
     AstAnalysisOptions, BlockFingerprint, CatchBlockInfo, CatchBodyKind, CatchScope,
     DEFAULT_FINGERPRINT_MIN_LINES, DEFAULT_FINGERPRINT_MIN_TOKENS, FileAstAnalysis,
     FunctionMetrics, SymbolVisibility, TestFunctionInfo,
+};
+pub use custom_query::{
+    CUSTOM_RULE_CAPTURE_NAME, CompiledCustomQuery, CustomQueryMatch,
+    DEFAULT_CUSTOM_QUERY_MATCH_LIMIT, MAX_CUSTOM_QUERY_MATCHES_PER_FILE, compile_custom_query,
 };
 pub use diff::{HunkAstKind, HunkLineSpan};
 pub use error::{LangError, Result};
