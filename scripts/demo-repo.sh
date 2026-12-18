@@ -5,8 +5,8 @@ set -euo pipefail
 # of `diffvet review` (Ratatui TUI) and `diffvet check`, covering all three risk
 # lanes (Flagged, Core Logic, Mechanical), multi-hunk scrolling, AST-aware
 # orphan-delimiter hunk grouping & wrapped-block re-indentation collapsing,
-# themes, custom keybindings, and optional `diffvet-roslyn` deep C# semantic
-# analysis without touching ~/.config/diffvet/config.toml.
+# themes, custom keybindings, and optional `diffvet-roslyn` (C#) + `diffvet-rust` (Rust) deep
+# semantic analyzers without touching ~/.config/diffvet/config.toml.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
@@ -18,6 +18,7 @@ BORDER_STYLE="rounded"
 MODE="working-tree"
 CUSTOM_KEYS=0
 ENABLE_ROSLYN="auto"
+ENABLE_RUST="auto"
 RUN_TUI=1
 
 usage() {
@@ -25,10 +26,11 @@ usage() {
 Usage: scripts/demo-repo.sh [OPTIONS]
 
 Creates a fresh disposable local git repository populated with Flagged,
-Core Logic, and Mechanical changes across multiple languages (including C#
-changes triggering Roslyn semantic diagnostics, breaking API signature changes,
-unused symbols, and swallowed exceptions), then launches `diffvet review` with
-an isolated XDG_CONFIG_HOME.
+Core Logic, and Mechanical changes across multiple languages (including Rust
+changes triggering `diffvet-rust` breaking public APIs with cross-crate caller
+impact, Clippy panic/unsafe/lock hazards, and unused symbols, plus C# changes
+for `diffvet-roslyn`), then launches `diffvet review` with an isolated
+XDG_CONFIG_HOME.
 
 Options:
   --dir <path>            Target directory for the demo repo (default: /tmp/diffvet-demo)
@@ -38,7 +40,9 @@ Options:
   --border-style <style>  Pane border style: rounded | plain | double | thick (default: rounded)
   --custom-keys           Enable sample custom [keybindings] (ctrl+n/ctrl+p, f1 help, ctrl+q quit, space m)
   --roslyn                Require building and enabling the `diffvet-roslyn` C# deep analyzer sidecar
-  --no-roslyn             Disable the `diffvet-roslyn` deep analyzer sidecar (Tier 1 & Tier 2 only)
+  --no-roslyn             Disable the `diffvet-roslyn` deep analyzer sidecar
+  --rust                  Require building and enabling the `diffvet-rust` Rust deep analyzer sidecar
+  --no-rust               Disable the `diffvet-rust` deep analyzer sidecar
   --no-run                Generate the demo repo and print launch commands without starting the TUI
   -h, --help              Show this help message
 
@@ -46,7 +50,7 @@ Examples:
   scripts/demo-repo.sh
   scripts/demo-repo.sh --theme catppuccin --custom-keys
   scripts/demo-repo.sh --mode staged --line-numbers absolute
-  scripts/demo-repo.sh --no-roslyn --no-run
+  scripts/demo-repo.sh --rust --no-roslyn --no-run
   scripts/demo-repo.sh --no-run
 EOF
 }
@@ -83,6 +87,14 @@ while [[ $# -gt 0 ]]; do
       ;;
     --no-roslyn)
       ENABLE_ROSLYN="off"
+      shift
+      ;;
+    --rust)
+      ENABLE_RUST="on"
+      shift
+      ;;
+    --no-rust)
+      ENABLE_RUST="off"
       shift
       ;;
     --no-run)
@@ -207,6 +219,40 @@ EOF
   fi
 fi
 
+RUST_ACTIVE=0
+RUST_MANIFEST="${REPO_ROOT}/analyzers/diffvet-rust/Cargo.toml"
+RUST_BIN="${REPO_ROOT}/analyzers/diffvet-rust/target/debug/diffvet-rust"
+
+if [[ "${ENABLE_RUST}" != "off" ]] && [[ -f "${RUST_MANIFEST}" ]]; then
+  if command -v cargo >/dev/null 2>&1; then
+    echo "Building diffvet-rust sidecar..."
+    if ! cargo build -q --locked --manifest-path "${RUST_MANIFEST}"; then
+      if [[ "${ENABLE_RUST}" == "on" ]]; then
+        echo "Failed to build diffvet-rust sidecar (--rust was requested)" >&2
+        exit 1
+      fi
+      echo "Warning: diffvet-rust build failed; continuing without Rust sidecar" >&2
+    fi
+
+    if [[ -x "${RUST_BIN}" ]]; then
+      RUST_ACTIVE=1
+      cat >> "${XDG_DIR}/diffvet/config.toml" <<EOF
+
+[[analyzers]]
+name = "rust"
+command = ["${RUST_BIN}", "--stdio"]
+extensions = ["rs"]
+timeout_ms = 25000
+ignore = ["**/target/**"]
+options = { hunk_scoped = true, caller_impact = true, check_clippy = true }
+EOF
+    fi
+  elif [[ "${ENABLE_RUST}" == "on" ]]; then
+    echo "Error: --rust requested, but 'cargo' was not found on PATH" >&2
+    exit 1
+  fi
+fi
+
 git -C "${WORK_DIR}" init -q -b main
 git -C "${WORK_DIR}" config user.name "Demo Reviewer"
 git -C "${WORK_DIR}" config user.email "reviewer@example.com"
@@ -216,19 +262,101 @@ git -C "${WORK_DIR}" config core.autocrlf false
 cat > "${WORK_DIR}/.gitignore" <<'EOF'
 bin/
 obj/
+target/
 EOF
 
 mkdir -p \
   "${WORK_DIR}/src/Orders" \
   "${WORK_DIR}/src/Generated" \
+  "${WORK_DIR}/crates/demo-cli/src" \
   "${WORK_DIR}/tests"
 
 # --- Baseline commit ---
 cat > "${WORK_DIR}/Cargo.toml" <<'EOF'
+[workspace]
+resolver = "3"
+members = [".", "crates/demo-cli"]
+
 [package]
 name = "diffvet-demo"
 version = "0.1.0"
 edition = "2024"
+EOF
+
+cat > "${WORK_DIR}/src/lib.rs" <<'EOF'
+pub mod auth;
+pub mod billing;
+pub mod formatting;
+pub mod processor;
+EOF
+
+cat > "${WORK_DIR}/src/billing.rs" <<'EOF'
+//! Rust billing domain module for manual QA of `diffvet-rust` deep analysis.
+
+#[must_use]
+pub fn compute_tax(amount_cents: u64) -> u64 {
+    amount_cents / 12
+}
+
+pub struct Invoice {
+    pub id: u64,
+    pub amount_cents: i64,
+}
+
+pub enum BillingStatus {
+    Pending,
+    Paid(u64),
+}
+
+pub trait PaymentProcessor {
+    fn charge(&self, amount_cents: i64) -> bool;
+}
+
+pub fn calculate_invoice(id: u64, amount_cents: i64) -> Invoice {
+    Invoice { id, amount_cents }
+}
+
+pub fn untouched_legacy_unwrap(value: Option<i64>) -> i64 {
+    // Pre-existing untouched line: hunk-scoped `diffvet-rust` must keep this quiet.
+    value.unwrap()
+}
+EOF
+
+cat > "${WORK_DIR}/crates/demo-cli/Cargo.toml" <<'EOF'
+[package]
+name = "demo-cli"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+diffvet-demo = { path = "../.." }
+EOF
+
+cat > "${WORK_DIR}/crates/demo-cli/src/main.rs" <<'EOF'
+use diffvet_demo::billing::{BillingStatus, Invoice, PaymentProcessor, calculate_invoice};
+
+struct CliGateway;
+
+impl PaymentProcessor for CliGateway {
+    fn charge(&self, amount_cents: i64) -> bool {
+        amount_cents > 0
+    }
+}
+
+fn summarize(invoice: &Invoice, status: BillingStatus) -> i64 {
+    match status {
+        BillingStatus::Pending => invoice.amount_cents,
+        BillingStatus::Paid(tx) => invoice.amount_cents + i64::try_from(tx).unwrap_or(0),
+    }
+}
+
+fn main() {
+    let gateway = CliGateway;
+    let invoice = calculate_invoice(7, 2500);
+    if gateway.charge(invoice.amount_cents) {
+        let _ = summarize(&invoice, BillingStatus::Pending);
+    }
+}
 EOF
 
 cat > "${WORK_DIR}/src/auth.rs" <<'EOF'
@@ -493,6 +621,89 @@ pub fn refresh_session(user_id: u64) -> bool {
 }
 EOF
 
+# 1b. Flagged (Rust deep analyzer `diffvet-rust`): breaking public API drift with cross-crate
+#     callers in `crates/demo-cli`, newly introduced `unsafe`, production panic/unwrap/expect/
+#     indexing/drop_non_drop/let_underscore_must_use/await_holding_lock hazards, unused symbols,
+#     plus `#[cfg(test)]` code that stays quiet.
+cat > "${WORK_DIR}/src/billing.rs" <<'EOF'
+//! Rust billing domain module for manual QA of `diffvet-rust` deep analysis.
+
+#[must_use]
+pub fn compute_tax(amount_cents: u64) -> u64 {
+    amount_cents / 12
+}
+
+pub struct Invoice {
+    pub id: u64,
+    amount_cents: i64,
+}
+
+pub enum BillingStatus {
+    Pending,
+    Paid(u64),
+    Refunded,
+}
+
+pub trait PaymentProcessor {
+    fn charge(&self, amount_cents: i64) -> bool;
+    fn refund(&self, tx_id: u64) -> bool;
+}
+
+struct EmptyMarker {
+    _code: u8,
+}
+
+pub fn calculate_invoice(id: u64, amount_cents: u64, coupon: Option<&str>) -> Invoice {
+    let unused_audit_tag = "demo-audit";
+    let _ = compute_tax(amount_cents);
+    drop(EmptyMarker { _code: 1 });
+    let coupon_code = coupon.unwrap();
+    let first_byte = coupon_code.as_bytes()[0];
+    if first_byte == 0 {
+        panic!("invalid coupon byte");
+    }
+    let parsed_bonus = coupon.expect("coupon required for invoice bonus").len() as u64;
+    let raw_total = unsafe { amount_cents + parsed_bonus };
+    compute_tax(raw_total);
+    Invoice {
+        id,
+        amount_cents: i64::try_from(raw_total).unwrap_or(0),
+    }
+}
+
+pub async fn settle_with_lock(lock: &std::sync::Mutex<u64>) -> u64 {
+    if let Ok(guard) = lock.lock() {
+        async {}.await;
+        return *guard;
+    }
+    0
+}
+
+fn dead_reconciliation_helper() -> u64 {
+    42
+}
+
+pub fn untouched_legacy_unwrap(value: Option<i64>) -> i64 {
+    // Pre-existing untouched line: hunk-scoped `diffvet-rust` must keep this quiet.
+    value.unwrap()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cfg_test_hazards_stay_quiet() {
+        let items = [10_u64, 20];
+        let picked = Some(items[0]).unwrap();
+        let checked = Some(picked).expect("ok in test");
+        if checked == 0 {
+            panic!("unreachable in test");
+        }
+    }
+}
+EOF
+
 # 2. Flagged: swallowed catch + verbose debug logging in src/worker.ts
 cat > "${WORK_DIR}/src/worker.ts" <<'EOF'
 export interface Job {
@@ -711,6 +922,10 @@ EOF
 
 # 6. Mechanical: Cargo.toml version bump, formatting-only Rust edit, generated C# file
 cat > "${WORK_DIR}/Cargo.toml" <<'EOF'
+[workspace]
+resolver = "3"
+members = [".", "crates/demo-cli"]
+
 [package]
 name = "diffvet-demo"
 version = "0.2.0"
@@ -749,7 +964,7 @@ case "${MODE}" in
 esac
 
 echo "Demo repo created at: ${WORK_DIR}"
-echo "Isolated config:      ${XDG_DIR}/diffvet/config.toml (theme=${THEME_PRESET}, line_numbers=${LINE_NUMBERS}, custom_keys=${CUSTOM_KEYS}, roslyn=${ROSLYN_ACTIVE})"
+echo "Isolated config:      ${XDG_DIR}/diffvet/config.toml (theme=${THEME_PRESET}, line_numbers=${LINE_NUMBERS}, custom_keys=${CUSTOM_KEYS}, roslyn=${ROSLYN_ACTIVE}, rust=${RUST_ACTIVE})"
 echo "AST grouping demos:   src/pipeline.ts (wrapped re-indent collapse: e/Enter expand, R raw toggle)"
 echo "                      src/migrations.rs (orphan closing '}' grouped under [grouped +1]: a approves group)"
 
