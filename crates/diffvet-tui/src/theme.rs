@@ -8,7 +8,7 @@ use diffvet_core::{
     AnsiColor, ColorSpec, DiffLineKind, ReviewLane, RuleSeverity, ThemeConfig, ThemePreset,
     ThemeToken,
 };
-use diffvet_langs::HighlightKind;
+use diffvet_langs::{HighlightKind, SymbolKind};
 use ratatui::style::{Color, Modifier, Style};
 
 const TOKEN_COUNT: usize = 32;
@@ -457,6 +457,49 @@ impl ResolvedTheme {
         } else {
             style.add_modifier(Modifier::DIM)
         }
+    }
+
+    /// Returns the background color for the pinned sticky-symbol breadcrumb bar, preserving
+    /// terminal-native `ansi` legibility by omitting opaque backgrounds unless `selection_bg`
+    /// was explicitly overridden.
+    #[must_use]
+    pub fn breadcrumb_bar_bg(&self) -> Option<Color> {
+        if !self.should_apply_context_cursor_bg() {
+            return None;
+        }
+        let bg = self.color(ThemeToken::SelectionBg);
+        (bg != Color::Reset).then_some(bg)
+    }
+
+    /// Style for the sticky breadcrumb prefix (`↳`) and ` › ` separators.
+    #[must_use]
+    pub fn breadcrumb_separator_style(&self) -> Style {
+        let bar_bg = self.breadcrumb_bar_bg();
+        let fg = self.legible_fg(self.color(ThemeToken::TextMuted), bar_bg);
+        let mut style = Style::default().fg(fg);
+        if let Some(bg) = bar_bg {
+            style = style.bg(bg);
+        }
+        style
+    }
+
+    /// Style for a named symbol segment inside the sticky enclosing-symbol breadcrumb bar.
+    #[must_use]
+    pub fn breadcrumb_symbol_style(&self, kind: SymbolKind, is_innermost: bool) -> Style {
+        let bar_bg = self.breadcrumb_bar_bg();
+        let raw_fg = match kind {
+            SymbolKind::Type => self.color(ThemeToken::SyntaxType),
+            SymbolKind::Function => self.color(ThemeToken::SyntaxFunction),
+        };
+        let fg = self.legible_fg(raw_fg, bar_bg);
+        let mut style = Style::default().fg(fg);
+        if let Some(bg) = bar_bg {
+            style = style.bg(bg);
+        }
+        if is_innermost {
+            style = style.add_modifier(Modifier::BOLD);
+        }
+        style
     }
 
     fn legible_fg(&self, fg: Color, row_bg: Option<Color>) -> Color {
@@ -954,6 +997,38 @@ border_focused = "208"
             ));
             assert!(indent_dim.add_modifier.contains(Modifier::DIM));
             assert_ne!(indent_dim.bg, Some(add_emph));
+        }
+    }
+
+    #[test]
+    fn breadcrumb_styles_stay_legible_across_all_presets() {
+        use diffvet_langs::SymbolKind;
+        use ratatui::style::Modifier;
+
+        let ansi = ResolvedTheme::from_preset(ThemePreset::Ansi);
+        assert_eq!(ansi.breadcrumb_bar_bg(), None);
+        let ansi_fn = ansi.breadcrumb_symbol_style(SymbolKind::Function, true);
+        assert_eq!(ansi_fn.bg, None);
+        assert!(ansi_fn.add_modifier.contains(Modifier::BOLD));
+
+        for preset in [
+            ThemePreset::Dark,
+            ThemePreset::Light,
+            ThemePreset::Catppuccin,
+            ThemePreset::TokyoNight,
+        ] {
+            let theme = ResolvedTheme::from_preset(preset);
+            let bg = theme
+                .breadcrumb_bar_bg()
+                .expect("truecolor preset should set breadcrumb bar bg");
+            for kind in [SymbolKind::Type, SymbolKind::Function] {
+                let style = theme.breadcrumb_symbol_style(kind, true);
+                assert_eq!(style.bg, Some(bg));
+                assert_ne!(style.fg, Some(bg));
+            }
+            let sep = theme.breadcrumb_separator_style();
+            assert_eq!(sep.bg, Some(bg));
+            assert_ne!(sep.fg, Some(bg));
         }
     }
 }

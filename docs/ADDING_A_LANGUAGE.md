@@ -81,7 +81,9 @@ crates/diffvet-langs/
    tree-sitter-ruby = "0.23"
    ```
 
-2. Add the feature flag and optional dependency in [`crates/diffvet-langs/Cargo.toml`](../crates/diffvet-langs/Cargo.toml) (add it to `default`, or to an existing bundle such as `lang-data` or `lang-infra` when appropriate):
+2. Add the feature flag and optional dependency in [`crates/diffvet-langs/Cargo.toml`](../crates/diffvet-langs/Cargo.toml) (add it to `default`, or to an existing convenience bundle such as `lang-data`, `lang-infra`, or `lang-extra` when appropriate).
+
+   > **Feature bundles & binary-size ergonomics:** `diffvet-langs` groups optional grammar packs into three named bundles enabled in `default` (and `--all-features`): `lang-data` (JSON, YAML, TOML, SQL, HTML, CSS), `lang-infra` (HCL, Bash), and `lang-extra` (Wave 2 polyglot packs: F#, Scala, Elixir, Dart, Zig, Lua). Every individual `lang-<id>` feature remains independently selectable so downstream embedders or source builds can trim binary size with `--no-default-features --features lang-rust,lang-typescript` (or omit `lang-extra` when those ecosystems are unneeded):
 
    ```toml
    [features]
@@ -99,6 +101,15 @@ crates/diffvet-langs/
        "lang-swift",
        "lang-data",
        "lang-infra",
+       "lang-extra",
+   ]
+   lang-extra = [
+       "lang-fsharp",
+       "lang-scala",
+       "lang-elixir",
+       "lang-dart",
+       "lang-zig",
+       "lang-lua",
    ]
    lang-ruby = ["dep:tree-sitter-ruby"]
 

@@ -435,7 +435,7 @@ fn enter_ast_node<'tree, 'a>(
         return;
     }
 
-    let entered_import = is_plain_import_node(node, ctx.semantics);
+    let entered_import = is_plain_import_node(node, ctx.source, ctx.semantics);
     if entered_import {
         *import_depth = import_depth.saturating_add(1);
     }
@@ -497,13 +497,13 @@ fn try_emit_atomic_node<'a>(
     }
 
     if ctx.semantics.normalize_string_quotes {
-        if let Some(normalized) = try_normalize_string_node(node, ctx.source) {
+        if let Some((canonical_kind, normalized)) = try_normalize_string_node(node, ctx.source) {
             let span = TextSpan::from_node_in_source(node, ctx.source);
             tokens.push(CanonicalToken {
                 start_line: span.start_line,
                 end_line: span.end_line,
                 ancestor_hash,
-                kind: node.kind(),
+                kind: canonical_kind,
                 text: normalized,
                 is_import,
                 is_comment: false,
@@ -831,11 +831,20 @@ fn has_preceding_named_sibling(node: Node<'_>) -> bool {
 ///
 /// Returns `None` for interpolated strings, template strings, raw/prefixed strings, triple-quoted
 /// strings, or any node whose quote style carries semantic meaning.
-fn try_normalize_string_node<'a>(node: Node<'_>, source: &'a str) -> Option<Cow<'a, str>> {
+fn try_normalize_string_node<'a>(
+    node: Node<'_>,
+    source: &'a str,
+) -> Option<(&'static str, Cow<'a, str>)> {
     let kind = node.kind();
-    let html_verbatim = match kind {
-        "string" | "string_value" => false,
-        "quoted_attribute_value" => true,
+    let (canonical_kind, html_verbatim) = match kind {
+        "string" | "string_value" => (kind, false),
+        // Dart splits adjacent strings into per-segment nodes under `string_literal`; only
+        // normalize plain single/double quoted segments so adjacent, raw, and multiline strings
+        // retain exact semantics and direct `template_substitution` children are always inspected.
+        "string_literal_single_quotes" | "string_literal_double_quotes" => {
+            ("string_literal_quoted", false)
+        }
+        "quoted_attribute_value" => (kind, true),
         _ => return None,
     };
 
@@ -873,10 +882,10 @@ fn try_normalize_string_node<'a>(node: Node<'_>, source: &'a str) -> Option<Cow<
 
     let inner = &raw[1..raw.len() - 1];
     if html_verbatim {
-        return Some(Cow::Borrowed(inner));
+        return Some((canonical_kind, Cow::Borrowed(inner)));
     }
 
-    Some(canonicalize_c_style_string_inner(inner))
+    Some((canonical_kind, canonicalize_c_style_string_inner(inner)))
 }
 
 /// Canonicalizes quote-specific escapes (`\'` -> `'`, `\"` -> `"`) inside a plain single- or
@@ -1303,6 +1312,12 @@ fn is_whitespace_significant_literal(kind: &str) -> bool {
             | "ansi_c_string"
             | "heredoc_body"
             | "literal"
+            | "triple_quoted_string"
+            | "verbatim_string"
+            | "format_string"
+            | "format_triple_quoted_string"
+            | "multiline_string"
+            | "charlist"
     )
 }
 
@@ -1339,13 +1354,15 @@ fn push_gap_step(
     });
 }
 
-fn is_plain_import_node(node: Node<'_>, semantics: LanguageSemantics) -> bool {
-    if !semantics.import_node_kinds.contains(&node.kind()) {
+fn is_plain_import_node(node: Node<'_>, source: &str, semantics: LanguageSemantics) -> bool {
+    let matches_kind = semantics.import_node_kinds.contains(&node.kind())
+        || is_idiomatic_import_binding(node, source);
+    if !matches_kind {
         return false;
     }
 
-    // Re-exports (e.g., Rust `pub use ...` or JS/TS `export ...`) are part of the module's
-    // API surface, not private import churn.
+    // Re-exports (e.g., Rust `pub use ...`, Zig `pub const ... = @import(...)`, or JS/TS `export ...`)
+    // are part of the module's API surface, not private import churn.
     if node
         .parent()
         .is_some_and(|parent| parent.kind() == "export_statement")
@@ -1362,18 +1379,19 @@ fn is_plain_import_node(node: Node<'_>, semantics: LanguageSemantics) -> bool {
         if parent.parent().is_none() {
             break;
         }
-        if !is_module_scope_container(parent.kind()) {
+        if !is_module_scope_container(parent, source) {
             return false;
         }
         ancestor = parent.parent();
     }
 
     let mut cursor = node.walk();
-    for child in node.named_children(&mut cursor) {
+    for child in node.children(&mut cursor) {
         if matches!(
             child.kind(),
-            "visibility_modifier" | "accessibility_modifier"
-        ) {
+            "visibility_modifier" | "accessibility_modifier" | "access_modifier"
+        ) || (!child.is_named() && child.kind() == "pub")
+        {
             return false;
         }
     }
@@ -1381,18 +1399,94 @@ fn is_plain_import_node(node: Node<'_>, semantics: LanguageSemantics) -> bool {
     true
 }
 
-fn is_module_scope_container(kind: &str) -> bool {
-    matches!(
-        kind,
+/// Recognizes non-keyword import declarations in languages where imports reuse call or binding
+/// grammar rules:
+/// - Elixir `alias` / `import` / `require` (excluding `use`, which invokes compile-time macros)
+/// - Zig private `const x = @import("...")`
+/// - Lua top-level `local x = require("...")`
+fn is_idiomatic_import_binding(node: Node<'_>, source: &str) -> bool {
+    match node.kind() {
+        // Elixir: `alias Foo.Bar`, `import Enum`, `require Logger`
+        "call" => node
+            .child_by_field_name("target")
+            .filter(|t| t.kind() == "identifier")
+            .and_then(|t| source.get(t.start_byte()..t.end_byte()))
+            .is_some_and(|kw| matches!(kw.trim(), "alias" | "import" | "require")),
+        "variable_declaration" => {
+            // Zig: `const std = @import("std");` (must be private — `pub` checked by caller)
+            let mut cursor = node.walk();
+            for child in node.named_children(&mut cursor) {
+                if child.kind() == "builtin_function" {
+                    let mut bcur = child.walk();
+                    if child.named_children(&mut bcur).any(|bc| {
+                        bc.kind() == "builtin_identifier"
+                            && source
+                                .get(bc.start_byte()..bc.end_byte())
+                                .is_some_and(|t| t.trim() == "@import")
+                    }) {
+                        return true;
+                    }
+                }
+                // Lua: `local mod = require("mod")`
+                if child.kind() == "assignment_statement" {
+                    if let Some(expr_list) = child
+                        .named_children(&mut child.walk())
+                        .find(|c| c.kind() == "expression_list")
+                    {
+                        let mut ecur = expr_list.walk();
+                        let exprs: Vec<Node<'_>> = expr_list.named_children(&mut ecur).collect();
+                        if exprs.len() == 1
+                            && exprs[0].kind() == "function_call"
+                            && exprs[0]
+                                .child_by_field_name("name")
+                                .and_then(|n| source.get(n.start_byte()..n.end_byte()))
+                                .is_some_and(|t| t.trim() == "require")
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn is_module_scope_container(node: Node<'_>, source: &str) -> bool {
+    match node.kind() {
         "source_file"
-            | "program"
-            | "module"
-            | "compilation_unit"
-            | "namespace_declaration"
-            | "file_scoped_namespace_declaration"
-            | "mod_item"
-            | "declaration_list"
-    )
+        | "program"
+        | "module"
+        | "compilation_unit"
+        | "namespace_declaration"
+        | "file_scoped_namespace_declaration"
+        | "mod_item"
+        | "declaration_list"
+        | "file"
+        | "named_module"
+        | "namespace"
+        | "module_defn"
+        | "package_clause"
+        | "template_body"
+        | "import_or_export"
+        | "chunk" => true,
+        // Elixir `defmodule Foo do ... end` wraps module-body statements in `do_block` inside `call`.
+        "do_block" => node
+            .parent()
+            .is_some_and(|parent| is_elixir_module_call(parent, source)),
+        "call" => is_elixir_module_call(node, source),
+        _ => false,
+    }
+}
+
+fn is_elixir_module_call(node: Node<'_>, source: &str) -> bool {
+    node.kind() == "call"
+        && node
+            .child_by_field_name("target")
+            .filter(|t| t.kind() == "identifier")
+            .and_then(|t| source.get(t.start_byte()..t.end_byte()))
+            .is_some_and(|kw| matches!(kw.trim(), "defmodule" | "defprotocol" | "defimpl"))
 }
 
 fn is_optional_trailing_comma(node: Node<'_>) -> bool {
@@ -1439,7 +1533,11 @@ fn is_comment_node(node: Node<'_>) -> bool {
         "comment"
             | "line_comment"
             | "block_comment"
+            | "multiline_comment"
             | "doc_comment"
+            | "xml_doc"
+            | "documentation_comment"
+            | "documentation_block_comment"
             | "marginalia"
             | "js_comment"
             | "html_comment"

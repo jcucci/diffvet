@@ -2192,3 +2192,454 @@ fn wave1_swift_all_five_tier2_rules() {
         "class BillingTests {\n    func testChecks() {\n        XCTAssertEqual(1, 1)\n    }\n}\n",
     );
 }
+
+// ===========================================================================
+// Wave 2 Languages: All 5 Tier 2 AST rules across F#, Scala, Elixir, Dart, Zig, Lua
+// ===========================================================================
+
+#[test]
+fn wave2_fsharp_all_five_tier2_rules() {
+    let before = r"module Billing
+
+let private helper x =
+    x + 1
+
+let calcOrder price tier =
+    let discount = if tier > 2 then price / 5 else price / 10
+    let capped = if discount > 50 then 50 else discount
+    let net = price - capped
+    let clamped = if net < 0 then 0 else net
+    let fee = clamped / 20
+    clamped + fee + 1
+";
+    let after = r"module Billing
+
+let helper x =
+    x + 1
+
+let calcOrder price tier =
+    let discount = if tier > 2 then price / 5 else price / 10
+    let capped = if discount > 50 then 50 else discount
+    let net = price - capped
+    let clamped = if net < 0 then 0 else net
+    let fee = clamped / 20
+    clamped + fee + 1
+
+let calcInvoice amount level =
+    let off = if level > 2 then amount / 5 else amount / 10
+    let limit = if off > 50 then 50 else off
+    let total = amount - limit
+    let floor = if total < 0 then 0 else total
+    let tax = floor / 20
+    floor + tax + 1
+
+let swallowed x =
+    try
+        x + 1
+    with
+    | :? System.Exception -> 0
+
+let narrowHandled x =
+    try
+        x + 1
+    with
+    | :? System.InvalidOperationException -> 0
+
+let nested a b c d e =
+    if a then
+        if b then
+            if c then
+                if d then
+                    if e then 1 else 0
+                else 0
+            else 0
+        else 0
+    else 0
+";
+    assert_all_five_tier2_rules(
+        "fsharp",
+        "src/Billing.fs",
+        before,
+        after,
+        "tests/BillingTests.fs",
+        "module BillingTests\n\n[<Fact>]\nlet checks () =\n    Assert.Equal(1, 1)\n    Assert.True(true)\n",
+        "module BillingTests\n\n[<Fact>]\nlet checks () =\n    Assert.Equal(1, 1)\n",
+    );
+}
+
+#[test]
+fn wave2_scala_all_five_tier2_rules() {
+    let before = r"class Billing {
+  private def helper(x: Int): Int = {
+    x + 1
+  }
+
+  def calcOrder(price: Int, tier: Int): Int = {
+    val discount = if (tier > 2) price / 5 else price / 10
+    val capped = if (discount > 50) 50 else discount
+    val net = price - capped
+    val clamped = if (net < 0) 0 else net
+    val fee = clamped / 20
+    clamped + fee + 1
+  }
+}
+";
+    let after = r"class Billing {
+  def helper(x: Int): Int = {
+    x + 1
+  }
+
+  def calcOrder(price: Int, tier: Int): Int = {
+    val discount = if (tier > 2) price / 5 else price / 10
+    val capped = if (discount > 50) 50 else discount
+    val net = price - capped
+    val clamped = if (net < 0) 0 else net
+    val fee = clamped / 20
+    clamped + fee + 1
+  }
+
+  def calcInvoice(amount: Int, level: Int): Int = {
+    val off = if (level > 2) amount / 5 else amount / 10
+    val limit = if (off > 50) 50 else off
+    val total = amount - limit
+    val floor = if (total < 0) 0 else total
+    val tax = floor / 20
+    floor + tax + 1
+  }
+
+  def swallowed(x: Int): Int = {
+    try { x + 1 } catch { case _: Exception => 0 }
+  }
+
+  def narrowHandled(x: Int): Int = {
+    try { x + 1 } catch { case _: IllegalArgumentException => 0 }
+  }
+
+  def nested(a: Boolean, b: Boolean, c: Boolean, d: Boolean, e: Boolean): Int = {
+    if (a) { if (b) { if (c) { if (d) { if (e) { 1 } else 0 } else 0 } else 0 } else 0 } else 0
+  }
+}
+";
+    assert_all_five_tier2_rules(
+        "scala",
+        "src/Billing.scala",
+        before,
+        after,
+        "tests/BillingSpec.scala",
+        "class BillingSpec {\n  test(\"checks\") {\n    assertEquals(1, 1)\n    assert(true)\n  }\n}\n",
+        "class BillingSpec {\n  test(\"checks\") {\n    assertEquals(1, 1)\n  }\n}\n",
+    );
+}
+
+#[test]
+fn wave2_elixir_all_five_tier2_rules() {
+    let before = r"defmodule Billing do
+  defp helper(x) do
+    x + 1
+  end
+
+  def calc_order(price, tier) do
+    discount = if tier > 2, do: div(price, 5), else: div(price, 10)
+    capped = if discount > 50, do: 50, else: discount
+    net = price - capped
+    clamped = if net < 0, do: 0, else: net
+    fee = div(clamped, 20)
+    clamped + fee + 1
+  end
+end
+";
+    let after = r"defmodule Billing do
+  def helper(x) do
+    x + 1
+  end
+
+  def calc_order(price, tier) do
+    discount = if tier > 2, do: div(price, 5), else: div(price, 10)
+    capped = if discount > 50, do: 50, else: discount
+    net = price - capped
+    clamped = if net < 0, do: 0, else: net
+    fee = div(clamped, 20)
+    clamped + fee + 1
+  end
+
+  def calc_invoice(amount, level) do
+    off = if level > 2, do: div(amount, 5), else: div(amount, 10)
+    limit = if off > 50, do: 50, else: off
+    total = amount - limit
+    floor = if total < 0, do: 0, else: total
+    tax = div(floor, 20)
+    floor + tax + 1
+  end
+
+  def swallowed(x) do
+    try do
+      x + 1
+    rescue
+      _ -> 0
+    end
+  end
+
+  def narrow_handled(x) do
+    try do
+      x + 1
+    rescue
+      ArgumentError -> 0
+    end
+  end
+
+  def nested(a, b, c, d, e) do
+    if a do
+      if b do
+        if c do
+          if d do
+            if e do
+              1
+            end
+          end
+        end
+      end
+    end
+  end
+end
+";
+    assert_all_five_tier2_rules(
+        "elixir",
+        "lib/billing.ex",
+        before,
+        after,
+        "test/billing_test.exs",
+        "defmodule BillingTest do\n  test \"checks\" do\n    assert 1 == 1\n    assert true\n  end\nend\n",
+        "defmodule BillingTest do\n  test \"checks\" do\n    assert 1 == 1\n  end\nend\n",
+    );
+}
+
+#[test]
+fn wave2_dart_all_five_tier2_rules() {
+    let before = r"class Billing {
+  int _helper(int x) {
+    return x + 1;
+  }
+
+  int calcOrder(int price, int tier) {
+    final discount = tier > 2 ? price ~/ 5 : price ~/ 10;
+    final capped = discount > 50 ? 50 : discount;
+    var net = price - capped;
+    if (net < 0) {
+      net = 0;
+    }
+    return net + 1;
+  }
+}
+";
+    let after = r"class Billing {
+  int helper(int x) {
+    return x + 1;
+  }
+
+  int calcOrder(int price, int tier) {
+    final discount = tier > 2 ? price ~/ 5 : price ~/ 10;
+    final capped = discount > 50 ? 50 : discount;
+    var net = price - capped;
+    if (net < 0) {
+      net = 0;
+    }
+    return net + 1;
+  }
+
+  int calcInvoice(int amount, int level) {
+    final off = level > 2 ? amount ~/ 5 : amount ~/ 10;
+    final limit = off > 50 ? 50 : off;
+    var total = amount - limit;
+    if (total < 0) {
+      total = 0;
+    }
+    return total + 1;
+  }
+
+  int swallowed(int x) {
+    try { return x + 1; } catch (e) { return 0; }
+  }
+
+  int narrowHandled(int x) {
+    try { return x + 1; } on FormatException catch (e) { return 0; }
+  }
+
+  int nested(bool a, bool b, bool c, bool d, bool e) {
+    if (a) { if (b) { if (c) { if (d) { if (e) { return 1; } } } } }
+    return 0;
+  }
+}
+";
+    assert_all_five_tier2_rules(
+        "dart",
+        "lib/billing.dart",
+        before,
+        after,
+        "test/billing_test.dart",
+        "void main() {\n  test('checks', () {\n    expect(1, 1);\n    expect(true, isTrue);\n  });\n}\n",
+        "void main() {\n  test('checks', () {\n    expect(1, 1);\n  });\n}\n",
+    );
+}
+
+#[test]
+fn wave2_zig_all_five_tier2_rules() {
+    let before = r#"const std = @import("std");
+
+fn helper(x: i32) i32 {
+    return x + 1;
+}
+
+pub fn calcOrder(price: i32, tier: i32) i32 {
+    const discount: i32 = if (tier > 2) @divTrunc(price, 5) else @divTrunc(price, 10);
+    const capped: i32 = if (discount > 50) 50 else discount;
+    var net: i32 = price - capped;
+    if (net < 0) {
+        net = 0;
+    }
+    return net + 1;
+}
+"#;
+    let after = r#"const std = @import("std");
+
+pub fn helper(x: i32) i32 {
+    return x + 1;
+}
+
+pub fn calcOrder(price: i32, tier: i32) i32 {
+    const discount: i32 = if (tier > 2) @divTrunc(price, 5) else @divTrunc(price, 10);
+    const capped: i32 = if (discount > 50) 50 else discount;
+    var net: i32 = price - capped;
+    if (net < 0) {
+        net = 0;
+    }
+    return net + 1;
+}
+
+pub fn calcInvoice(amount: i32, level: i32) i32 {
+    const off: i32 = if (level > 2) @divTrunc(amount, 5) else @divTrunc(amount, 10);
+    const limit: i32 = if (off > 50) 50 else off;
+    var total: i32 = amount - limit;
+    if (total < 0) {
+        total = 0;
+    }
+    return total + 1;
+}
+
+pub fn swallowed(x: i32) i32 {
+    const v = parse(x) catch 0;
+    return v;
+}
+
+pub fn propagated(x: i32) !i32 {
+    const v = parse(x) catch |err| return err;
+    return v;
+}
+
+pub fn nested(a: bool, b: bool, c: bool, d: bool, e: bool) i32 {
+    if (a) { if (b) { if (c) { if (d) { if (e) { return 1; } } } } }
+    return 0;
+}
+"#;
+    let test_before = r#"const std = @import("std");
+test "checks" {
+    try std.testing.expectEqual(@as(i32, 1), 1);
+    try std.testing.expect(true);
+}
+"#;
+    let test_after = r#"const std = @import("std");
+test "checks" {
+    try std.testing.expectEqual(@as(i32, 1), 1);
+}
+"#;
+    assert_all_five_tier2_rules(
+        "zig",
+        "src/billing.zig",
+        before,
+        after,
+        "tests/billing_test.zig",
+        test_before,
+        test_after,
+    );
+}
+
+#[test]
+fn wave2_lua_all_five_tier2_rules() {
+    let before = r"local function helper(x)
+  return x + 1
+end
+
+function calc_order(price, tier)
+  local discount = tier > 2 and (price / 5) or (price / 10)
+  local capped = discount > 50 and 50 or discount
+  local net = price - capped
+  if net < 0 then
+    net = 0
+  end
+  return net + 1
+end
+";
+    let after = r"function helper(x)
+  return x + 1
+end
+
+function calc_order(price, tier)
+  local discount = tier > 2 and (price / 5) or (price / 10)
+  local capped = discount > 50 and 50 or discount
+  local net = price - capped
+  if net < 0 then
+    net = 0
+  end
+  return net + 1
+end
+
+function calc_invoice(amount, level)
+  local off = level > 2 and (amount / 5) or (amount / 10)
+  local limit = off > 50 and 50 or off
+  local total = amount - limit
+  if total < 0 then
+    total = 0
+  end
+  return total + 1
+end
+
+function swallowed(x)
+  local ok, val = pcall(helper, x)
+  if not ok then
+    return 0
+  end
+  return val
+end
+
+function propagated(x)
+  local ok, val = pcall(helper, x)
+  if not ok then
+    error(val)
+  end
+  return val
+end
+
+function nested(a, b, c, d, e)
+  if a then
+    if b then
+      if c then
+        if d then
+          if e then
+            return 1
+          end
+        end
+      end
+    end
+  end
+  return 0
+end
+";
+    assert_all_five_tier2_rules(
+        "lua",
+        "lua/billing.lua",
+        before,
+        after,
+        "spec/billing_spec.lua",
+        "it(\"checks\", function()\n  assert.are.equal(1, 1)\n  assert(true)\nend)\n",
+        "it(\"checks\", function()\n  assert.are.equal(1, 1)\nend)\n",
+    );
+}
