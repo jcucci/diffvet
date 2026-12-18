@@ -18,13 +18,15 @@ use crate::config::{
 
 use super::AnalyzerDiagnosticKind;
 use super::protocol::{
-    AnalyzeRequest, DEEP_ANALYZER_PROTOCOL_VERSION, SidecarHello, SidecarMessage,
+    AnalyzeRequest, DEEP_ANALYZER_PROTOCOL_V2, DEEP_ANALYZER_PROTOCOL_VERSION, SidecarHello,
+    SidecarMessage, is_supported_protocol_version,
 };
 use super::runner::{
     MAX_SIDECAR_LINE_BYTES, MAX_SIDECAR_LINES, StdoutEvent, compute_deadline, kill_and_reap,
     read_bounded_stderr, read_stdout_lines, spawn_stdin_writer, summarize_stderr,
     wait_for_exit_until,
 };
+use super::session::{IpcConnection, connect_existing_session, resolve_session_endpoint};
 
 /// Health check outcome for a single configured `[[analyzers]]` entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
@@ -275,6 +277,18 @@ pub fn doctor_single_analyzer(analyzer: &AnalyzerConfig, repo_root: &Path) -> An
         return check;
     }
 
+    if analyzer.session.is_warm() {
+        let endpoint = resolve_session_endpoint(analyzer, repo_root);
+        if let Ok(connection) = connect_existing_session(&endpoint) {
+            run_warm_synthetic_handshake(analyzer, connection, repo_root, &mut check);
+            return check;
+        }
+        check.notes.push(format!(
+            "Configured for warm session mode (idle_ttl_secs = {}); no active warm daemon was running, so doctor verified the one-shot stdio handshake.",
+            analyzer.idle_ttl_secs
+        ));
+    }
+
     run_synthetic_handshake(analyzer, program, repo_root, &mut check);
     check
 }
@@ -392,6 +406,172 @@ struct HandshakeStreamState {
     timed_out: bool,
     malformed_error: Option<String>,
     notes: Vec<String>,
+}
+
+fn run_warm_synthetic_handshake(
+    analyzer: &AnalyzerConfig,
+    mut connection: IpcConnection,
+    repo_root: &Path,
+    check: &mut AnalyzerDoctorCheck,
+) {
+    let request = AnalyzeRequest {
+        protocol_version: DEEP_ANALYZER_PROTOCOL_V2,
+        analyzer: analyzer.name.clone(),
+        repo_root: repo_root.to_string_lossy().into_owned(),
+        source_label: "doctor".to_owned(),
+        options: analyzer.options.clone(),
+        files: Vec::new(),
+    };
+
+    let request_json = match serde_json::to_string(&request) {
+        Ok(mut json) => {
+            json.push('\n');
+            json
+        }
+        Err(err) => {
+            fail_warm_handshake(
+                check,
+                None,
+                DoctorCheckStatus::SpawnFailed,
+                AnalyzerDiagnosticKind::SpawnFailed,
+                format!("Failed to serialize synthetic v2 handshake request: {err}"),
+            );
+            return;
+        }
+    };
+
+    let started = Instant::now();
+    let deadline = compute_deadline(started, analyzer.timeout());
+    check.executed = true;
+
+    let write_timeout = deadline.checked_duration_since(Instant::now());
+    if let Err(err) = connection.write_request_line(&request_json, write_timeout) {
+        fail_warm_handshake(
+            check,
+            Some(started),
+            DoctorCheckStatus::SpawnFailed,
+            AnalyzerDiagnosticKind::SpawnFailed,
+            format!("Failed writing synthetic v2 handshake to warm session: {err}"),
+        );
+        return;
+    }
+
+    let read_timeout = deadline.checked_duration_since(Instant::now());
+    let (reader, cancel) = match connection.into_reader_and_cancel(read_timeout) {
+        Ok(handles) => handles,
+        Err(err) => {
+            fail_warm_handshake(
+                check,
+                Some(started),
+                DoctorCheckStatus::SpawnFailed,
+                AnalyzerDiagnosticKind::SpawnFailed,
+                format!("Failed preparing warm IPC stream for handshake: {err}"),
+            );
+            return;
+        }
+    };
+
+    let (tx, rx) = mpsc::channel::<StdoutEvent>();
+    let reader_handle = thread::spawn(move || read_stdout_lines(reader, &tx));
+
+    let stream = collect_handshake_stream(&rx, deadline);
+    drop(rx);
+    cancel.cancel();
+    if !stream.timed_out || super::session::IpcCancelHandle::can_cancel_blocking_read() {
+        let _ = reader_handle.join();
+    }
+
+    evaluate_warm_handshake(analyzer, started, stream, check);
+}
+
+fn evaluate_warm_handshake(
+    analyzer: &AnalyzerConfig,
+    started: Instant,
+    stream: HandshakeStreamState,
+    check: &mut AnalyzerDoctorCheck,
+) {
+    if let Some(hello) = &stream.hello {
+        check.protocol_version = Some(hello.protocol_version);
+        check.sidecar_name.clone_from(&hello.analyzer);
+        check.sidecar_version.clone_from(&hello.version);
+    }
+    check.notes.extend(stream.notes);
+    check.latency_ms = Some(elapsed_ms(started));
+
+    if stream.incompatible_protocol {
+        let reported = check.protocol_version.unwrap_or(0);
+        fail_warm_handshake(
+            check,
+            None,
+            DoctorCheckStatus::IncompatibleProtocol,
+            AnalyzerDiagnosticKind::IncompatibleProtocol,
+            format!(
+                "Warm sidecar reported unsupported protocol_version {reported} (expected {DEEP_ANALYZER_PROTOCOL_VERSION} or {DEEP_ANALYZER_PROTOCOL_V2})."
+            ),
+        );
+        return;
+    }
+
+    if stream.timed_out {
+        fail_warm_handshake(
+            check,
+            None,
+            DoctorCheckStatus::Timeout,
+            AnalyzerDiagnosticKind::Timeout,
+            format!(
+                "Warm sidecar timed out after {}ms during synthetic v{DEEP_ANALYZER_PROTOCOL_V2} handshake.",
+                analyzer.timeout_ms
+            ),
+        );
+        return;
+    }
+
+    if let Some(malformed) = stream.malformed_error {
+        fail_warm_handshake(
+            check,
+            None,
+            DoctorCheckStatus::MalformedOutput,
+            AnalyzerDiagnosticKind::MalformedOutput,
+            format!("Warm sidecar emitted malformed NDJSON during handshake ({malformed})."),
+        );
+        return;
+    }
+
+    if stream.hello.is_none() && !stream.done_received {
+        fail_warm_handshake(
+            check,
+            None,
+            DoctorCheckStatus::MalformedOutput,
+            AnalyzerDiagnosticKind::MalformedOutput,
+            "Warm sidecar closed IPC connection without emitting `hello` or `done`.".to_owned(),
+        );
+        return;
+    }
+
+    check
+        .notes
+        .push("Verified against active warm session (v2 IPC).".to_owned());
+    check.status = DoctorCheckStatus::Healthy;
+    check.message = format_healthy_message(
+        check.protocol_version,
+        check.sidecar_name.as_deref(),
+        check.sidecar_version.as_deref(),
+    );
+}
+
+fn fail_warm_handshake(
+    check: &mut AnalyzerDoctorCheck,
+    started: Option<Instant>,
+    status: DoctorCheckStatus,
+    kind: AnalyzerDiagnosticKind,
+    message: String,
+) {
+    if let Some(t) = started {
+        check.latency_ms = Some(elapsed_ms(t));
+    }
+    check.status = status;
+    check.diagnostic_kind = Some(kind);
+    check.message = message;
 }
 
 fn run_synthetic_handshake(
@@ -576,7 +756,7 @@ fn collect_handshake_stream(
 
                 match message {
                     SidecarMessage::Hello(hello) => {
-                        let mismatched = hello.protocol_version != DEEP_ANALYZER_PROTOCOL_VERSION;
+                        let mismatched = !is_supported_protocol_version(hello.protocol_version);
                         state.hello = Some(hello);
                         if mismatched {
                             state.incompatible_protocol = true;
@@ -631,7 +811,7 @@ fn finalize_handshake_check(
         check.status = DoctorCheckStatus::IncompatibleProtocol;
         check.diagnostic_kind = Some(AnalyzerDiagnosticKind::IncompatibleProtocol);
         check.message = format!(
-            "Sidecar reported unsupported protocol_version {reported} (expected {DEEP_ANALYZER_PROTOCOL_VERSION})."
+            "Sidecar reported unsupported protocol_version {reported} (expected {DEEP_ANALYZER_PROTOCOL_VERSION} or {DEEP_ANALYZER_PROTOCOL_V2})."
         );
         check.remediation = Some(format!(
             "Upgrade or downgrade the `{}` sidecar to a release implementing Deep Analyzer Protocol v{DEEP_ANALYZER_PROTOCOL_VERSION}, or upgrade `diffvet`.",

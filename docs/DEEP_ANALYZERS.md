@@ -1,4 +1,4 @@
-# Deep Analyzer Sidecar Protocol (`v1`)
+# Deep Analyzer Sidecar Protocol (`v1` & `v2` Warm Sessions)
 
 `diffvet` keeps its core Tier 1 (diff heuristics) and Tier 2 (Tree-sitter AST diff) analysis **in-process, zero-config, offline, and fast (< 250ms)**. When you want compiler-grade semantic intelligence—such as full type resolution, nullability diagnostics, cross-project caller impact, or breaking public API checks—you can opt into out-of-process **Deep Analyzer sidecars**.
 
@@ -11,15 +11,17 @@ When no `[[analyzers]]` are configured (or when no enabled analyzer matches any 
 1. [Quickstart: Presets & Analyzer CLI (`init`, `list`, `doctor`)](#quickstart-presets--analyzer-cli-init-list-doctor)
 2. [Configuration (`[[analyzers]]`)](#configuration-analyzers)
 3. [Rule Severity Overrides & Path Ignores](#rule-severity-overrides--path-ignores)
-4. [Protocol Specification (`v1`, JSON over stdio)](#protocol-specification-v1-json-over-stdio)
-   - [Request (`stdin`)](#request-stdin)
-   - [Response Stream (`stdout`, NDJSON)](#response-stream-stdout-ndjson)
+4. [Protocol Specification (`v1` stdio & `v2` Warm IPC)](#protocol-specification-v1-stdio--v2-warm-ipc)
+   - [Request (`stdin` / IPC)](#request-stdin--ipc)
+   - [Response Stream (`stdout` / IPC, NDJSON)](#response-stream-stdout--ipc-ndjson)
+   - [Protocol `v2` Warm Persistent Session Mode](#protocol-v2-warm-persistent-session-mode)
    - [Path & Hunk Anchoring Rules](#path--hunk-anchoring-rules)
    - [Timeouts & Graceful Degradation](#timeouts--graceful-degradation)
-5. [First-Party `.NET` Sidecar: `diffvet-roslyn`](#first-party-net-sidecar-diffvet-roslyn)
-6. [Packaging & Distribution Conventions](#packaging--distribution-conventions)
-7. [Building Third-Party Sidecars (`tsserver`, `rust-analyzer`, `mypy`)](#building-third-party-sidecars-tsserver-rust-analyzer-mypy)
-8. [Checklist for Sidecar Authors](#checklist-for-sidecar-authors)
+5. [First-Party Generic LSP Bridge: `diffvet-lsp`](#first-party-generic-lsp-bridge-diffvet-lsp)
+6. [First-Party `.NET` Sidecar: `diffvet-roslyn`](#first-party-net-sidecar-diffvet-roslyn)
+7. [Packaging & Distribution Conventions](#packaging--distribution-conventions)
+8. [Building Third-Party Sidecars (`tsserver`, `rust-analyzer`, `mypy`)](#building-third-party-sidecars-tsserver-rust-analyzer-mypy)
+9. [Checklist for Sidecar Authors](#checklist-for-sidecar-authors)
 
 ---
 
@@ -44,7 +46,7 @@ diffvet init --analyzer roslyn --analyzer ts --force
 | `rust` | `diffvet-rust` | `.rs` | Public item/trait breaks, newly introduced `unsafe`, production `.unwrap()` hazards (ignoring tests) |
 | `python` | `diffvet-python` | `.py`, `.pyi` | Public signature breaks, `Optional`/`None` attribute hazards (`union-attr`), caller argument mismatches (`arg-type`) |
 | `go` | `diffvet-go` | `.go` | Exported API/interface breaks, unchecked error returns (`errcheck`), nil pointer & `context.CancelFunc` leaks |
-| `lsp` | `diffvet-lsp` | `.ts`, `.rs`, `.py`, `.go`, `.cs` | Generic LSP-to-`diffvet` v1 bridge exposing hunk-scoped compiler errors, warnings, and API impact |
+| `lsp` | `diffvet-lsp` | `.ts`, `.rs`, `.py`, `.go`, `.cs` | Generic LSP-to-`diffvet` (`v1`/`v2`) bridge exposing hunk-scoped compiler errors, warnings, dead-code/deprecated tags, and caller blast-radius impact |
 
 ### Inspect Configured Analyzers (`diffvet analyzer list`)
 
@@ -58,7 +60,7 @@ diffvet analyzer list --trust-analyzers
 
 ### Verify Sidecar Health & Protocol Handshake (`diffvet analyzer doctor`)
 
-Verify that each configured analyzer binary resolves on `PATH` and completes a lightweight synthetic `v1` handshake (`files = []`, verifying `hello`/`done`), reporting protocol version, measured startup latency, and actionable remediation tips for `missing_binary`, `untrusted_command`, `incompatible_protocol`, `timeout`, `non_zero_exit`, or `malformed_output`:
+Verify that each configured analyzer binary resolves on `PATH` and completes a lightweight synthetic handshake (`files = []`, verifying `hello`/`done` for Protocol `v1` or `v2`), reporting protocol version, measured startup latency, and actionable remediation tips for `missing_binary`, `untrusted_command`, `incompatible_protocol`, `timeout`, `non_zero_exit`, or `malformed_output`:
 
 ```bash
 # Check all configured analyzers (strictly skips untrusted repo commands without executing them)
@@ -87,6 +89,8 @@ command = ["diffvet-roslyn", "--stdio"]
 extensions = ["cs"]
 enabled = true                 # optional (default: true)
 timeout_ms = 15000             # optional (default: 15000 ms, must be > 0)
+session = "oneshot"            # optional: "oneshot" (v1 stdio, default) | "warm" (v2 local IPC)
+idle_ttl_secs = 300            # optional (default: 300s, must be > 0; used when session = "warm")
 ignore = ["**/Generated/**"]   # optional analyzer-level path ignore globs
 options = { configuration = "Debug", solution = "MyApp.sln" }
 
@@ -104,6 +108,8 @@ options = { configuration = "Debug", solution = "MyApp.sln" }
 | `extensions` | `string[]` | Yes (for new entries) | — | File extensions (case-insensitive, leading `.` stripped) that trigger this analyzer. |
 | `enabled` | `bool` | No | `true` | Toggle an analyzer on/off without deleting its configuration. |
 | `timeout_ms` | `u64` | No | `15000` | Wall-clock deadline in milliseconds. Sidecars exceeding this limit are terminated cleanly and reported as a non-fatal warning. |
+| `session` | `string` | No | `"oneshot"` | Session lifecycle mode: `"oneshot"` (Protocol `v1` stdio per run) or `"warm"` (Protocol `v2` persistent local IPC with automatic `v1` fallback). |
+| `idle_ttl_secs` | `u64` | No | `300` | Idle auto-shutdown TTL in seconds for `session = "warm"` daemons (must be `> 0`). |
 | `ignore` | `string[]` | No | `[]` | Glob patterns excluded from both the request payload and emitted findings/metadata. |
 | `options` | `table` | No | `{}` | Free-form JSON-compatible options object forwarded verbatim in the request's `options` field. |
 | `rules` | `table` | No | `{}` | Analyzer-scoped rule overrides (`"off" \| "info" \| "warn" \| "error"` or `{ severity, ignore }`). |
@@ -131,14 +137,14 @@ Unrecognized rule IDs whose prefix does not match any configured `[[analyzers]].
 
 ---
 
-## Protocol Specification (`v1`, JSON over stdio)
+## Protocol Specification (`v1` stdio & `v2` Warm IPC)
 
-Communication uses **JSON over standard I/O**:
-- **Core → Sidecar (`stdin`):** One single-line UTF-8 JSON object followed by `\n` and EOF.
-- **Sidecar → Core (`stdout`):** Stream of **Newline-Delimited JSON (NDJSON)** objects, one JSON object per line (`\n`-terminated).
-- **Diagnostics / crash logs (`stderr`):** Free-form text captured (bounded) by `diffvet` only if the sidecar exits with a non-zero status code. Sidecars **must not** print non-JSON logs to `stdout`.
+Communication uses **JSON Lines**:
+- **Protocol `v1` (default, one-shot stdio):** Core writes one single-line UTF-8 JSON object (`protocol_version = 1`) to `stdin` followed by `\n` and EOF; the sidecar streams NDJSON records on `stdout` and exits `0`.
+- **Protocol `v2` (optional, warm persistent IPC):** Core connects to a persistent local IPC daemon (Unix domain socket on Unix; Windows named pipe on Windows), writes one single-line UTF-8 JSON object (`protocol_version = 2`), and reads NDJSON records until `{"type":"done",...}`.
+- **Diagnostics / crash logs (`stderr`):** Free-form text captured (bounded) by `diffvet` on one-shot non-zero exit. Sidecars **must not** print non-JSON logs to `stdout` or the IPC stream.
 
-### Request (`stdin`)
+### Request (`stdin` / IPC)
 
 ```json
 {
@@ -172,21 +178,25 @@ Communication uses **JSON over standard I/O**:
 }
 ```
 
-- `protocol_version`: Always `1` for this protocol specification.
+- `protocol_version`: `1` for one-shot stdio (`v1`) or `2` for warm persistent local IPC (`v2`).
 - `files`: Only files matching `extensions` and not excluded by `ignore`.
 - `status`: One of `"added"`, `"modified"`, `"deleted"`, `"renamed"`, `"binary"`.
 - `hunks`: Ordered unified diff hunks with both coordinate boxes (`old_start`/`old_count`, `new_start`/`new_count`) and exact 1-based `added_lines`/`removed_lines`.
 - `before_content` / `after_content`: Optional UTF-8 file snapshots when available from git/working tree (enables accurate before/after semantic comparison and staged/commit-range overlays without touching files on disk).
 
-### Response Stream (`stdout`, NDJSON)
+### Response Stream (`stdout` / IPC, NDJSON)
 
-Every non-empty line on `stdout` is a JSON object tagged by `"type"`:
+Every non-empty line on `stdout` (or the `v2` IPC stream) is a JSON object tagged by `"type"`:
 
 #### 1. `hello` (optional handshake)
 ```json
 {"type":"hello","protocol_version":1,"analyzer":"diffvet-roslyn","version":"0.1.0"}
 ```
-If `protocol_version` does not equal `1`, `diffvet` emits an `incompatible_protocol` warning and ignores the sidecar's output without aborting the review.
+Protocol `v2` warm sidecars may include optional `session_id` and `transport` (`"unix"` or `"named_pipe"`) fields:
+```json
+{"type":"hello","protocol_version":2,"analyzer":"diffvet-lsp","version":"0.1.0","session_id":"diffvet-lsp-12345","transport":"unix"}
+```
+If `protocol_version` is not `1` or `2`, `diffvet` emits an `incompatible_protocol` warning and ignores the sidecar's output without aborting the review.
 
 #### 2. `finding` (normalized finding record)
 ```json
@@ -240,8 +250,36 @@ Records with `"breaking": true` or `"kind": "public_api_impact"` promote the anc
 
 #### 5. `done` (optional stream completion marker)
 ```json
-{"type":"done","files_analyzed":1,"duration_ms":412}
+{"type":"done","files_analyzed":1,"duration_ms":412,"warm_session":true}
 ```
+(`warm_session` is an optional Protocol `v2` boolean indicating the request was served by a persistent warm session.)
+
+### Protocol `v2` Warm Persistent Session Mode
+
+Heavy language servers and compiler workspaces (`rust-analyzer`, `typescript-language-server`, `pyright`, Roslyn) can spend several seconds cold-starting on every invocation. Opting an analyzer into `session = "warm"` keeps the sidecar daemon warm across consecutive `diffvet check` and `diffvet review --since-last` runs while remaining **100% backwards-compatible** with `v1`:
+
+```toml
+[[analyzers]]
+name = "lsp"
+command = ["diffvet-lsp", "--stdio"]
+extensions = ["rs"]
+session = "warm"
+idle_ttl_secs = 300
+options = { server_command = ["rust-analyzer"] }
+```
+
+- **Deterministic Local IPC Endpoint:** `diffvet-core` derives a private per-workspace endpoint keyed by `(canonical_repo_root, analyzer.name, analyzer.command)`:
+  - **Unix:** `$XDG_RUNTIME_DIR/diffvet/s-<hash>.sock` (falling back to a `0700` user-private directory under `$TMPDIR` or `/tmp/dv-<user>/` so paths always stay below the macOS/Linux `sun_path` limit).
+  - **Windows:** `\\.\pipe\diffvet-<hash>`.
+- **Warm Launch Environment:** When no daemon is listening yet, `diffvet-core` spawns the configured trusted `command` detached (null stdio, isolated process group on Unix) with:
+  - `DIFFVET_PROTOCOL_VERSION=2`
+  - `DIFFVET_SESSION_TRANSPORT=unix` (or `named_pipe` on Windows)
+  - `DIFFVET_SESSION_ENDPOINT=<socket or pipe path>`
+  - `DIFFVET_SESSION_IDLE_TTL_SECS=<idle_ttl_secs>`
+- **Request Framing & Reuse:** Each `diffvet` invocation opens a local IPC connection, writes a single newline-terminated JSON `AnalyzeRequest` (`protocol_version = 2`), reads NDJSON `SidecarMessage` lines until `done`, and closes the client connection while the warm daemon keeps its workspace/LSP server initialized in memory.
+- **Idle TTL & Explicit Shutdown:** The daemon resets its inactivity timer on every request and shuts down cleanly (releasing its socket file and child language server) once `idle_ttl_secs` elapses. Callers may also send a control line `{"type":"shutdown","protocol_version":2}\n` over the IPC endpoint to request immediate graceful shutdown.
+- **Seamless `v1` Fallback:** If `session = "warm"` is configured on a `v1`-only sidecar (which ignores `DIFFVET_SESSION_ENDPOINT` and exits on EOF without binding the socket), `diffvet-core` automatically falls back to `v1` one-shot stdio with zero user intervention.
+- **Trust Boundary & `doctor`:** Untrusted repository-defined commands are **never** spawned or connected to over IPC without `--trust-analyzers`. `diffvet analyzer doctor` verifies directly against an already-active warm session (`files = []`) when one is running, or runs the fast one-shot stdio handshake without leaving a background daemon running.
 
 ### Path & Hunk Anchoring Rules
 
@@ -262,6 +300,81 @@ A deep analyzer failure **never aborts** `diffvet check` or `diffvet review`. Ev
 | Unsupported `protocol_version` | `incompatible_protocol` | Emits warning and ignores sidecar output. |
 | Untrusted repo `command` | `untrusted_command` | Skips spawning repo-defined command without `--trust-analyzers`; continues with built-in analysis. |
 | Sidecar `type = "diagnostic"` | `sidecar_notice` | Surfaces notice directly in report diagnostics. |
+
+---
+
+## First-Party Generic LSP Bridge: `diffvet-lsp`
+
+The repository ships a standalone, zero-bloat Rust Generic LSP Bridge under [`analyzers/diffvet-lsp/`](../analyzers/diffvet-lsp/) that turns any standard Language Server Protocol server into `diffvet` review-focus signals.
+
+### Capabilities
+
+1. **Hunk-Scoped Semantic Diagnostics (`<analyzer>.diagnostic-error`, `<analyzer>.diagnostic-warning`):** Supports both LSP 3.17 pull diagnostics (`textDocument/diagnostic`) and push diagnostics (`textDocument/publishDiagnostics`), strictly filtering to diagnostics overlapping changed hunks so pre-existing untouched debt never distracts the reviewer.
+2. **Blast-Radius & Caller Impact (`public_api_impact` + `<analyzer>.api-breaking-change`):** Queries `textDocument/documentSymbol` (both hierarchical `DocumentSymbol` and flat `SymbolInformation`) and `textDocument/references` on modified exported/public declarations (Rust `pub`, TypeScript/JS `export` and exported class methods, C#/Java `public`/`protected`, Go uppercase exports, Python public symbols) to emit `caller_count` and sample `callers`, automatically promoting high-blast-radius edits into the `Flagged` lane.
+3. **Unused / Dead-Code & Deprecated Extraction (`<analyzer>.unused-code`, `<analyzer>.deprecated-usage`):** Maps LSP `DiagnosticTag.Unnecessary` (`1`) and `DiagnosticTag.Deprecated` (`2`) on newly added lines into clean review findings even when the language server reports them with `Hint` severity.
+4. **Protocol `v1` Stdio & `v2` Warm Sessions:** Runs one-shot over `--stdio` by default, or keeps the target language server initialized in memory across consecutive `diffvet check` / `diffvet review --since-last` runs in `session = "warm"` mode (incrementally syncing edits via `textDocument/didOpen` → `textDocument/didChange`) with idle TTL auto-shutdown.
+5. **Fast Empty-File `doctor` Probe & Graceful Degradation:** Immediately emits `hello` + `done` when `files = []` without spawning the language server, and degrades cleanly with structured `diagnostic` notices on missing LSP binaries, RPC timeouts, or server crashes.
+
+### CLI Flags & Server Command Precedence
+
+```text
+diffvet-lsp [--stdio] [--server <CMD>] [--server-arg <ARG>...] [--listen <PATH>] [--idle-ttl-secs <SECS>] [-- <CMD> [ARGS...]]
+diffvet-lsp --version | -V
+diffvet-lsp --help | -h
+```
+
+- Pass the target language server either via CLI (`--server "typescript-language-server --stdio"`, `--server pyright-langserver --server-arg --stdio`, or `-- rust-analyzer`) or via `options.server_command = ["rust-analyzer"]` in `.diffvet.toml`.
+- **Security precedence & trust boundary:** When `--server` (or `-- <cmd>`) is specified on the trusted CLI command line, it takes precedence over `options.server_command`. In addition, if a repository `.diffvet.toml` introduces or alters `options.server_command` on a user-trusted analyzer, `diffvet-core` automatically revokes trust (`untrusted_command`) until `--trust-analyzers` is explicitly passed.
+
+### Options (`[[analyzers]].options`)
+
+| Option | Type | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `server_command` | `string[] \| string` | — | Target LSP server command when `--server` is not passed on the CLI. |
+| `hunk_scoped` | `bool` | `true` | Restrict emitted diagnostics to lines overlapping changed hunks. |
+| `caller_impact` | `bool` | `true` | Query `documentSymbol` + `references` on modified public declarations. |
+| `all_symbols_caller_impact` | `bool` | `false` | Query caller references for all modified symbols regardless of visibility. |
+| `include_info` | `bool` | `false` | Include `Information`-severity LSP diagnostics (`<analyzer>.diagnostic-info`). |
+| `include_hints` | `bool` | `false` | Include untagged `Hint`-severity diagnostics (`<analyzer>.diagnostic-hint`). |
+| `min_caller_count` | `usize` | `1` | Minimum workspace callers required to emit `public_api_impact` metadata. |
+| `high_impact_callers` | `usize` | `3` | Caller threshold marking edits as high blast-radius (`error` on signature edits). |
+| `max_symbol_queries` | `usize` | `16` | Cap on `textDocument/references` queries per changed file. |
+| `diagnostic_wait_ms` | `u64` | `250` | Wait window for push `publishDiagnostics` notifications after sync. |
+| `request_timeout_ms` | `u64` | `5000` | Per-RPC timeout for `diagnostic`, `documentSymbol`, and `references`. |
+| `max_request_ms` | `u64` | `12000` | Overall wall-clock budget for a single analysis request (prevents stalling warm daemons). |
+| `init_timeout_ms` | `u64` | `10000` | Timeout for the LSP `initialize` handshake. |
+
+### Building, Testing & Configuring `diffvet-lsp`
+
+`analyzers/diffvet-lsp/` is a standalone Cargo package (independent of the root workspace):
+
+```bash
+cd analyzers/diffvet-lsp
+cargo test --locked
+cargo install --path . --locked
+```
+
+Example warm-session configuration in `~/.config/diffvet/config.toml` (or `.diffvet.toml`):
+
+```toml
+[[analyzers]]
+name = "lsp"
+command = ["diffvet-lsp", "--stdio"]
+extensions = ["ts", "tsx"]
+session = "warm"
+idle_ttl_secs = 300
+timeout_ms = 15000
+ignore = ["**/dist/**", "**/node_modules/**"]
+options = { hunk_scoped = true, caller_impact = true, server_command = ["typescript-language-server", "--stdio"] }
+
+[analyzers.rules]
+"lsp.api-breaking-change" = "error"
+"lsp.diagnostic-error" = "error"
+"lsp.diagnostic-warning" = "warn"
+"lsp.unused-code" = "warn"
+"lsp.deprecated-usage" = "warn"
+"lsp.diagnostic-hint" = "off"
+```
 
 ---
 
@@ -332,7 +445,7 @@ Ship sidecars through the target ecosystem's native package manager **and** (whe
 ### 3. Independent Releases & Protocol Versioning
 
 - **Separate release lifecycle:** Sidecars version and release independently of core `diffvet` (using component tags such as `diffvet-roslyn-v0.1.0` or dedicated sidecar repositories). Updating a compiler SDK or adding a semantic rule in a sidecar never requires a core `diffvet` release.
-- **Protocol compatibility:** Compatibility is governed strictly by `protocol_version` (`1`), not by matching crate/sidecar SemVer numbers. Any sidecar implementing Protocol `v1` works with any `diffvet` supporting Protocol `v1`, verified locally via `diffvet analyzer doctor`.
+- **Protocol compatibility:** Compatibility is governed strictly by `protocol_version` (`1` for one-shot stdio, `2` for warm persistent local IPC), not by matching crate/sidecar SemVer numbers. Any sidecar implementing Protocol `v1` or `v2` works with `diffvet`, verified locally via `diffvet analyzer doctor`.
 - **Integrity:** Release assets should always publish a companion `SHA256SUMS` file matching core `diffvet`'s release convention (see [`RELEASING.md`](../RELEASING.md)).
 
 ### 4. Recommended Team Configuration Split (Security + Ergonomics)

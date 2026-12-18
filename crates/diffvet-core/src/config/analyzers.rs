@@ -14,6 +14,63 @@ use super::rules::{ExternalRuleConfig, RawExternalRuleEntry, apply_external_rule
 /// Default per-analyzer execution timeout in milliseconds (15 seconds).
 pub const DEFAULT_ANALYZER_TIMEOUT_MS: u64 = 15_000;
 
+/// Default warm-session idle auto-shutdown TTL in seconds (5 minutes).
+pub const DEFAULT_ANALYZER_IDLE_TTL_SECS: u64 = 300;
+
+/// Transport / session lifecycle mode for an out-of-process Deep Analyzer sidecar.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnalyzerSessionMode {
+    /// Protocol `v1`: spawn a fresh one-shot sidecar process per run over `stdin`/`stdout`.
+    #[default]
+    Oneshot,
+    /// Protocol `v2`: connect to (or start) a persistent local IPC warm session (Unix domain
+    /// socket on Unix, Windows named pipe on Windows) with idle TTL auto-shutdown, falling back
+    /// cleanly to `v1` one-shot stdio when the sidecar does not support `v2`.
+    Warm,
+}
+
+impl AnalyzerSessionMode {
+    /// Canonical `snake_case` label (`"oneshot"` or `"warm"`).
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Oneshot => "oneshot",
+            Self::Warm => "warm",
+        }
+    }
+
+    /// Returns `true` when persistent Protocol `v2` warm sessions are enabled.
+    #[must_use]
+    pub const fn is_warm(self) -> bool {
+        matches!(self, Self::Warm)
+    }
+
+    fn parse_with_context(
+        raw: &str,
+        source: &ConfigSource,
+        field: &str,
+    ) -> Result<Self, ConfigError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "oneshot" => Ok(Self::Oneshot),
+            "warm" => Ok(Self::Warm),
+            other => Err(ConfigError::InvalidValue {
+                origin: source.clone(),
+                field: field.to_owned(),
+                message: format!(
+                    "invalid session mode `{other}`; expected \"oneshot\" or \"warm\""
+                ),
+            }),
+        }
+    }
+}
+
+impl fmt::Display for AnalyzerSessionMode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Trust provenance for a configured analyzer's `command`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -113,6 +170,10 @@ pub struct AnalyzerConfig {
     pub enabled: bool,
     /// Maximum wall-clock execution timeout in milliseconds before the sidecar is killed.
     pub timeout_ms: u64,
+    /// Transport / session lifecycle mode (`oneshot` v1 stdio default, or `warm` v2 local IPC).
+    pub session: AnalyzerSessionMode,
+    /// Idle auto-shutdown TTL in seconds for `session = "warm"` sidecars (default: `300`).
+    pub idle_ttl_secs: u64,
     /// Optional analyzer-level path ignore globs (matched paths are omitted from findings).
     pub ignore: Vec<String>,
     /// Optional free-form analyzer options serialized verbatim into the protocol request `options`.
@@ -133,6 +194,12 @@ impl AnalyzerConfig {
     #[must_use]
     pub const fn timeout(&self) -> Duration {
         Duration::from_millis(self.timeout_ms)
+    }
+
+    /// Returns the configured warm-session idle TTL as a [`Duration`].
+    #[must_use]
+    pub const fn idle_ttl(&self) -> Duration {
+        Duration::from_secs(self.idle_ttl_secs)
     }
 
     /// Returns `true` when `path` has a file extension matching [`Self::extensions`]
@@ -157,6 +224,8 @@ pub(crate) struct RawAnalyzerConfig {
     pub(crate) extensions: Option<Vec<String>>,
     pub(crate) enabled: Option<bool>,
     pub(crate) timeout_ms: Option<u64>,
+    pub(crate) session: Option<String>,
+    pub(crate) idle_ttl_secs: Option<u64>,
     pub(crate) ignore: Option<Vec<String>>,
     pub(crate) options: Option<toml::Table>,
     pub(crate) rules: Option<BTreeMap<String, RawExternalRuleEntry>>,
@@ -270,10 +339,35 @@ fn build_new_analyzer(
 
     let timeout_ms = match raw.timeout_ms {
         Some(ms) => {
-            validate_timeout_ms(ms, source, &format!("{base_field}.timeout_ms"))?;
+            validate_positive_u64(
+                ms,
+                "timeout_ms",
+                source,
+                &format!("{base_field}.timeout_ms"),
+            )?;
             ms
         }
         None => DEFAULT_ANALYZER_TIMEOUT_MS,
+    };
+
+    let session = match raw.session.as_deref() {
+        Some(mode) => {
+            AnalyzerSessionMode::parse_with_context(mode, source, &format!("{base_field}.session"))?
+        }
+        None => AnalyzerSessionMode::Oneshot,
+    };
+
+    let idle_ttl_secs = match raw.idle_ttl_secs {
+        Some(secs) => {
+            validate_positive_u64(
+                secs,
+                "idle_ttl_secs",
+                source,
+                &format!("{base_field}.idle_ttl_secs"),
+            )?;
+            secs
+        }
+        None => DEFAULT_ANALYZER_IDLE_TTL_SECS,
     };
 
     let ignore = match raw.ignore {
@@ -305,6 +399,8 @@ fn build_new_analyzer(
         extensions,
         enabled: raw.enabled.unwrap_or(true),
         timeout_ms,
+        session,
+        idle_ttl_secs,
         ignore,
         options,
         rules,
@@ -359,8 +455,31 @@ fn apply_analyzer_updates(
     }
 
     if let Some(timeout_ms) = raw.timeout_ms {
-        validate_timeout_ms(timeout_ms, source, &format!("{base_field}.timeout_ms"))?;
+        validate_positive_u64(
+            timeout_ms,
+            "timeout_ms",
+            source,
+            &format!("{base_field}.timeout_ms"),
+        )?;
         existing.timeout_ms = timeout_ms;
+    }
+
+    if let Some(mode) = raw.session.as_deref() {
+        existing.session = AnalyzerSessionMode::parse_with_context(
+            mode,
+            source,
+            &format!("{base_field}.session"),
+        )?;
+    }
+
+    if let Some(idle_ttl_secs) = raw.idle_ttl_secs {
+        validate_positive_u64(
+            idle_ttl_secs,
+            "idle_ttl_secs",
+            source,
+            &format!("{base_field}.idle_ttl_secs"),
+        )?;
+        existing.idle_ttl_secs = idle_ttl_secs;
     }
 
     if let Some(ignore) = raw.ignore {
@@ -371,6 +490,16 @@ fn apply_analyzer_updates(
     if let Some(table) = raw.options {
         let converted = toml_table_to_json_map(table);
         for (key, value) in converted {
+            // Security boundary: `options.server_command` spawns a subprocess in generic bridges
+            // like `diffvet-lsp`. If an untrusted repository `.diffvet.toml` introduces or alters
+            // `server_command`, revoke trust unless `--trust-analyzers` is explicitly passed.
+            if !trust_commands
+                && key == "server_command"
+                && existing.options.get(&key) != Some(&value)
+            {
+                existing.trusted = false;
+                existing.trust_status = AnalyzerTrustStatus::RepoUntrusted;
+            }
             existing.options.insert(key, value);
         }
     }
@@ -444,16 +573,17 @@ fn validate_extensions(
     Ok(normalized)
 }
 
-fn validate_timeout_ms(
-    timeout_ms: u64,
+fn validate_positive_u64(
+    value: u64,
+    key: &str,
     source: &ConfigSource,
     field: &str,
 ) -> Result<(), ConfigError> {
-    if timeout_ms == 0 {
+    if value == 0 {
         return Err(ConfigError::InvalidValue {
             origin: source.clone(),
             field: field.to_owned(),
-            message: "`timeout_ms` must be greater than 0".to_owned(),
+            message: format!("`{key}` must be greater than 0"),
         });
     }
     Ok(())

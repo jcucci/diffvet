@@ -1,7 +1,13 @@
-//! Versioned JSON-over-stdio wire types for the Deep Analyzer Sidecar Protocol (v1).
+//! Versioned JSON wire types for the Deep Analyzer Sidecar Protocol (`v1` stdio and `v2` warm IPC).
 //!
-//! Core sends one single-line JSON [`AnalyzeRequest`] on the sidecar's `stdin` and closes `stdin`.
-//! The sidecar streams newline-delimited JSON (NDJSON) [`SidecarMessage`] records on `stdout`.
+//! - **Protocol `v1` (one-shot stdio):** Core sends one single-line JSON [`AnalyzeRequest`]
+//!   (`protocol_version = 1`) on the sidecar's `stdin` and closes `stdin`. The sidecar streams
+//!   newline-delimited JSON (NDJSON) [`SidecarMessage`] records on `stdout`.
+//! - **Protocol `v2` (warm local IPC):** Core connects to a persistent sidecar daemon over a local
+//!   Unix domain socket (Unix) or named pipe (Windows), sends one single-line JSON
+//!   [`AnalyzeRequest`] (`protocol_version = 2`), and reads NDJSON [`SidecarMessage`] records
+//!   until [`SidecarMessage::Done`]. The daemon stays warm until its configured idle TTL expires
+//!   or it receives a [`SessionControlRequest::Shutdown`] control message.
 
 use std::collections::BTreeMap;
 
@@ -11,8 +17,43 @@ use crate::config::RuleSeverity;
 use crate::diff::FileStatus;
 use crate::rules::RuleCategory;
 
-/// Current supported Deep Analyzer Sidecar Protocol major version.
+/// Deep Analyzer Sidecar Protocol v1 major version (one-shot JSON over stdio; default).
 pub const DEEP_ANALYZER_PROTOCOL_VERSION: u32 = 1;
+
+/// Deep Analyzer Sidecar Protocol v2 major version (optional warm persistent local IPC sessions).
+pub const DEEP_ANALYZER_PROTOCOL_V2: u32 = 2;
+
+/// Environment variable set when launching a Protocol `v2` warm sidecar daemon: `"2"`.
+pub const ENV_PROTOCOL_VERSION: &str = "DIFFVET_PROTOCOL_VERSION";
+
+/// Environment variable announcing the local IPC transport (`"unix"` or `"named_pipe"`).
+pub const ENV_SESSION_TRANSPORT: &str = "DIFFVET_SESSION_TRANSPORT";
+
+/// Environment variable specifying the local IPC endpoint path (Unix socket path or Windows pipe).
+pub const ENV_SESSION_ENDPOINT: &str = "DIFFVET_SESSION_ENDPOINT";
+
+/// Environment variable specifying the warm-session idle auto-shutdown TTL in seconds.
+pub const ENV_SESSION_IDLE_TTL_SECS: &str = "DIFFVET_SESSION_IDLE_TTL_SECS";
+
+/// Returns `true` when `version` is supported by this version of `diffvet-core` (`v1` or `v2`).
+#[must_use]
+pub const fn is_supported_protocol_version(version: u32) -> bool {
+    matches!(
+        version,
+        DEEP_ANALYZER_PROTOCOL_VERSION | DEEP_ANALYZER_PROTOCOL_V2
+    )
+}
+
+/// Lightweight Protocol `v2` session control message sent over local IPC.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum SessionControlRequest {
+    /// Requests that a warm sidecar daemon shut down cleanly and release its local IPC endpoint.
+    Shutdown {
+        /// Protocol version (`2`).
+        protocol_version: u32,
+    },
+}
 
 /// Request payload written as a single JSON line to a sidecar's `stdin`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -92,14 +133,20 @@ pub enum SidecarMessage {
 /// Optional handshake record (`type = "hello"`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SidecarHello {
-    /// Protocol version implemented by the sidecar (must equal `1`).
+    /// Protocol version implemented by the sidecar (`1` or `2`).
     pub protocol_version: u32,
-    /// Optional sidecar implementation name (e.g. `"diffvet-roslyn"`).
+    /// Optional sidecar implementation name (e.g. `"diffvet-roslyn"`, `"diffvet-lsp"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub analyzer: Option<String>,
     /// Optional sidecar implementation version string.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
+    /// Optional warm session identifier announced by Protocol `v2` sidecars.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub session_id: Option<String>,
+    /// Optional transport label announced by the sidecar (`"stdio"`, `"unix"`, or `"named_pipe"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
 }
 
 /// Normalized finding emitted by a sidecar (`type = "finding"`).
@@ -204,4 +251,7 @@ pub struct SidecarDone {
     /// Wall-clock duration in milliseconds reported by the sidecar.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
+    /// Optional Protocol `v2` flag indicating whether this request was served by a warm session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warm_session: Option<bool>,
 }
