@@ -8,6 +8,7 @@
 
 pub mod aidlc;
 pub mod analyzers;
+pub mod diff;
 pub mod error;
 pub(crate) mod glob;
 pub mod keybindings;
@@ -27,6 +28,7 @@ use serde::{Deserialize, Serialize};
 
 pub use aidlc::AidlcConfig;
 pub use analyzers::{AnalyzerConfig, DEFAULT_ANALYZER_TIMEOUT_MS};
+pub use diff::{DiffAlgorithm, DiffConfig};
 pub use error::{ConfigError, ConfigSource, KeyConflictKind};
 pub use keybindings::{KeyAction, KeyChord, KeyCode, KeyModifiers, KeyStroke, KeybindingsConfig};
 pub use mechanical::MechanicalConfig;
@@ -40,6 +42,7 @@ pub use ui::{BorderStyle, EditorMode, LineNumberMode, MIN_SIDEBAR_WIDTH, UiConfi
 
 use aidlc::RawAidlcConfig;
 use analyzers::{RawAnalyzerConfig, merge_raw_analyzers};
+use diff::RawDiffConfig;
 use keybindings::KeybindingsBuilder;
 use mechanical::RawMechanicalConfig;
 use output::RawOutputConfig;
@@ -56,6 +59,8 @@ pub const USER_CONFIG_SUBPATH: &str = "diffvet/config.toml";
 /// Complete resolved `diffvet` configuration after merging all active layers.
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
 pub struct Config {
+    /// Git diff ingestion algorithm and formatting preferences.
+    pub diff: DiffConfig,
     /// Deterministic agent-smell rule severities, thresholds, and ignore globs.
     pub rules: RulesConfig,
     /// Auto-collapsible mechanical churn classifier configuration.
@@ -151,6 +156,8 @@ impl ConfigLoadOptions {
 #[derive(Debug, Default, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawConfig {
+    #[serde(default)]
+    diff: Option<RawDiffConfig>,
     #[serde(default)]
     rules: Option<BTreeMap<String, RawRuleEntry>>,
     #[serde(default)]
@@ -286,6 +293,9 @@ fn apply_toml_str(
     })?;
 
     let source = ConfigSource::File(path.to_path_buf());
+    if let Some(diff) = raw.diff {
+        config.diff.merge_raw(diff, &source)?;
+    }
     // Merge `[[analyzers]]` before `[rules]` so `<analyzer>.*` overrides in `[rules]`
     // recognize analyzers declared in this file or lower layers.
     if let Some(analyzers) = raw.analyzers {
@@ -586,6 +596,9 @@ approve_prompt = "Code review approved via diffvet. Proceed with committing thes
 # "roslyn.CS0168" = "off"
 
 # Personal defaults (configured in ~/.config/diffvet/config.toml):
+#
+# [diff]
+# algorithm = "histogram"      # histogram | patience | myers
 #
 # [aidlc]
 # Optional command hook executed with the compiled prompt on stdin (user config only):

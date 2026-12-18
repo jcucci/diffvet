@@ -5,6 +5,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use crate::Result;
+use crate::config::DiffAlgorithm;
 use crate::diff::git::{
     UntrackedFileContent, build_git_object_spec, empty_tree_hash, has_head_commit,
     list_untracked_files, load_git_blobs, read_untracked_file, read_working_tree_file,
@@ -28,6 +29,7 @@ pub trait DiffSource {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct WorkingTree {
     repo_dir: PathBuf,
+    algorithm: DiffAlgorithm,
 }
 
 impl WorkingTree {
@@ -36,6 +38,7 @@ impl WorkingTree {
     pub fn new(repo_dir: impl Into<PathBuf>) -> Self {
         Self {
             repo_dir: repo_dir.into(),
+            algorithm: DiffAlgorithm::default(),
         }
     }
 
@@ -46,6 +49,19 @@ impl WorkingTree {
     /// Returns [`Error::Io`](crate::Error::Io) if the current working directory cannot be read.
     pub fn current_dir() -> Result<Self> {
         Ok(Self::new(std::env::current_dir()?))
+    }
+
+    /// Overrides the git diff algorithm used when computing this working-tree diff.
+    #[must_use]
+    pub const fn with_algorithm(mut self, algorithm: DiffAlgorithm) -> Self {
+        self.algorithm = algorithm;
+        self
+    }
+
+    /// Returns the configured git diff algorithm.
+    #[must_use]
+    pub const fn algorithm(&self) -> DiffAlgorithm {
+        self.algorithm
     }
 
     /// Returns the configured repository directory path.
@@ -65,7 +81,7 @@ impl DiffSource for WorkingTree {
             empty_tree_hash(&repo_root)?
         };
 
-        let patch_bytes = run_git_diff(&repo_root, &[base_ref.as_str(), "--"])?;
+        let patch_bytes = run_git_diff(&repo_root, self.algorithm, &[base_ref.as_str(), "--"])?;
         let mut files = parse_unified_diff(&patch_bytes)?;
 
         let before_rev = has_head.then_some("HEAD");
@@ -102,6 +118,7 @@ impl DiffSource for WorkingTree {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Staged {
     repo_dir: PathBuf,
+    algorithm: DiffAlgorithm,
 }
 
 impl Staged {
@@ -110,6 +127,7 @@ impl Staged {
     pub fn new(repo_dir: impl Into<PathBuf>) -> Self {
         Self {
             repo_dir: repo_dir.into(),
+            algorithm: DiffAlgorithm::default(),
         }
     }
 
@@ -120,6 +138,19 @@ impl Staged {
     /// Returns [`Error::Io`](crate::Error::Io) if the current working directory cannot be read.
     pub fn current_dir() -> Result<Self> {
         Ok(Self::new(std::env::current_dir()?))
+    }
+
+    /// Overrides the git diff algorithm used when computing this staged diff.
+    #[must_use]
+    pub const fn with_algorithm(mut self, algorithm: DiffAlgorithm) -> Self {
+        self.algorithm = algorithm;
+        self
+    }
+
+    /// Returns the configured git diff algorithm.
+    #[must_use]
+    pub const fn algorithm(&self) -> DiffAlgorithm {
+        self.algorithm
     }
 
     /// Returns the configured repository directory path.
@@ -134,7 +165,7 @@ impl DiffSource for Staged {
         let repo_root = resolve_repo_root(&self.repo_dir)?;
         let has_head = has_head_commit(&repo_root)?;
 
-        let patch_bytes = run_git_diff(&repo_root, &["--cached", "--"])?;
+        let patch_bytes = run_git_diff(&repo_root, self.algorithm, &["--cached", "--"])?;
         let mut files = parse_unified_diff(&patch_bytes)?;
 
         let before_rev = has_head.then_some("HEAD");
@@ -149,6 +180,7 @@ impl DiffSource for Staged {
 pub struct CommitRange {
     repo_dir: PathBuf,
     range: String,
+    algorithm: DiffAlgorithm,
 }
 
 impl CommitRange {
@@ -158,6 +190,7 @@ impl CommitRange {
         Self {
             repo_dir: repo_dir.into(),
             range: range.into(),
+            algorithm: DiffAlgorithm::default(),
         }
     }
 
@@ -168,6 +201,19 @@ impl CommitRange {
     /// Returns [`Error::Io`](crate::Error::Io) if the current working directory cannot be read.
     pub fn current_dir(range: impl Into<String>) -> Result<Self> {
         Ok(Self::new(std::env::current_dir()?, range))
+    }
+
+    /// Overrides the git diff algorithm used when computing this commit-range diff.
+    #[must_use]
+    pub const fn with_algorithm(mut self, algorithm: DiffAlgorithm) -> Self {
+        self.algorithm = algorithm;
+        self
+    }
+
+    /// Returns the configured git diff algorithm.
+    #[must_use]
+    pub const fn algorithm(&self) -> DiffAlgorithm {
+        self.algorithm
     }
 
     /// Returns the raw commit range expression.
@@ -188,7 +234,7 @@ impl DiffSource for CommitRange {
         let repo_root = resolve_repo_root(&self.repo_dir)?;
         let (before_rev, after_rev) = resolve_commit_range(&repo_root, &self.range)?;
 
-        let patch_bytes = run_git_diff(&repo_root, &[&self.range, "--"])?;
+        let patch_bytes = run_git_diff(&repo_root, self.algorithm, &[&self.range, "--"])?;
         let mut files = parse_unified_diff(&patch_bytes)?;
 
         let after_source = match after_rev.as_deref() {
