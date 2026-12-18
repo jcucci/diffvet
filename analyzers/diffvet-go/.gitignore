@@ -1,0 +1,4 @@
+/diffvet-go
+/diffvet-go.exe
+*.test
+*.out
