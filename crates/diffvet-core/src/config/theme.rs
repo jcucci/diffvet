@@ -271,10 +271,14 @@ pub enum ThemeToken {
     DiffAddFg,
     /// Background color for added diff lines.
     DiffAddBg,
+    /// Background color for emphasized intra-line added tokens.
+    DiffAddEmphasisBg,
     /// Foreground color for removed diff lines.
     DiffDelFg,
     /// Background color for removed diff lines.
     DiffDelBg,
+    /// Background color for emphasized intra-line removed tokens.
+    DiffDelEmphasisBg,
     /// Color for `@@ ... @@` hunk headers.
     DiffHunkHeader,
     /// Foreground color for unchanged context lines.
@@ -336,8 +340,10 @@ impl ThemeToken {
         match self {
             Self::DiffAddFg => "diff_add_fg",
             Self::DiffAddBg => "diff_add_bg",
+            Self::DiffAddEmphasisBg => "diff_add_emphasis_bg",
             Self::DiffDelFg => "diff_del_fg",
             Self::DiffDelBg => "diff_del_bg",
+            Self::DiffDelEmphasisBg => "diff_del_emphasis_bg",
             Self::DiffHunkHeader => "diff_hunk_header",
             Self::DiffContextFg => "diff_context_fg",
             Self::SmellError => "smell_error",
@@ -375,8 +381,10 @@ impl FromStr for ThemeToken {
         match s {
             "diff_add_fg" => Ok(Self::DiffAddFg),
             "diff_add_bg" => Ok(Self::DiffAddBg),
+            "diff_add_emphasis_bg" => Ok(Self::DiffAddEmphasisBg),
             "diff_del_fg" => Ok(Self::DiffDelFg),
             "diff_del_bg" => Ok(Self::DiffDelBg),
+            "diff_del_emphasis_bg" => Ok(Self::DiffDelEmphasisBg),
             "diff_hunk_header" => Ok(Self::DiffHunkHeader),
             "diff_context_fg" => Ok(Self::DiffContextFg),
             "smell_error" => Ok(Self::SmellError),
@@ -540,7 +548,27 @@ pub(crate) struct RawThemeConfig {
 
 #[cfg(test)]
 mod tests {
-    use super::{AnsiColor, ColorSpec, ThemePreset};
+    use super::{AnsiColor, ColorSpec, ThemePreset, ThemeToken};
+
+    #[test]
+    fn parses_intraline_emphasis_theme_tokens() {
+        assert_eq!(
+            "diff_add_emphasis_bg".parse::<ThemeToken>().unwrap(),
+            ThemeToken::DiffAddEmphasisBg
+        );
+        assert_eq!(
+            "diff_del_emphasis_bg".parse::<ThemeToken>().unwrap(),
+            ThemeToken::DiffDelEmphasisBg
+        );
+        assert_eq!(
+            ThemeToken::DiffAddEmphasisBg.as_str(),
+            "diff_add_emphasis_bg"
+        );
+        assert_eq!(
+            ThemeToken::DiffDelEmphasisBg.as_str(),
+            "diff_del_emphasis_bg"
+        );
+    }
 
     #[test]
     fn parses_ansi_indexed_and_hex_colors() {

@@ -201,16 +201,39 @@ mod helpers {
 
         if preset == diffvet_core::ThemePreset::Ansi {
             assert_eq!(cell.bg, ratatui::style::Color::Reset);
+            if step >= 2 {
+                assert!(
+                    cell.modifier.contains(ratatui::style::Modifier::UNDERLINED),
+                    "preset `ansi` should underline changed token `{token_needle}`"
+                );
+            }
             let (op_x, op_y) = find_substring_cell_pos(&buf, "==").expect("operator `==`");
             assert_eq!(buf[(op_x, op_y)].fg, ratatui::style::Color::Cyan);
             assert_eq!(buf[(op_x, op_y)].bg, ratatui::style::Color::Reset);
         } else {
             let expected_bg = match step {
                 1 => theme.color(diffvet_core::ThemeToken::SelectionBg),
-                2 => theme.color(diffvet_core::ThemeToken::DiffDelBg),
-                _ => theme.color(diffvet_core::ThemeToken::DiffAddBg),
+                2 => theme.color(diffvet_core::ThemeToken::DiffDelEmphasisBg),
+                _ => theme.color(diffvet_core::ThemeToken::DiffAddEmphasisBg),
             };
             assert_eq!(cell.bg, expected_bg);
+            if step >= 2 {
+                let expected_base_bg = if step == 2 {
+                    theme.color(diffvet_core::ThemeToken::DiffDelBg)
+                } else {
+                    theme.color(diffvet_core::ThemeToken::DiffAddBg)
+                };
+                // Unchanged `let` on the same row stays on the base diff background.
+                let let_x = (0..buf.area.width.saturating_sub(3))
+                    .find(|&x| {
+                        buf[(x, ty)].symbol() == "l"
+                            && buf[(x + 1, ty)].symbol() == "e"
+                            && buf[(x + 2, ty)].symbol() == "t"
+                            && buf[(x + 3, ty)].symbol() == " "
+                    })
+                    .expect("unchanged `let` keyword on same row");
+                assert_eq!(buf[(let_x, ty)].bg, expected_base_bg);
+            }
         }
     }
 
@@ -383,10 +406,17 @@ fn highlights_all_five_mvp_languages_inside_diff_hunks() {
             fx.lang,
             fx.string_lit
         );
+        let expected_str_bg = if fx.lang == "typescript" {
+            // In the TypeScript fixture, `return "old";` pairs with `return "done";` so `"done"`
+            // receives intra-line emphasis while `return` stays on `DiffAddBg`.
+            theme.color(ThemeToken::DiffAddEmphasisBg)
+        } else {
+            theme.color(ThemeToken::DiffAddBg)
+        };
         assert_eq!(
             buf[(sx, sy)].bg,
-            theme.color(ThemeToken::DiffAddBg),
-            "{}: added string should layer over DiffAddBg",
+            expected_str_bg,
+            "{}: added string background mismatch",
             fx.lang
         );
 

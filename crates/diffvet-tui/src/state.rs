@@ -20,6 +20,7 @@ use crate::composer::{CommentComposer, CommentEntry, ComposerEvent, format_ancho
 use crate::context::{ContextExpansionOutcome, HunkContextExpansion, next_hunk_context_expansion};
 use crate::editor_handoff::{EditorHandoffError, EditorHandoffOutcome, EditorHandoffRequest};
 use crate::highlight::{FileHighlights, build_file_highlights};
+use crate::intraline::{FileIntralineDiff, build_file_intraline_diff};
 use crate::keymap::{DispatchOutcome, KeyDispatcher, Keymap, key_event_to_stroke};
 use crate::search::{SearchDirection, SearchInputEvent, SearchMatch, SearchState};
 use crate::theme::ResolvedTheme;
@@ -786,6 +787,7 @@ pub struct AppState {
     show_mechanical: bool,
     line_number_mode: LineNumberMode,
     highlight_cache: HashMap<usize, FileHighlights>,
+    intraline_cache: HashMap<usize, FileIntralineDiff>,
     selected_file_idx: Option<usize>,
     sidebar_rows: Vec<SidebarRow>,
     sidebar_label_specs: Vec<crate::ui::sidebar::FileLabelSpec>,
@@ -866,6 +868,7 @@ impl AppState {
             show_mechanical: true,
             line_number_mode,
             highlight_cache: HashMap::new(),
+            intraline_cache: HashMap::new(),
             selected_file_idx: None,
             sidebar_rows,
             sidebar_label_specs,
@@ -1103,6 +1106,17 @@ impl AppState {
         }
         let analysis = self.selected_file_analysis()?;
         self.highlight_cache.get(&analysis.file_index)
+    }
+
+    /// Returns cached intra-line token and delimiter-aware diff spans for the currently selected
+    /// file when `[ui].intraline_diff` is enabled.
+    #[must_use]
+    pub fn selected_file_intraline(&self) -> Option<&FileIntralineDiff> {
+        if !self.config.ui.intraline_diff {
+            return None;
+        }
+        let analysis = self.selected_file_analysis()?;
+        self.intraline_cache.get(&analysis.file_index)
     }
 
     /// Returns the active modal overlay state.
@@ -2474,6 +2488,7 @@ impl AppState {
         self.search
             .refresh_for_rows(&self.diff_view.rows, self.diff_view.cursor);
         self.ensure_highlights_for_file(file_index);
+        self.ensure_intraline_for_file(file_index);
         self.ensure_sidebar_selection_visible();
     }
 
@@ -2486,6 +2501,23 @@ impl AppState {
         };
         let highlights = build_file_highlights(file_diff, &self.expanded_contexts);
         self.highlight_cache.insert(file_index, highlights);
+    }
+
+    fn ensure_intraline_for_file(&mut self, file_index: usize) {
+        if !self.config.ui.intraline_diff || self.intraline_cache.contains_key(&file_index) {
+            return;
+        }
+        let Some(file_diff) = self.diff.files.get(file_index) else {
+            return;
+        };
+        let highlights = self
+            .config
+            .ui
+            .syntax_highlighting
+            .then(|| self.highlight_cache.get(&file_index))
+            .flatten();
+        let intraline = build_file_intraline_diff(file_diff, highlights);
+        self.intraline_cache.insert(file_index, intraline);
     }
 
     /// Approves the active hunk, collapses it, and smoothly advances to the next unreviewed hunk.
