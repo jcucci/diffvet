@@ -25,7 +25,8 @@ pub use composer::{
 };
 pub use context::{
     ContextExpansionOutcome, ExpandedContextLine, HunkContextExpansion, SURROUNDING_CONTEXT_STEP,
-    next_hunk_context_expansion,
+    next_hunk_context_expansion, next_hunk_context_expansion_with_compiled_overrides,
+    next_hunk_context_expansion_with_languages,
 };
 pub use editor_handoff::{
     EDITOR_SCISSORS_LINE, EditorCommand, EditorHandoffError, EditorHandoffOutcome,
@@ -35,6 +36,7 @@ pub use editor_handoff::{
 };
 pub use highlight::{
     FileHighlights, IntralineHighlightOverlay, SearchHighlightOverlay, build_file_highlights,
+    build_file_highlights_with_compiled_overrides, build_file_highlights_with_languages,
     render_diff_code_spans, render_diff_code_spans_with_intraline, render_highlighted_spans,
 };
 pub use intraline::{

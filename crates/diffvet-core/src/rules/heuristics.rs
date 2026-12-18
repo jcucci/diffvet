@@ -477,6 +477,13 @@ impl HeuristicRegistry {
         self.lockfiles_by_name.insert(spec.lockfile_name, idx);
     }
 
+    /// Looks up a registered [`LanguageHeuristics`] profile by its canonical identifier
+    /// (e.g., `"csharp"`, `"python"`, `"rust"`).
+    #[must_use]
+    pub fn language_by_id(&self, id: &str) -> Option<&LanguageHeuristics> {
+        self.languages.iter().find(|profile| profile.id == id)
+    }
+
     /// Looks up the registered [`LanguageHeuristics`] profile for `path`.
     ///
     /// Exact filename matches take precedence over extension matches, mirroring

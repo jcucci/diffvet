@@ -1,6 +1,7 @@
 //! Binary entrypoint for `diffvet`.
 
 mod cli;
+mod languages;
 mod report;
 
 use std::fmt::Write as _;
@@ -57,6 +58,7 @@ fn dispatch_in(
             println!("Created {}", path.display());
             Ok(ExitCode::SUCCESS)
         }
+        Command::Languages(args) => languages::run_languages(args, start_dir, skip_user_config),
     }
 }
 

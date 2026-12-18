@@ -166,27 +166,70 @@ impl fmt::Display for HighlightKind {
 }
 
 /// Declarative Tree-sitter `.scm` query sources bundled with a language pack.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct QueryPack {
-    /// Query source producing standardized semantic captures (`@catch_block`, `@test_fn`,
+    /// Optional query source producing standardized semantic captures (`@catch_block`, `@test_fn`,
     /// `@assertion`, `@log_call`, `@visibility`, `@function_def`, `@suppression`).
-    pub semantic: &'static str,
-    /// Query source producing enclosing symbol captures (`@symbol.function`, `@symbol.type`,
-    /// and optional `@symbol.name`).
-    pub symbols: &'static str,
+    ///
+    /// Required for [`crate::LanguageTier::Programming`] packs; omitted (`None`) for
+    /// [`crate::LanguageTier::StructuredData`] packs.
+    pub semantic: Option<&'static str>,
+    /// Optional query source producing enclosing symbol captures (`@symbol.function`,
+    /// `@symbol.type`, and optional `@symbol.name`).
+    ///
+    /// Required for [`crate::LanguageTier::Programming`] packs; optional for
+    /// [`crate::LanguageTier::StructuredData`] packs.
+    pub symbols: Option<&'static str>,
     /// Optional syntax-highlighting query source for TUI rendering.
     pub highlights: Option<&'static str>,
 }
 
 impl QueryPack {
-    /// Creates a new [`QueryPack`] with required `semantic` and `symbols` query sources.
+    /// Creates a new [`QueryPack`] for a [`crate::LanguageTier::Programming`] pack with
+    /// required `semantic` and `symbols` query sources.
     #[must_use]
     pub const fn new(semantic: &'static str, symbols: &'static str) -> Self {
         Self {
-            semantic,
-            symbols,
+            semantic: Some(semantic),
+            symbols: Some(symbols),
             highlights: None,
         }
+    }
+
+    /// Creates a lightweight [`QueryPack`] for a [`crate::LanguageTier::StructuredData`] pack
+    /// with a `highlights` query and no semantic smell query boilerplate.
+    #[must_use]
+    pub const fn structured_data(highlights: &'static str) -> Self {
+        Self {
+            semantic: None,
+            symbols: None,
+            highlights: Some(highlights),
+        }
+    }
+
+    /// Creates an empty [`QueryPack`] with no queries attached (useful for minimal
+    /// [`crate::LanguageTier::StructuredData`] packs that only provide AST formatting equivalence).
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self {
+            semantic: None,
+            symbols: None,
+            highlights: None,
+        }
+    }
+
+    /// Attaches a semantic `.scm` query source.
+    #[must_use]
+    pub const fn with_semantic(mut self, semantic: &'static str) -> Self {
+        self.semantic = Some(semantic);
+        self
+    }
+
+    /// Attaches an enclosing-symbol `.scm` query source.
+    #[must_use]
+    pub const fn with_symbols(mut self, symbols: &'static str) -> Self {
+        self.symbols = Some(symbols);
+        self
     }
 
     /// Attaches an optional syntax-highlighting `.scm` query source.

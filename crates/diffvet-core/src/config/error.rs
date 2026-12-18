@@ -99,6 +99,19 @@ pub enum ConfigError {
         suggestion: Option<String>,
     },
 
+    /// An unrecognized language pack ID was configured under `[languages.overrides]`.
+    #[error("{}", format_unknown_language(origin, glob, language_id, suggestion.as_deref()))]
+    UnknownLanguage {
+        /// Layer or file containing the unknown language ID.
+        origin: ConfigSource,
+        /// Glob pattern key mapped to the unrecognized language ID.
+        glob: String,
+        /// Unrecognized language pack identifier.
+        language_id: String,
+        /// Optional closest valid language pack identifier.
+        suggestion: Option<String>,
+    },
+
     /// An unrecognized color token key was configured under `[theme]`.
     #[error(
         "unknown theme token `{token}` in {origin} at `theme.{token}` (expected a valid theme color token such as `diff_add_fg`, `diff_del_fg`, `smell_error`, `smell_warn`, or `accent`)"
@@ -146,6 +159,22 @@ fn format_unknown_rule(source: &ConfigSource, rule_id: &str, suggestion: Option<
         ),
         None => format!(
             "unknown rule `{rule_id}` in {source} at `rules.{rule_id}`; run `diffvet init` to see all supported v0.1 rule IDs"
+        ),
+    }
+}
+
+fn format_unknown_language(
+    source: &ConfigSource,
+    glob: &str,
+    language_id: &str,
+    suggestion: Option<&str>,
+) -> String {
+    match suggestion {
+        Some(hint) => format!(
+            "unknown language `{language_id}` in {source} at `languages.overrides.\"{glob}\"`; did you mean `{hint}`? (run `diffvet languages` to see all available language packs)"
+        ),
+        None => format!(
+            "unknown language `{language_id}` in {source} at `languages.overrides.\"{glob}\"`; run `diffvet languages` to see all available language packs"
         ),
     }
 }

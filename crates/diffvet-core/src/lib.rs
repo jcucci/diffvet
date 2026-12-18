@@ -33,14 +33,15 @@ pub use checkpoint::{
 };
 
 pub use config::{
-    AidlcConfig, AnalyzerConfig, AnsiColor, BorderStyle, CliOverrides, ColorSpec, Config,
-    ConfigError, ConfigLoadOptions, ConfigSource, DEFAULT_ANALYZER_TIMEOUT_MS, DiffAlgorithm,
-    DiffConfig, EditorMode, ExternalRuleConfig, FindingRuleId, KeyAction, KeyChord, KeyCode,
-    KeyConflictKind, KeyModifiers, KeyStroke, KeybindingsConfig, LineNumberMode, LoadedConfig,
-    MIN_SIDEBAR_WIDTH, MechanicalConfig, OutputConfig, OutputTarget, REPO_CONFIG_FILE_NAME,
-    RuleConfig, RuleId, RuleSeverity, RuleThresholds, RulesConfig, ThemeConfig, ThemePreset,
-    ThemeToken, USER_CONFIG_SUBPATH, UiConfig, discover_repo_config, discover_user_config,
-    find_repo_root, resolve_user_config_path, starter_repo_config, write_starter_config,
+    AidlcConfig, AnalyzerConfig, AnsiColor, BorderStyle, CliOverrides, ColorSpec,
+    CompiledLanguageOverrides, Config, ConfigError, ConfigLoadOptions, ConfigSource,
+    DEFAULT_ANALYZER_TIMEOUT_MS, DiffAlgorithm, DiffConfig, EditorMode, ExternalRuleConfig,
+    FindingRuleId, KeyAction, KeyChord, KeyCode, KeyConflictKind, KeyModifiers, KeyStroke,
+    KeybindingsConfig, LanguagesConfig, LineNumberMode, LoadedConfig, MIN_SIDEBAR_WIDTH,
+    MechanicalConfig, OutputConfig, OutputTarget, REPO_CONFIG_FILE_NAME, RuleConfig, RuleId,
+    RuleSeverity, RuleThresholds, RulesConfig, ThemeConfig, ThemePreset, ThemeToken,
+    USER_CONFIG_SUBPATH, UiConfig, discover_repo_config, discover_user_config, find_repo_root,
+    resolve_user_config_path, starter_repo_config, suggest_language_id, write_starter_config,
 };
 pub use diff::{
     CommitRange, DiffLine, DiffLineKind, DiffSet, DiffSource, FileDiff, FileStatus, Hunk, HunkId,

@@ -32,6 +32,10 @@ impl LanguageSupport for TypeScriptLanguage {
         &["ts", "tsx", "mts", "cts", "js", "jsx", "mjs", "cjs"]
     }
 
+    fn shebang_interpreters(&self) -> &'static [&'static str] {
+        &["node", "nodejs", "deno", "bun", "ts-node", "tsx"]
+    }
+
     fn language(&self) -> Language {
         Language::new(tree_sitter_typescript::LANGUAGE_TYPESCRIPT)
     }

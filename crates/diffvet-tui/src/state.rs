@@ -11,15 +11,19 @@ use std::time::{Duration, Instant};
 
 use crossterm::event::{KeyEvent, KeyEventKind};
 use diffvet_core::{
-    AnalysisReport, CheckpointResolution, CommentAnchor, Config, DiffLineKind, DiffScopeSummary,
-    DiffSet, FileAnalysis, FileDiff, FileStatus, Finding, GateVerdict, Hunk, HunkId, KeyAction,
-    KeyCode, KeyStroke, LineNumberMode, MechanicalReason, ReviewComment, ReviewLane,
+    AnalysisReport, CheckpointResolution, CommentAnchor, CompiledLanguageOverrides, Config,
+    DiffLineKind, DiffScopeSummary, DiffSet, FileAnalysis, FileDiff, FileStatus, Finding,
+    GateVerdict, Hunk, HunkId, KeyAction, KeyCode, KeyStroke, LineNumberMode, MechanicalReason,
+    ReviewComment, ReviewLane,
 };
 
 use crate::composer::{CommentComposer, CommentEntry, ComposerEvent, format_anchor_badge};
-use crate::context::{ContextExpansionOutcome, HunkContextExpansion, next_hunk_context_expansion};
+use crate::context::{
+    ContextExpansionOutcome, HunkContextExpansion,
+    next_hunk_context_expansion_with_compiled_overrides,
+};
 use crate::editor_handoff::{EditorHandoffError, EditorHandoffOutcome, EditorHandoffRequest};
-use crate::highlight::{FileHighlights, build_file_highlights};
+use crate::highlight::{FileHighlights, build_file_highlights_with_compiled_overrides};
 use crate::intraline::{FileIntralineDiff, build_file_intraline_diff};
 use crate::keymap::{DispatchOutcome, KeyDispatcher, Keymap, key_event_to_stroke};
 use crate::search::{SearchDirection, SearchInputEvent, SearchMatch, SearchState};
@@ -786,6 +790,7 @@ pub struct AppState {
     layout_body_width: u16,
     show_mechanical: bool,
     line_number_mode: LineNumberMode,
+    compiled_language_overrides: CompiledLanguageOverrides,
     highlight_cache: HashMap<usize, FileHighlights>,
     intraline_cache: HashMap<usize, FileIntralineDiff>,
     selected_file_idx: Option<usize>,
@@ -849,6 +854,7 @@ impl AppState {
         let sidebar_rows = build_sidebar_rows(&input.report, true);
         let sidebar_label_specs = crate::ui::sidebar::build_file_label_specs(&input.report.files);
         let line_number_mode = input.config.ui.line_numbers;
+        let compiled_language_overrides = input.config.languages.compile_overrides();
         let show_sidebar = input.config.ui.show_sidebar;
         let sidebar_width = input.config.ui.sidebar_width;
         let initial_status_message = summarize_analyzer_warnings(&input.report);
@@ -867,6 +873,7 @@ impl AppState {
             layout_body_width: 80,
             show_mechanical: true,
             line_number_mode,
+            compiled_language_overrides,
             highlight_cache: HashMap::new(),
             intraline_cache: HashMap::new(),
             selected_file_idx: None,
@@ -2499,7 +2506,11 @@ impl AppState {
         let Some(file_diff) = self.diff.files.get(file_index) else {
             return;
         };
-        let highlights = build_file_highlights(file_diff, &self.expanded_contexts);
+        let highlights = build_file_highlights_with_compiled_overrides(
+            file_diff,
+            &self.expanded_contexts,
+            &self.compiled_language_overrides,
+        );
         self.highlight_cache.insert(file_index, highlights);
     }
 
@@ -3073,7 +3084,13 @@ impl AppState {
                 return;
             };
             let current = self.expanded_contexts.get(&hunk_id);
-            next_hunk_context_expansion(file_diff, hunk_idx, anchor_line, current)
+            next_hunk_context_expansion_with_compiled_overrides(
+                file_diff,
+                hunk_idx,
+                anchor_line,
+                current,
+                &self.compiled_language_overrides,
+            )
         };
 
         match outcome {

@@ -8,8 +8,10 @@ use std::collections::HashMap;
 use std::hash::BuildHasher;
 use std::path::Path;
 
-use diffvet_core::{DiffLineKind, FileDiff, FileStatus, Hunk, HunkId};
-use diffvet_langs::{HighlightKind, LanguageRegistry, LineHighlightSpan};
+use diffvet_core::{
+    CompiledLanguageOverrides, DiffLineKind, FileDiff, FileStatus, Hunk, HunkId, LanguagesConfig,
+};
+use diffvet_langs::{HighlightKind, LanguageRegistry, LanguageSupport, LineHighlightSpan};
 use ratatui::style::Style;
 use ratatui::text::Span;
 
@@ -145,6 +147,30 @@ pub fn build_file_highlights<S: BuildHasher>(
     file_diff: &FileDiff,
     expanded_contexts: &HashMap<HunkId, HunkContextExpansion, S>,
 ) -> FileHighlights {
+    build_file_highlights_with_languages(file_diff, expanded_contexts, &LanguagesConfig::default())
+}
+
+/// Computes cached syntax highlights for `file_diff` using the shared built-in [`LanguageRegistry`]
+/// while honoring configured `[languages.overrides]` glob mappings and `#!` shebang detection.
+#[must_use]
+pub fn build_file_highlights_with_languages<S: BuildHasher>(
+    file_diff: &FileDiff,
+    expanded_contexts: &HashMap<HunkId, HunkContextExpansion, S>,
+    languages: &LanguagesConfig,
+) -> FileHighlights {
+    let compiled = languages.compile_overrides();
+    build_file_highlights_with_compiled_overrides(file_diff, expanded_contexts, &compiled)
+}
+
+/// Computes cached syntax highlights for `file_diff` using a precompiled
+/// [`CompiledLanguageOverrides`] matcher (avoiding per-file glob recompilation in TUI loops)
+/// and `#!` shebang detection.
+#[must_use]
+pub fn build_file_highlights_with_compiled_overrides<S: BuildHasher>(
+    file_diff: &FileDiff,
+    expanded_contexts: &HashMap<HunkId, HunkContextExpansion, S>,
+    overrides: &CompiledLanguageOverrides,
+) -> FileHighlights {
     if file_diff.status == FileStatus::Binary || file_diff.hunks.is_empty() {
         return FileHighlights::default();
     }
@@ -155,28 +181,46 @@ pub fn build_file_highlights<S: BuildHasher>(
 
     let after_path = file_diff.path.as_path();
     let before_path = file_diff.old_path.as_deref().unwrap_or(after_path);
-    let new_active = has_highlights_query(registry, after_path);
-    let old_active = has_highlights_query(registry, before_path);
+    let after_source = file_diff.after_content();
+    let before_source = file_diff.before_content();
+
+    let after_resolved_id = resolve_side_highlight_id(
+        registry,
+        file_diff,
+        after_path,
+        overrides,
+        after_source.as_deref(),
+        false,
+    );
+    let before_resolved_id = resolve_side_highlight_id(
+        registry,
+        file_diff,
+        before_path,
+        overrides,
+        before_source.as_deref(),
+        true,
+    );
+
+    let new_active = after_resolved_id.is_some();
+    let old_active = before_resolved_id.is_some();
 
     if !old_active && !new_active {
         return FileHighlights::default();
     }
 
     let ranges = collect_visible_line_ranges(file_diff, expanded_contexts);
-    let after_source = file_diff.after_content();
-    let before_source = file_diff.before_content();
 
     let new_lines = highlight_full_side(
         registry,
         after_path,
-        new_active,
+        after_resolved_id,
         after_source.as_deref(),
         &ranges.new,
     );
     let old_lines = highlight_full_side(
         registry,
         before_path,
-        old_active,
+        before_resolved_id,
         before_source.as_deref(),
         &ranges.old,
     );
@@ -188,7 +232,9 @@ pub fn build_file_highlights<S: BuildHasher>(
         highlight_hunks_fallback(
             registry,
             before_path,
+            before_resolved_id,
             after_path,
+            after_resolved_id,
             file_diff,
             need_before_fallback,
             need_after_fallback,
@@ -205,29 +251,65 @@ pub fn build_file_highlights<S: BuildHasher>(
     }
 }
 
-fn has_highlights_query(registry: &LanguageRegistry, path: &Path) -> bool {
-    registry
-        .for_path(path)
-        .is_some_and(|pack| pack.queries().highlights.is_some())
+fn resolve_side_highlight_id(
+    registry: &LanguageRegistry,
+    file_diff: &FileDiff,
+    path: &Path,
+    overrides: &CompiledLanguageOverrides,
+    source: Option<&str>,
+    is_before: bool,
+) -> Option<&'static str> {
+    let hint = source.or_else(|| first_hunk_line_for_side(file_diff, is_before));
+    resolve_highlight_pack(registry, path, overrides.resolve(path), hint).map(LanguageSupport::id)
+}
+
+fn resolve_highlight_pack<'a>(
+    registry: &'a LanguageRegistry,
+    path: &Path,
+    override_id: Option<&str>,
+    content_hint: Option<&str>,
+) -> Option<&'a dyn LanguageSupport> {
+    let pack = if let Some(id) = override_id {
+        registry.get(id)
+    } else if let Some(source) = content_hint {
+        registry.for_path_and_content(path, source)
+    } else {
+        registry.for_path(path)
+    }?;
+    pack.queries().highlights.is_some().then_some(pack)
+}
+
+fn first_hunk_line_for_side(file_diff: &FileDiff, is_before: bool) -> Option<&str> {
+    let first_hunk = file_diff.hunks.first()?;
+    for line in &first_hunk.lines {
+        let matches_line_one = if is_before {
+            line.old_line_no == Some(1)
+        } else {
+            line.new_line_no == Some(1)
+        };
+        if matches_line_one {
+            return Some(line.content.as_str());
+        }
+    }
+    None
 }
 
 fn highlight_full_side(
     registry: &LanguageRegistry,
     path: &Path,
-    enabled: bool,
+    language_id: Option<&str>,
     source: Option<&str>,
     ranges: &[(u32, u32)],
 ) -> HashMap<u32, Vec<LineHighlightSpan>> {
-    if !enabled || ranges.is_empty() {
-        return HashMap::new();
-    }
-    let Some(text) = source else {
+    let (Some(lang_id), Some(text)) = (language_id, source) else {
         return HashMap::new();
     };
+    if ranges.is_empty() {
+        return HashMap::new();
+    }
     registry
-        .parse_for_path(path, text)
+        .parse_with_id_for_path(lang_id, path, text)
         .ok()
-        .flatten()
         .map_or_else(HashMap::new, |parsed| parsed.highlight_line_ranges(ranges))
 }
 
@@ -306,10 +388,16 @@ fn extend_line_bounds(bounds: &mut Option<(u32, u32)>, line_no: Option<u32>) {
     });
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Internal patch-only hunk highlight helper passes resolved language IDs for before/after sides"
+)]
 fn highlight_hunks_fallback(
     registry: &LanguageRegistry,
     before_path: &Path,
+    before_language_id: Option<&str>,
     after_path: &Path,
+    after_language_id: Option<&str>,
     file_diff: &FileDiff,
     need_before: bool,
     need_after: bool,
@@ -317,10 +405,14 @@ fn highlight_hunks_fallback(
 ) {
     for (hunk_idx, hunk) in file_diff.hunks.iter().enumerate() {
         if need_after {
-            highlight_hunk_side(registry, after_path, hunk_idx, hunk, false, out);
+            if let Some(lang_id) = after_language_id {
+                highlight_hunk_side(registry, after_path, lang_id, hunk_idx, hunk, false, out);
+            }
         }
         if need_before && hunk.lines.iter().any(|l| l.kind == DiffLineKind::Removed) {
-            highlight_hunk_side(registry, before_path, hunk_idx, hunk, true, out);
+            if let Some(lang_id) = before_language_id {
+                highlight_hunk_side(registry, before_path, lang_id, hunk_idx, hunk, true, out);
+            }
         }
     }
 }
@@ -328,6 +420,7 @@ fn highlight_hunks_fallback(
 fn highlight_hunk_side(
     registry: &LanguageRegistry,
     path: &Path,
+    language_id: &str,
     hunk_idx: usize,
     hunk: &Hunk,
     is_before: bool,
@@ -358,7 +451,7 @@ fn highlight_hunk_side(
     if synth_line == 0 || line_map.is_empty() {
         return;
     }
-    let Ok(Some(parsed)) = registry.parse_for_path(path, &buffer) else {
+    let Ok(parsed) = registry.parse_with_id_for_path(language_id, path, &buffer) else {
         return;
     };
     let per_line = parsed.highlight_line_ranges(&[(1, synth_line)]);

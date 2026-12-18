@@ -15,7 +15,7 @@ use crate::highlight::{
     HighlightSpan, LineHighlightSpan, extract_highlight_line_ranges, extract_highlight_spans,
 };
 use crate::queries::{CaptureKind, SymbolKind};
-use crate::support::LanguageSemantics;
+use crate::support::{LanguageSemantics, LanguageTier};
 
 /// 1-based line and byte span of an AST node within a source file.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -153,26 +153,33 @@ impl EnclosingSymbol {
 #[derive(Debug)]
 pub struct ParsedFile<'a> {
     language_id: &'static str,
+    tier: LanguageTier,
     source: &'a str,
     tree: Tree,
-    semantic_query: &'a Query,
-    symbols_query: &'a Query,
+    semantic_query: Option<&'a Query>,
+    symbols_query: Option<&'a Query>,
     highlights_query: Option<&'a Query>,
     semantics: LanguageSemantics,
 }
 
 impl<'a> ParsedFile<'a> {
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "Internal constructor receives precompiled optional queries and metadata from LanguageRegistry"
+    )]
     pub(crate) const fn new(
         language_id: &'static str,
+        tier: LanguageTier,
         source: &'a str,
         tree: Tree,
-        semantic_query: &'a Query,
-        symbols_query: &'a Query,
+        semantic_query: Option<&'a Query>,
+        symbols_query: Option<&'a Query>,
         highlights_query: Option<&'a Query>,
         semantics: LanguageSemantics,
     ) -> Self {
         Self {
             language_id,
+            tier,
             source,
             tree,
             semantic_query,
@@ -186,6 +193,24 @@ impl<'a> ParsedFile<'a> {
     #[must_use]
     pub const fn language_id(&self) -> &'static str {
         self.language_id
+    }
+
+    /// Returns the capability [`LanguageTier`] of the language pack that parsed this file.
+    #[must_use]
+    pub const fn tier(&self) -> LanguageTier {
+        self.tier
+    }
+
+    /// Returns `true` if this language pack includes a compiled `semantic.scm` query.
+    #[must_use]
+    pub const fn has_semantic_query(&self) -> bool {
+        self.semantic_query.is_some()
+    }
+
+    /// Returns `true` if this language pack includes a compiled `symbols.scm` query.
+    #[must_use]
+    pub const fn has_symbols_query(&self) -> bool {
+        self.symbols_query.is_some()
     }
 
     /// Returns the declarative [`LanguageSemantics`] metadata of the language pack.
@@ -235,12 +260,18 @@ impl<'a> ParsedFile<'a> {
     }
 
     fn collect_semantic_captures(&self, filter_kind: Option<CaptureKind>) -> Vec<SemanticCapture> {
-        let capture_names = self.semantic_query.capture_names();
+        if !self.tier.supports_semantic_analysis() {
+            return Vec::new();
+        }
+        let Some(semantic_query) = self.semantic_query else {
+            return Vec::new();
+        };
+        let capture_names = semantic_query.capture_names();
         let mut cursor = QueryCursor::new();
         let mut captures = Vec::new();
         let source_bytes = self.source.as_bytes();
 
-        let mut matches = cursor.matches(self.semantic_query, self.tree.root_node(), source_bytes);
+        let mut matches = cursor.matches(semantic_query, self.tree.root_node(), source_bytes);
         while let Some(query_match) = matches.next() {
             for capture in query_match.captures {
                 let Some(name) = capture_names.get(capture.index as usize) else {
@@ -304,7 +335,10 @@ impl<'a> ParsedFile<'a> {
     }
 
     fn collect_symbols(&self, line_filter: Option<u32>) -> Vec<EnclosingSymbol> {
-        let capture_names = self.symbols_query.capture_names();
+        let Some(symbols_query) = self.symbols_query else {
+            return Vec::new();
+        };
+        let capture_names = symbols_query.capture_names();
         let mut cursor = QueryCursor::new();
         if let Some(line) = line_filter {
             let row = usize::try_from(line.saturating_sub(1)).unwrap_or(usize::MAX);
@@ -314,7 +348,7 @@ impl<'a> ParsedFile<'a> {
         let mut symbols = Vec::new();
         let source_bytes = self.source.as_bytes();
 
-        let mut matches = cursor.matches(self.symbols_query, self.tree.root_node(), source_bytes);
+        let mut matches = cursor.matches(symbols_query, self.tree.root_node(), source_bytes);
         while let Some(query_match) = matches.next() {
             let mut primary: Option<(SymbolKind, Node<'_>)> = None;
             let mut name_node: Option<Node<'_>> = None;
@@ -379,14 +413,32 @@ impl<'a> ParsedFile<'a> {
     /// Runs a single-pass Tier 2 AST extraction over this parsed file, producing test
     /// functions, catch blocks, symbol visibilities, function complexity metrics, and
     /// optional normalized block fingerprints.
+    ///
+    /// For [`LanguageTier::StructuredData`] packs (or packs without semantic queries), returns
+    /// an empty [`FileAstAnalysis`] while preserving `language_id` and `has_syntax_errors`.
     #[must_use]
     pub fn analyze(&self, options: AstAnalysisOptions) -> FileAstAnalysis {
+        let (true, Some(semantic_query), Some(symbols_query)) = (
+            self.tier.supports_semantic_analysis(),
+            self.semantic_query,
+            self.symbols_query,
+        ) else {
+            return FileAstAnalysis {
+                language_id: self.language_id,
+                has_syntax_errors: self.tree.root_node().has_error(),
+                test_functions: Vec::new(),
+                catch_blocks: Vec::new(),
+                symbol_visibilities: Vec::new(),
+                function_metrics: Vec::new(),
+                block_fingerprints: Vec::new(),
+            };
+        };
         analyze_parsed_file(
             self.language_id,
             self.source,
             self.tree.root_node(),
-            self.semantic_query,
-            self.symbols_query,
+            semantic_query,
+            symbols_query,
             self.semantics,
             options,
         )
@@ -397,11 +449,18 @@ impl<'a> ParsedFile<'a> {
     /// Callers needing multiple Tier 2 views on the same file should prefer [`Self::analyze`].
     #[must_use]
     pub fn test_functions(&self) -> Vec<TestFunctionInfo> {
+        if !self.tier.supports_semantic_analysis() {
+            return Vec::new();
+        }
+        let (Some(semantic_query), Some(symbols_query)) = (self.semantic_query, self.symbols_query)
+        else {
+            return Vec::new();
+        };
         extract_test_functions_only(
             self.source,
             self.tree.root_node(),
-            self.semantic_query,
-            self.symbols_query,
+            semantic_query,
+            symbols_query,
         )
     }
 
@@ -410,10 +469,16 @@ impl<'a> ParsedFile<'a> {
     /// Callers needing multiple Tier 2 views on the same file should prefer [`Self::analyze`].
     #[must_use]
     pub fn catch_blocks(&self) -> Vec<CatchBlockInfo> {
+        if !self.tier.supports_semantic_analysis() {
+            return Vec::new();
+        }
+        let Some(semantic_query) = self.semantic_query else {
+            return Vec::new();
+        };
         extract_catch_blocks_only(
             self.source,
             self.tree.root_node(),
-            self.semantic_query,
+            semantic_query,
             self.semantics,
         )
     }
@@ -423,11 +488,18 @@ impl<'a> ParsedFile<'a> {
     /// Callers needing multiple Tier 2 views on the same file should prefer [`Self::analyze`].
     #[must_use]
     pub fn symbol_visibilities(&self) -> Vec<SymbolVisibility> {
+        if !self.tier.supports_semantic_analysis() {
+            return Vec::new();
+        }
+        let (Some(semantic_query), Some(symbols_query)) = (self.semantic_query, self.symbols_query)
+        else {
+            return Vec::new();
+        };
         extract_symbol_visibilities_only(
             self.source,
             self.tree.root_node(),
-            self.semantic_query,
-            self.symbols_query,
+            semantic_query,
+            symbols_query,
             self.semantics,
         )
     }
@@ -438,11 +510,18 @@ impl<'a> ParsedFile<'a> {
     /// Callers needing multiple Tier 2 views on the same file should prefer [`Self::analyze`].
     #[must_use]
     pub fn function_metrics(&self) -> Vec<FunctionMetrics> {
+        if !self.tier.supports_semantic_analysis() {
+            return Vec::new();
+        }
+        let (Some(semantic_query), Some(symbols_query)) = (self.semantic_query, self.symbols_query)
+        else {
+            return Vec::new();
+        };
         extract_function_metrics_only(
             self.source,
             self.tree.root_node(),
-            self.semantic_query,
-            self.symbols_query,
+            semantic_query,
+            symbols_query,
         )
     }
 
@@ -452,12 +531,19 @@ impl<'a> ParsedFile<'a> {
     /// Callers needing multiple Tier 2 views on the same file should prefer [`Self::analyze`].
     #[must_use]
     pub fn block_fingerprints(&self, min_lines: usize, min_tokens: usize) -> Vec<BlockFingerprint> {
+        if !self.tier.supports_semantic_analysis() {
+            return Vec::new();
+        }
+        let (Some(semantic_query), Some(symbols_query)) = (self.semantic_query, self.symbols_query)
+        else {
+            return Vec::new();
+        };
         extract_block_fingerprints_only(
             self.language_id,
             self.source,
             self.tree.root_node(),
-            self.semantic_query,
-            self.symbols_query,
+            semantic_query,
+            symbols_query,
             min_lines,
             min_tokens,
         )

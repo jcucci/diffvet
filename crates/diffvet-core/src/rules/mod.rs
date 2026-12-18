@@ -14,7 +14,7 @@ pub mod tier1;
 pub mod tier2;
 
 use std::cmp::Reverse;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -25,7 +25,10 @@ use crate::analysis::{AnalysisReport, build_analysis_report_with_analyzers};
 use crate::analyzer::run_analyzers;
 use crate::config::glob::{GlobSet, matches_any_glob};
 use crate::config::rules::{DEFAULT_DUPLICATE_MIN_LINES, DEFAULT_DUPLICATE_MIN_TOKENS};
-use crate::config::{Config, FindingRuleId, RuleConfig, RuleId, RuleSeverity, RuleThresholds};
+use crate::config::{
+    CompiledLanguageOverrides, Config, FindingRuleId, RuleConfig, RuleId, RuleSeverity,
+    RuleThresholds,
+};
 use crate::diff::{DiffSet, FileDiff, HunkId};
 
 pub use ast_diff::{AstDiffRunner, AstDiffSet, AstFileDiff, AstSkipReason, HunkLineMap};
@@ -154,6 +157,8 @@ pub struct AnalysisContext<'a> {
     config: &'a Config,
     heuristics: &'a HeuristicRegistry,
     compiled_ignores: Option<&'a BTreeMap<RuleId, GlobSet>>,
+    compiled_language_overrides: Option<&'a CompiledLanguageOverrides>,
+    detected_content_languages: Option<&'a HashMap<&'a Path, &'static str>>,
     ast: Option<&'a AstDiffSet>,
 }
 
@@ -177,6 +182,8 @@ impl<'a> AnalysisContext<'a> {
             config,
             heuristics,
             compiled_ignores: None,
+            compiled_language_overrides: None,
+            detected_content_languages: None,
             ast: None,
         }
     }
@@ -193,6 +200,8 @@ impl<'a> AnalysisContext<'a> {
         config: &'a Config,
         heuristics: &'a HeuristicRegistry,
         compiled_ignores: &'a BTreeMap<RuleId, GlobSet>,
+        compiled_language_overrides: &'a CompiledLanguageOverrides,
+        detected_content_languages: &'a HashMap<&'a Path, &'static str>,
         ast: Option<&'a AstDiffSet>,
     ) -> Self {
         Self {
@@ -200,6 +209,8 @@ impl<'a> AnalysisContext<'a> {
             config,
             heuristics,
             compiled_ignores: Some(compiled_ignores),
+            compiled_language_overrides: Some(compiled_language_overrides),
+            detected_content_languages: Some(detected_content_languages),
             ast,
         }
     }
@@ -228,10 +239,51 @@ impl<'a> AnalysisContext<'a> {
         self.ast
     }
 
-    /// Looks up the registered [`LanguageHeuristics`] profile for `path`, if any.
+    /// Looks up the registered [`LanguageHeuristics`] profile for `path`, honoring configured
+    /// `[languages.overrides]` first, then filename/extension heuristics, then detected AST or
+    /// shebang language identity.
     #[must_use]
     pub fn language_for_path(&self, path: &Path) -> Option<&'a LanguageHeuristics> {
-        self.heuristics.language_for_path(path)
+        let override_id = match self.compiled_language_overrides {
+            Some(compiled) => compiled.resolve(path),
+            None => self.config.languages.resolve_override(path),
+        };
+        if let Some(lang_id) = override_id {
+            // Explicit overrides are authoritative: never fall through to extension heuristics
+            // when the overridden language has no Tier 1 heuristic profile (e.g., StructuredData).
+            return self.heuristics.language_by_id(lang_id);
+        }
+
+        if let Some(profile) = self.heuristics.language_for_path(path) {
+            return Some(profile);
+        }
+
+        if let Some(detected) = self.detected_content_languages {
+            return detected
+                .get(path)
+                .and_then(|&lang_id| self.heuristics.language_by_id(lang_id));
+        }
+
+        if let Some(ast_file) = self.ast.and_then(|ast| ast.file_for_path(path)) {
+            if let Some(profile) = self.heuristics.language_by_id(ast_file.language_id) {
+                return Some(profile);
+            }
+        }
+
+        if let Some(file) = self.diff.files.iter().find(|file| file.path == path) {
+            let content = file
+                .after_content_utf8()
+                .or_else(|| file.before_content_utf8());
+            if let Some(source) = content {
+                if let Ok(registry) = LanguageRegistry::shared_defaults() {
+                    if let Some(pack) = registry.for_shebang(source) {
+                        return self.heuristics.language_by_id(pack.id());
+                    }
+                }
+            }
+        }
+
+        None
     }
 
     /// Returns the resolved [`RuleConfig`] for `rule_id`.
@@ -503,12 +555,13 @@ impl RuleEngine {
             }
         }
 
+        let compiled_language_overrides = config.languages.compile_overrides();
+
         let ast_diff = if needs_ast && !diff.is_empty() {
             let registry = self
                 .custom_languages
                 .as_ref()
                 .or_else(|| LanguageRegistry::shared_defaults().ok());
-
             registry.map(|reg| {
                 let (duplicate_min_lines, duplicate_min_tokens) =
                     match config.rules.get(RuleId::CodeDuplicateBlock).thresholds {
@@ -523,17 +576,24 @@ impl RuleEngine {
                     duplicate_min_lines,
                     duplicate_min_tokens,
                 };
-                AstDiffRunner::with_options(reg, options).run(diff)
+                AstDiffRunner::with_options(reg, options)
+                    .with_language_overrides(&compiled_language_overrides)
+                    .run(diff)
             })
         } else {
             None
         };
+
+        let detected_content_languages =
+            self.detect_content_languages(diff, &compiled_language_overrides, ast_diff.as_ref());
 
         let ctx = AnalysisContext::with_engine_state(
             diff,
             config,
             &self.heuristics,
             &compiled_ignores,
+            &compiled_language_overrides,
+            &detected_content_languages,
             ast_diff.as_ref(),
         );
         let mut findings = Vec::new();
@@ -570,5 +630,50 @@ impl RuleEngine {
         });
 
         (findings, ast_diff, analyzer_output)
+    }
+
+    fn detect_content_languages<'a>(
+        &self,
+        diff: &'a DiffSet,
+        compiled_overrides: &CompiledLanguageOverrides,
+        ast_diff: Option<&AstDiffSet>,
+    ) -> HashMap<&'a Path, &'static str> {
+        let mut detected: HashMap<&'a Path, &'static str> = HashMap::new();
+        if let Some(ast) = ast_diff {
+            for ast_file in &ast.files {
+                if let Some(diff_file) = diff.files.get(ast_file.file_index) {
+                    detected.insert(diff_file.path.as_path(), ast_file.language_id);
+                }
+            }
+        }
+
+        // Only initialize the shared Tree-sitter registry lazily when an unmatched file actually
+        // carries content to sniff so Tier-1-only runs pay zero query compilation overhead.
+        let mut registry: Option<&LanguageRegistry> = self.custom_languages.as_ref();
+        let mut tried_defaults = registry.is_some();
+
+        for file in &diff.files {
+            let path = file.path.as_path();
+            if detected.contains_key(path)
+                || compiled_overrides.resolve(path).is_some()
+                || self.heuristics.language_for_path(path).is_some()
+            {
+                continue;
+            }
+            let Some(source) = file
+                .after_content_utf8()
+                .or_else(|| file.before_content_utf8())
+            else {
+                continue;
+            };
+            if !tried_defaults {
+                tried_defaults = true;
+                registry = LanguageRegistry::shared_defaults().ok();
+            }
+            if let Some(pack) = registry.and_then(|reg| reg.for_shebang(source)) {
+                detected.insert(path, pack.id());
+            }
+        }
+        detected
     }
 }

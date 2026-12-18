@@ -8,9 +8,11 @@
 use std::path::{Path, PathBuf};
 
 use diffvet_langs::{
-    AstAnalysisOptions, FileAstAnalysis, HunkAstKind, HunkLineSpan, LanguageRegistry, TextSpan,
+    AstAnalysisOptions, FileAstAnalysis, HunkAstKind, HunkLineSpan, LangError, LanguageRegistry,
+    TextSpan,
 };
 
+use crate::config::CompiledLanguageOverrides;
 use crate::diff::{DiffLineKind, DiffSet, FileDiff, FileStatus, HunkId};
 
 use super::helpers::is_test_file;
@@ -451,6 +453,7 @@ impl AstDiffSet {
 pub struct AstDiffRunner<'a> {
     registry: &'a LanguageRegistry,
     options: AstAnalysisOptions,
+    language_overrides: Option<&'a CompiledLanguageOverrides>,
 }
 
 impl<'a> AstDiffRunner<'a> {
@@ -460,6 +463,7 @@ impl<'a> AstDiffRunner<'a> {
         Self {
             registry,
             options: AstAnalysisOptions::default(),
+            language_overrides: None,
         }
     }
 
@@ -467,7 +471,22 @@ impl<'a> AstDiffRunner<'a> {
     /// duplicate-block `min_lines` and `min_tokens` thresholds).
     #[must_use]
     pub const fn with_options(registry: &'a LanguageRegistry, options: AstAnalysisOptions) -> Self {
-        Self { registry, options }
+        Self {
+            registry,
+            options,
+            language_overrides: None,
+        }
+    }
+
+    /// Attaches compiled `[languages.overrides]` glob mappings so matched paths resolve to
+    /// their configured language pack before filename, extension, or shebang detection.
+    #[must_use]
+    pub const fn with_language_overrides(
+        mut self,
+        overrides: &'a CompiledLanguageOverrides,
+    ) -> Self {
+        self.language_overrides = Some(overrides);
+        self
     }
 
     /// Parses all supported modified/added files in `diff` once per version (`before`/`after`)
@@ -508,19 +527,19 @@ impl<'a> AstDiffRunner<'a> {
             FileStatus::Added | FileStatus::Modified | FileStatus::Renamed => {}
         }
 
-        if self.registry.for_path(&file.path).is_none() {
-            return Err(AstSkipReason::UnsupportedLanguage);
-        }
+        let after_override = self
+            .language_overrides
+            .and_then(|overrides| overrides.resolve(&file.path));
 
-        let after_source = file
-            .after_content_utf8()
-            .ok_or(AstSkipReason::MissingContent)?;
+        let Some(after_source) = file.after_content_utf8() else {
+            return if after_override.is_some() || self.registry.for_path(&file.path).is_some() {
+                Err(AstSkipReason::MissingContent)
+            } else {
+                Err(AstSkipReason::UnsupportedLanguage)
+            };
+        };
 
-        let after_parsed = self
-            .registry
-            .parse_for_path(&file.path, after_source)
-            .map_err(|_| AstSkipReason::ParseFailed)?
-            .ok_or(AstSkipReason::UnsupportedLanguage)?;
+        let after_parsed = self.parse_side(&file.path, after_override, after_source)?;
 
         if after_parsed.has_syntax_errors() {
             return Err(AstSkipReason::SyntaxErrors);
@@ -530,49 +549,63 @@ impl<'a> AstDiffRunner<'a> {
             (None, Vec::new())
         } else if let Some(before_source) = file.before_content_utf8() {
             let before_path = file.old_path.as_deref().unwrap_or(file.path.as_path());
-            let before_parsed = match self.registry.parse_for_path(before_path, before_source) {
-                Ok(Some(parsed)) => parsed,
-                Ok(None) if before_path != file.path.as_path() => self
-                    .registry
-                    .parse_for_path(&file.path, before_source)
-                    .map_err(|_| AstSkipReason::ParseFailed)?
-                    .ok_or(AstSkipReason::UnsupportedLanguage)?,
-                Ok(None) => return Err(AstSkipReason::UnsupportedLanguage),
-                Err(_) => return Err(AstSkipReason::ParseFailed),
+            let before_override = self
+                .language_overrides
+                .and_then(|overrides| overrides.resolve(before_path));
+            let before_parsed = match self.parse_side(before_path, before_override, before_source) {
+                Ok(parsed) => {
+                    if parsed.has_syntax_errors() {
+                        return Err(AstSkipReason::SyntaxErrors);
+                    }
+                    Some(parsed)
+                }
+                Err(AstSkipReason::UnsupportedLanguage) => {
+                    // Handles both renames from an unsupported extension and existing
+                    // extensionless scripts that newly gained a `#!` shebang on the after-side.
+                    match self.registry.parse_with_id_for_path(
+                        after_parsed.language_id(),
+                        before_path,
+                        before_source,
+                    ) {
+                        Ok(parsed) if !parsed.has_syntax_errors() => Some(parsed),
+                        _ => None,
+                    }
+                }
+                Err(reason) => return Err(reason),
             };
 
-            if before_parsed.has_syntax_errors() {
-                return Err(AstSkipReason::SyntaxErrors);
+            if let Some(before_parsed) = before_parsed {
+                let hunk_spans: Vec<HunkLineSpan> = file
+                    .hunks
+                    .iter()
+                    .map(|hunk| {
+                        HunkLineSpan::from_counts(
+                            hunk.old_start,
+                            hunk.old_count,
+                            hunk.new_start,
+                            hunk.new_count,
+                        )
+                    })
+                    .collect();
+                let kinds = before_parsed.classify_hunks_against(&after_parsed, &hunk_spans);
+                let hunk_ast_kinds = file
+                    .hunks
+                    .iter()
+                    .zip(kinds)
+                    .map(|(hunk, kind)| (hunk.id.clone(), kind))
+                    .collect();
+
+                // Before-trees do not need block fingerprints (duplicates are compared against
+                // after-tree blocks across the diff and modified files).
+                let before_analysis = before_parsed.analyze(AstAnalysisOptions {
+                    collect_fingerprints: false,
+                    ..self.options
+                });
+
+                (Some(before_analysis), hunk_ast_kinds)
+            } else {
+                (None, Vec::new())
             }
-
-            let hunk_spans: Vec<HunkLineSpan> = file
-                .hunks
-                .iter()
-                .map(|hunk| {
-                    HunkLineSpan::from_counts(
-                        hunk.old_start,
-                        hunk.old_count,
-                        hunk.new_start,
-                        hunk.new_count,
-                    )
-                })
-                .collect();
-            let kinds = before_parsed.classify_hunks_against(&after_parsed, &hunk_spans);
-            let hunk_ast_kinds = file
-                .hunks
-                .iter()
-                .zip(kinds)
-                .map(|(hunk, kind)| (hunk.id.clone(), kind))
-                .collect();
-
-            // Before-trees do not need block fingerprints (duplicates are compared against
-            // after-tree blocks across the diff and modified files).
-            let before_analysis = before_parsed.analyze(AstAnalysisOptions {
-                collect_fingerprints: false,
-                ..self.options
-            });
-
-            (Some(before_analysis), hunk_ast_kinds)
         } else {
             (None, Vec::new())
         };
@@ -591,6 +624,35 @@ impl<'a> AstDiffRunner<'a> {
             hunks,
             hunk_ast_kinds,
         })
+    }
+
+    fn parse_side<'src>(
+        &self,
+        path: &Path,
+        language_override: Option<&str>,
+        source: &'src str,
+    ) -> Result<diffvet_langs::ParsedFile<'src>, AstSkipReason>
+    where
+        'a: 'src,
+    {
+        if let Some(language_id) = language_override {
+            return self
+                .registry
+                .parse_with_id_for_path(language_id, path, source)
+                .map_err(|err| match err {
+                    LangError::UnsupportedLanguage { .. } => AstSkipReason::UnsupportedLanguage,
+                    LangError::DuplicateLanguageId { .. }
+                    | LangError::GrammarLoad { .. }
+                    | LangError::ParseFailed { .. }
+                    | LangError::QueryCompile { .. }
+                    | LangError::MissingQuery { .. } => AstSkipReason::ParseFailed,
+                });
+        }
+
+        self.registry
+            .parse_for_path(path, source)
+            .map_err(|_| AstSkipReason::ParseFailed)?
+            .ok_or(AstSkipReason::UnsupportedLanguage)
     }
 }
 

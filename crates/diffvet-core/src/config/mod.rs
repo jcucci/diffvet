@@ -12,6 +12,7 @@ pub mod diff;
 pub mod error;
 pub(crate) mod glob;
 pub mod keybindings;
+pub mod languages;
 pub mod mechanical;
 pub mod output;
 pub mod rules;
@@ -31,6 +32,7 @@ pub use analyzers::{AnalyzerConfig, DEFAULT_ANALYZER_TIMEOUT_MS};
 pub use diff::{DiffAlgorithm, DiffConfig};
 pub use error::{ConfigError, ConfigSource, KeyConflictKind};
 pub use keybindings::{KeyAction, KeyChord, KeyCode, KeyModifiers, KeyStroke, KeybindingsConfig};
+pub use languages::{CompiledLanguageOverrides, LanguagesConfig, suggest_language_id};
 pub use mechanical::MechanicalConfig;
 pub use output::{OutputConfig, OutputTarget};
 pub use rules::{
@@ -44,6 +46,7 @@ use aidlc::RawAidlcConfig;
 use analyzers::{RawAnalyzerConfig, merge_raw_analyzers};
 use diff::RawDiffConfig;
 use keybindings::KeybindingsBuilder;
+use languages::RawLanguagesConfig;
 use mechanical::RawMechanicalConfig;
 use output::RawOutputConfig;
 use rules::RawRuleEntry;
@@ -78,6 +81,9 @@ pub struct Config {
     /// Optional out-of-process Deep Analyzer sidecars (`[[analyzers]]`).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub analyzers: Vec<AnalyzerConfig>,
+    /// Glob-to-language-ID detection overrides (`[languages.overrides]`).
+    #[serde(default, skip_serializing_if = "LanguagesConfig::is_empty")]
+    pub languages: LanguagesConfig,
 }
 
 /// Resolved [`Config`] paired with the config file paths that contributed to it.
@@ -174,6 +180,8 @@ struct RawConfig {
     keybindings: Option<BTreeMap<String, String>>,
     #[serde(default)]
     analyzers: Option<Vec<RawAnalyzerConfig>>,
+    #[serde(default)]
+    languages: Option<RawLanguagesConfig>,
 }
 
 impl Config {
@@ -324,6 +332,12 @@ fn apply_toml_str(
     }
     if let Some(raw_kb) = raw.keybindings {
         keybindings.merge_raw(raw_kb, &source)?;
+    }
+    if let Some(languages) = raw.languages {
+        let is_repo_layer = matches!(layer, ConfigLayer::Repo);
+        config
+            .languages
+            .merge_raw(languages, &source, is_repo_layer)?;
     }
 
     Ok(())
@@ -594,6 +608,11 @@ approve_prompt = "Code review approved via diffvet. Proceed with committing thes
 # ignore = ["**/Generated/**"]
 # [analyzers.rules]
 # "roslyn.CS0168" = "off"
+
+# Optional language detection glob overrides (run `diffvet languages` to see valid IDs):
+# [languages.overrides]
+# "*.csx" = "csharp"
+# "scripts/*" = "python"
 
 # Personal defaults (configured in ~/.config/diffvet/config.toml):
 #

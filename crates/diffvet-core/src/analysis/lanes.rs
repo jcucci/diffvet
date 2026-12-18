@@ -86,6 +86,7 @@ pub fn build_analysis_report_with_analyzers(
     let ast_by_index: HashMap<usize, &AstFileDiff> = ast
         .map(|set| set.files.iter().map(|af| (af.file_index, af)).collect())
         .unwrap_or_default();
+    let language_overrides = config.languages.compile_overrides();
 
     let mut files = Vec::with_capacity(diff.files.len());
     for (file_index, file) in diff.files.iter().enumerate() {
@@ -105,6 +106,7 @@ pub fn build_analysis_report_with_analyzers(
             &hunk_findings,
             ast_file,
             heuristics,
+            &language_overrides,
             &mechanical,
             file_has_breaking_api,
             &breaking_api_hunks,
@@ -138,11 +140,17 @@ fn classify_file(
     hunk_findings: &HashMap<&HunkId, Vec<usize>>,
     ast_file: Option<&AstFileDiff>,
     heuristics: &HeuristicRegistry,
+    language_overrides: &crate::config::CompiledLanguageOverrides,
     mechanical: &MechanicalClassifier,
     file_has_breaking_api: bool,
     breaking_api_hunks: &HashSet<&HunkId>,
 ) -> FileAnalysis {
-    let profile = heuristics.language_for_path(&file.path);
+    let profile = match language_overrides.resolve(&file.path) {
+        Some(id) => heuristics.language_by_id(id),
+        None => heuristics
+            .language_for_path(&file.path)
+            .or_else(|| ast_file.and_then(|af| heuristics.language_by_id(af.language_id))),
+    };
     let file_is_test = is_test_file(&file.path, profile);
     let file_is_security = is_security_sensitive_file(&file.path);
     let file_mechanical_state = mechanical.prepare_file(file, all_files, heuristics);
