@@ -6,7 +6,7 @@ use crate::diff::{DiffLineKind, FileStatus, HunkId};
 use crate::rules::helpers::{
     consume_removed_match, hunk_line_starts_cfg_test_mod, is_doc_file, is_ident_byte,
     is_rust_test_line, is_test_file, removed_line_counts, rust_cfg_test_start_line,
-    single_quote_mode, split_line_code_and_comments,
+    single_quote_mode, split_line_code_and_comments, strip_string_literal_contents,
 };
 use crate::rules::heuristics::{LanguageHeuristics, SyntaxHook};
 use crate::rules::{AnalysisContext, Finding, Rule, RuleCategory};
@@ -154,7 +154,77 @@ fn is_debug_log_call(line: &str, profile: &LanguageHeuristics) -> bool {
         return true;
     }
 
-    profile.has_hook(SyntaxHook::BarePrintCall) && has_bare_print_call(code)
+    if profile.has_hook(SyntaxHook::BarePrintCall) && has_bare_print_call(code) {
+        return true;
+    }
+
+    profile.has_hook(SyntaxHook::RubyDebugPrint)
+        && has_ruby_p_debug_call(&strip_string_literal_contents(
+            code,
+            single_quote_mode(Some(profile)),
+        ))
+}
+
+fn has_ruby_p_debug_call(code: &str) -> bool {
+    let bytes = code.as_bytes();
+    let mut start = 0;
+    while let Some(rel) = code[start..].find('p') {
+        let idx = start + rel;
+        start = idx + 1;
+        let before_ok = idx == 0
+            || (!is_ident_byte(bytes[idx - 1]) && bytes[idx - 1] != b'.' && bytes[idx - 1] != b':');
+        if !before_ok || preceding_word(&code[..idx]) == "def" {
+            continue;
+        }
+        if ruby_p_tail_looks_like_debug_call(&code[idx + 1..]) {
+            return true;
+        }
+    }
+    false
+}
+
+fn preceding_word(prefix: &str) -> &str {
+    prefix
+        .trim_end()
+        .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .next()
+        .unwrap_or("")
+}
+
+fn ruby_p_tail_looks_like_debug_call(after: &str) -> bool {
+    if after.starts_with('(') {
+        return true;
+    }
+    let Some(rest) = after.strip_prefix(' ').or_else(|| after.strip_prefix('\t')) else {
+        return false;
+    };
+    let arg = rest.trim_start();
+    // Ignore assignments (`p = 1`), binary ops (`p + 1`, `p == 2`), and trailing keywords (`p if ...`).
+    if arg.is_empty()
+        || arg.starts_with([
+            '=', '+', '-', '*', '/', '%', '<', '>', '!', '&', '|', '^', '?', ',', ')', ']', '}',
+            ';',
+        ])
+    {
+        return false;
+    }
+    let first_word = arg
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .next()
+        .unwrap_or("");
+    !matches!(
+        first_word,
+        "if" | "unless"
+            | "while"
+            | "until"
+            | "and"
+            | "or"
+            | "in"
+            | "do"
+            | "then"
+            | "end"
+            | "rescue"
+    )
 }
 
 fn has_bare_print_call(code: &str) -> bool {

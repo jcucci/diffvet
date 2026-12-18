@@ -2217,16 +2217,15 @@ fn is_block_container_kind(kind: &str) -> bool {
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(feature = "lang-rust", feature = "lang-python")))]
 mod tests {
     use std::path::Path;
 
     use crate::LanguageRegistry;
 
-    use super::{
-        GroupingDiffLine, GroupingHunkInput, GroupingLineKind, HunkGroupReason,
-        HunkGroupingOptions, apply_slider_shifts_to_lines,
-    };
+    use super::{GroupingDiffLine, GroupingHunkInput, GroupingLineKind, HunkGroupingOptions};
+    #[cfg(feature = "lang-rust")]
+    use super::{HunkGroupReason, apply_slider_shifts_to_lines};
 
     fn ctx(old: u32, new: u32, content: &str) -> GroupingDiffLine<'_> {
         GroupingDiffLine {
@@ -2255,6 +2254,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "lang-rust")]
     #[test]
     fn slider_refinement_aligns_misaligned_closing_brace_in_rust() {
         let before = "fn first() {\n    a();\n}\n\nfn third() {\n    c();\n}\n";
@@ -2304,6 +2304,7 @@ mod tests {
         assert_eq!(refined[6], add(7, "}"));
     }
 
+    #[cfg(feature = "lang-rust")]
     #[test]
     fn wrapped_block_collapses_reindented_interior_in_rust_and_preserves_line_numbers() {
         let before =
@@ -2350,6 +2351,7 @@ mod tests {
         assert_eq!(block.new_line_span, Some((3, 5)));
     }
 
+    #[cfg(feature = "lang-python")]
     #[test]
     fn python_semantic_indentation_shift_is_never_collapsed() {
         // Indenting `save_all(items)` moves it INTO the existing `for` loop — a semantic change!
@@ -2390,6 +2392,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "lang-python")]
     #[test]
     fn python_wrapping_in_new_if_collapses_unchanged_interior() {
         let before =
@@ -2439,6 +2442,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "lang-rust")]
     #[test]
     fn orphan_closing_brace_hunk_groups_with_opening_if_hunk() {
         let before = "fn run(ok: bool) {\n    a();\n    b();\n    c();\n    d();\n    e();\n    f();\n    g();\n    h();\n}\n";
@@ -2485,6 +2489,7 @@ mod tests {
         assert_eq!(result.groups[0].reason, HunkGroupReason::OrphanDelimiter);
     }
 
+    #[cfg(feature = "lang-rust")]
     #[test]
     fn multiline_string_literal_reindent_is_not_collapsed() {
         let before = "fn msg() -> &'static str {\n    let s = \"\nhello\nworld\n\";\n    s\n}\n";

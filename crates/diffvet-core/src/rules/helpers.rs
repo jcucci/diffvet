@@ -273,6 +273,46 @@ pub(crate) fn is_hash_directive(trimmed: &str) -> bool {
         || trimmed.starts_with("#nullable")
 }
 
+/// Strips the interior contents of single- and double-quoted string literals from `code`,
+/// preserving the surrounding quote delimiters (e.g., `"skip 'x'"` -> `""`) so structural
+/// keyword hooks cannot false-match text inside string literals.
+#[must_use]
+pub(crate) fn strip_string_literal_contents(
+    code: &str,
+    quote_mode: SingleQuoteMode,
+) -> Cow<'_, str> {
+    if !code.contains(['"', '\'']) {
+        return Cow::Borrowed(code);
+    }
+
+    let mut out = String::with_capacity(code.len());
+    let mut active_quote: Option<char> = None;
+    let mut escaped = false;
+
+    for ch in code.chars() {
+        if let Some(q) = active_quote {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                out.push(ch);
+                active_quote = None;
+            }
+            continue;
+        }
+
+        if ch == '"' || (ch == '\'' && quote_mode == SingleQuoteMode::StringLiteral) {
+            out.push(ch);
+            active_quote = Some(ch);
+        } else {
+            out.push(ch);
+        }
+    }
+
+    Cow::Owned(out)
+}
+
 /// Splits `line` into its non-comment code portion and any comment spans, respecting quoted
 /// string literals, inline `/* ... */` block comments, and the active [`SingleQuoteMode`].
 #[must_use]

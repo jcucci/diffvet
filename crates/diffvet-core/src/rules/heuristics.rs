@@ -276,13 +276,20 @@ pub enum SyntaxHook {
     CSharpSkipAndIgnoreAttr,
     /// JS/TS `<runner>.skip(...)` skip detection (excluding numeric `.skip(n)` iterators).
     JsDotSkipCall,
+    /// Ruby standalone `skip` / `skip "reason"` / `skip(...)` test skip detection.
+    RubyTestSkip,
+    /// Ruby bare `p(...)` / `p <expr>` debug print detection without false-matching variables like `p = 1`.
+    RubyDebugPrint,
+    /// C/C++ `GoogleTest` `DISABLED_` test/suite prefix inside `TEST*` macros without matching production constants.
+    CppGTestDisabled,
 }
 
 /// Declarative Tier 1 heuristic profile for a single language or language family.
 ///
-/// Built-in profiles cover `csharp`, `typescript`, `rust`, `go`, `python`, `bash`, `jvm`, and `cpp`.
-/// Additional languages (such as Ruby, Swift, or PHP) can be registered at runtime via
-/// [`HeuristicRegistry::register_language`] or [`crate::RuleEngine::register_language`].
+/// Built-in profiles cover `csharp`, `typescript`, `rust`, `go`, `python`, `bash`, `java`,
+/// `kotlin`, `cpp`, `ruby`, `php`, `swift`, and `jvm` (Scala). Additional languages can be
+/// registered at runtime via [`HeuristicRegistry::register_language`] or
+/// [`crate::RuleEngine::register_language`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LanguageHeuristics {
     /// Stable lowercase identifier (matching `diffvet-langs` `LanguageSupport::id`, e.g., `"rust"`).
@@ -507,7 +514,8 @@ impl HeuristicRegistry {
     }
 
     /// Creates a [`HeuristicRegistry`] pre-populated with all built-in Tier 1 language profiles
-    /// (`csharp`, `typescript`, `rust`, `go`, `python`, `bash`, `jvm`, `cpp`) and lockfile specs.
+    /// (`csharp`, `typescript`, `rust`, `go`, `python`, `bash`, `java`, `kotlin`, `cpp`, `ruby`,
+    /// `php`, `swift`, `jvm`) and lockfile specs.
     #[must_use]
     pub fn with_builtin_defaults() -> Self {
         let mut registry = Self::new();
@@ -616,7 +624,7 @@ impl HeuristicRegistry {
     }
 }
 
-/// Built-in Tier 1 language profiles aligned with `diffvet-langs` packs plus JVM and C/C++ defaults.
+/// Built-in Tier 1 language profiles aligned with `diffvet-langs` packs plus Scala (`jvm`).
 #[must_use]
 pub fn builtin_language_heuristics() -> Vec<LanguageHeuristics> {
     vec![
@@ -626,12 +634,17 @@ pub fn builtin_language_heuristics() -> Vec<LanguageHeuristics> {
         go_heuristics(),
         python_heuristics(),
         bash_heuristics(),
-        jvm_heuristics(),
+        java_heuristics(),
+        kotlin_heuristics(),
         cpp_heuristics(),
+        ruby_heuristics(),
+        PHP_HEURISTICS,
+        SWIFT_HEURISTICS,
+        jvm_heuristics(),
     ]
 }
 
-/// Built-in dependency lockfile ↔ manifest pairings from `PRD.md` section 4.3.
+/// Built-in dependency lockfile ↔ manifest pairings from `PRD.md` section 4.3 and Wave 1 packs.
 #[must_use]
 pub const fn builtin_lockfile_specs() -> &'static [LockfileSpec] {
     &[
@@ -682,6 +695,51 @@ pub const fn builtin_lockfile_specs() -> &'static [LockfileSpec] {
             manifest_extensions: &[],
             ancestor_manifests: &[],
             allow_descendant_manifests: false,
+        },
+        LockfileSpec {
+            lockfile_name: "gradle.lockfile",
+            expected_manifests_description: "`build.gradle`, `build.gradle.kts`, `libs.versions.toml`, or `pom.xml`",
+            manifest_names: &[
+                "build.gradle",
+                "build.gradle.kts",
+                "settings.gradle",
+                "settings.gradle.kts",
+                "gradle.properties",
+                "libs.versions.toml",
+                "pom.xml",
+            ],
+            manifest_extensions: &["gradle"],
+            ancestor_manifests: &[
+                "settings.gradle",
+                "settings.gradle.kts",
+                "libs.versions.toml",
+                "pom.xml",
+            ],
+            allow_descendant_manifests: true,
+        },
+        LockfileSpec {
+            lockfile_name: "Gemfile.lock",
+            expected_manifests_description: "`Gemfile` or `*.gemspec`",
+            manifest_names: &["Gemfile"],
+            manifest_extensions: &["gemspec"],
+            ancestor_manifests: &[],
+            allow_descendant_manifests: true,
+        },
+        LockfileSpec {
+            lockfile_name: "composer.lock",
+            expected_manifests_description: "`composer.json`",
+            manifest_names: &["composer.json"],
+            manifest_extensions: &[],
+            ancestor_manifests: &[],
+            allow_descendant_manifests: true,
+        },
+        LockfileSpec {
+            lockfile_name: "Package.resolved",
+            expected_manifests_description: "`Package.swift`",
+            manifest_names: &["Package.swift"],
+            manifest_extensions: &[],
+            ancestor_manifests: &["Package.swift"],
+            allow_descendant_manifests: true,
         },
     ]
 }
@@ -913,6 +971,107 @@ const fn bash_heuristics() -> LanguageHeuristics {
         .with_sleeps(BASH_SLEEPS)
 }
 
+const JAVA_STRUCTURED_LOGS: &[CodePattern] = &[
+    CodePattern::substring(".severe(", ".severe("),
+    CodePattern::substring(".fine(", ".fine("),
+    CodePattern::substring(".finer(", ".finer("),
+    CodePattern::substring(".finest(", ".finest("),
+    CodePattern::substring(".entering(", ".entering("),
+    CodePattern::substring(".exiting(", ".exiting("),
+];
+
+const JAVA_DEBUG_LOGS: &[CodePattern] = &[
+    CodePattern::leading("System.out.println", "System.out.println("),
+    CodePattern::leading("System.out.print", "System.out.print("),
+    CodePattern::leading("System.out.printf", "System.out.printf("),
+    CodePattern::leading("System.err.println", "System.err.println("),
+];
+
+const JAVA_COMMENT_SUPPRESSIONS: &[CommentDirective] = &[
+    CommentDirective::contains("NOSONAR", "NOSONAR"),
+    CommentDirective::contains("NOPMD", "NOPMD"),
+    CommentDirective::contains("CHECKSTYLE:OFF", "CHECKSTYLE:OFF"),
+];
+
+const JAVA_CODE_SUPPRESSIONS: &[CodePattern] = &[
+    CodePattern::leading("@SuppressWarnings", "@SuppressWarnings("),
+    CodePattern::leading("@SuppressFBWarnings", "@SuppressFBWarnings("),
+];
+
+const JAVA_STUBS: &[CodePattern] = &[CodePattern::word(
+    "UnsupportedOperationException",
+    "UnsupportedOperationException",
+)];
+
+const JAVA_SLEEPS: &[CodePattern] = &[CodePattern::leading("Thread.sleep", "Thread.sleep(")];
+
+const JAVA_TEST_SKIPS: &[CodePattern] = &[
+    CodePattern::word("@Disabled", "@Disabled"),
+    CodePattern::word("@Ignore", "@Ignore"),
+];
+
+const JAVA_HOOKS: &[SyntaxHook] = &[SyntaxHook::PascalCaseTestSuffixes];
+
+const fn java_heuristics() -> LanguageHeuristics {
+    LanguageHeuristics::new("java", &["java"])
+        .with_structured_logs(JAVA_STRUCTURED_LOGS)
+        .with_debug_logs(JAVA_DEBUG_LOGS)
+        .with_comment_suppressions(JAVA_COMMENT_SUPPRESSIONS)
+        .with_code_suppressions(JAVA_CODE_SUPPRESSIONS)
+        .with_stubs(JAVA_STUBS)
+        .with_sleeps(JAVA_SLEEPS)
+        .with_test_skips(JAVA_TEST_SKIPS)
+        .with_hooks(JAVA_HOOKS)
+}
+
+const KOTLIN_DEBUG_LOGS: &[CodePattern] = &[
+    CodePattern::leading("println", "println("),
+    CodePattern::leading("System.out.println", "System.out.println("),
+];
+
+const KOTLIN_COMMENT_SUPPRESSIONS: &[CommentDirective] = &[
+    CommentDirective::contains("NOSONAR", "NOSONAR"),
+    CommentDirective::contains("ktlint-disable", "ktlint-disable"),
+];
+
+const KOTLIN_CODE_SUPPRESSIONS: &[CodePattern] = &[
+    CodePattern::leading("@Suppress", "@Suppress("),
+    CodePattern::leading("@file:Suppress", "@file:Suppress("),
+    CodePattern::leading("@SuppressWarnings", "@SuppressWarnings("),
+];
+
+const KOTLIN_STUBS: &[CodePattern] = &[
+    CodePattern::leading("TODO()", "TODO("),
+    CodePattern::word("NotImplementedError", "NotImplementedError"),
+    CodePattern::word(
+        "UnsupportedOperationException",
+        "UnsupportedOperationException",
+    ),
+];
+
+const KOTLIN_SLEEPS: &[CodePattern] = &[CodePattern::leading("Thread.sleep", "Thread.sleep(")];
+
+const KOTLIN_TEST_SKIPS: &[CodePattern] = &[
+    CodePattern::word("@Ignore", "@Ignore"),
+    CodePattern::word("@Disabled", "@Disabled"),
+];
+
+const KOTLIN_HOOKS: &[SyntaxHook] = &[
+    SyntaxHook::PascalCaseTestSuffixes,
+    SyntaxHook::BarePrintCall,
+];
+
+const fn kotlin_heuristics() -> LanguageHeuristics {
+    LanguageHeuristics::new("kotlin", &["kt", "kts"])
+        .with_debug_logs(KOTLIN_DEBUG_LOGS)
+        .with_comment_suppressions(KOTLIN_COMMENT_SUPPRESSIONS)
+        .with_code_suppressions(KOTLIN_CODE_SUPPRESSIONS)
+        .with_stubs(KOTLIN_STUBS)
+        .with_sleeps(KOTLIN_SLEEPS)
+        .with_test_skips(KOTLIN_TEST_SKIPS)
+        .with_hooks(KOTLIN_HOOKS)
+}
+
 const JVM_DEBUG_LOGS: &[CodePattern] = &[CodePattern::leading(
     "System.out.println",
     "System.out.println(",
@@ -938,7 +1097,7 @@ const JVM_TEST_SKIPS: &[CodePattern] = &[
 const JVM_HOOKS: &[SyntaxHook] = &[SyntaxHook::PascalCaseTestSuffixes];
 
 const fn jvm_heuristics() -> LanguageHeuristics {
-    LanguageHeuristics::new("jvm", &["java", "kt", "kts", "scala"])
+    LanguageHeuristics::new("jvm", &["scala"])
         .with_debug_logs(JVM_DEBUG_LOGS)
         .with_code_suppressions(JVM_CODE_SUPPRESSIONS)
         .with_stubs(JVM_STUBS)
@@ -947,22 +1106,225 @@ const fn jvm_heuristics() -> LanguageHeuristics {
         .with_hooks(JVM_HOOKS)
 }
 
-const CPP_COMMENT_SUPPRESSIONS: &[CommentDirective] =
-    &[CommentDirective::leading("// NOLINT", "//", "nolint")];
+const CPP_STRUCTURED_LOGS: &[CodePattern] = &[
+    CodePattern::leading("SPDLOG_TRACE", "SPDLOG_TRACE("),
+    CodePattern::leading("SPDLOG_DEBUG", "SPDLOG_DEBUG("),
+    CodePattern::leading("SPDLOG_INFO", "SPDLOG_INFO("),
+    CodePattern::leading("SPDLOG_WARN", "SPDLOG_WARN("),
+    CodePattern::leading("SPDLOG_ERROR", "SPDLOG_ERROR("),
+    CodePattern::leading("SPDLOG_CRITICAL", "SPDLOG_CRITICAL("),
+    CodePattern::leading("spdlog::trace", "spdlog::trace("),
+    CodePattern::leading("spdlog::debug", "spdlog::debug("),
+    CodePattern::leading("spdlog::info", "spdlog::info("),
+    CodePattern::leading("spdlog::warn", "spdlog::warn("),
+    CodePattern::leading("spdlog::error", "spdlog::error("),
+    CodePattern::leading("spdlog::critical", "spdlog::critical("),
+    CodePattern::leading("LOG(INFO)", "LOG(INFO)"),
+    CodePattern::leading("LOG(WARNING)", "LOG(WARNING)"),
+    CodePattern::leading("LOG(ERROR)", "LOG(ERROR)"),
+    CodePattern::leading("LOG(FATAL)", "LOG(FATAL)"),
+    CodePattern::leading("syslog", "syslog("),
+];
+
+const CPP_DEBUG_LOGS: &[CodePattern] = &[
+    CodePattern::leading("printf", "printf("),
+    CodePattern::leading("std::cout", "std::cout"),
+];
+
+const CPP_COMMENT_SUPPRESSIONS: &[CommentDirective] = &[
+    CommentDirective::leading("// NOLINT", "//", "nolint"),
+    CommentDirective::leading("// NOLINTNEXTLINE", "//", "nolintnextline"),
+    CommentDirective::leading("// NOLINTBEGIN", "//", "nolintbegin"),
+];
+
+const CPP_CODE_SUPPRESSIONS: &[CodePattern] = &[
+    CodePattern::leading(
+        "#pragma GCC diagnostic ignored",
+        "#pragma GCC diagnostic ignored",
+    ),
+    CodePattern::leading(
+        "#pragma clang diagnostic ignored",
+        "#pragma clang diagnostic ignored",
+    ),
+    CodePattern::leading("#pragma warning(disable", "#pragma warning(disable"),
+];
 
 const CPP_SLEEPS: &[CodePattern] = &[
     CodePattern::leading("sleep_for", "sleep_for("),
     CodePattern::leading("usleep", "usleep("),
+    CodePattern::leading("nanosleep", "nanosleep("),
 ];
 
-const CPP_HOOKS: &[SyntaxHook] = &[SyntaxHook::PragmaWarningDisable];
+const CPP_TEST_SKIPS: &[CodePattern] = &[CodePattern::leading("GTEST_SKIP", "GTEST_SKIP(")];
+
+const CPP_HOOKS: &[SyntaxHook] = &[
+    SyntaxHook::PragmaWarningDisable,
+    SyntaxHook::CppGTestDisabled,
+];
 
 const fn cpp_heuristics() -> LanguageHeuristics {
     LanguageHeuristics::new("cpp", &["c", "cc", "cpp", "cxx", "h", "hh", "hpp", "hxx"])
+        .with_single_quote_mode(SingleQuoteMode::CharOrLifetime)
+        .with_structured_logs(CPP_STRUCTURED_LOGS)
+        .with_debug_logs(CPP_DEBUG_LOGS)
         .with_comment_suppressions(CPP_COMMENT_SUPPRESSIONS)
+        .with_code_suppressions(CPP_CODE_SUPPRESSIONS)
         .with_sleeps(CPP_SLEEPS)
+        .with_test_skips(CPP_TEST_SKIPS)
         .with_hooks(CPP_HOOKS)
 }
+
+const RUBY_STRUCTURED_LOGS: &[CodePattern] = &[
+    CodePattern::substring("logger.debug ", "logger.debug "),
+    CodePattern::substring("logger.info ", "logger.info "),
+    CodePattern::substring("logger.warn ", "logger.warn "),
+    CodePattern::substring("logger.error ", "logger.error "),
+    CodePattern::substring("logger.fatal ", "logger.fatal "),
+];
+
+const RUBY_DEBUG_LOGS: &[CodePattern] = &[
+    CodePattern::leading("puts", "puts "),
+    CodePattern::leading("puts", "puts("),
+    CodePattern::leading("pp", "pp "),
+    CodePattern::leading("pp", "pp("),
+    CodePattern::word("byebug", "byebug"),
+    CodePattern::leading("binding.pry", "binding.pry"),
+    CodePattern::leading("binding.irb", "binding.irb"),
+];
+
+const RUBY_COMMENT_SUPPRESSIONS: &[CommentDirective] = &[
+    CommentDirective::leading("rubocop:disable", "#", "rubocop:disable"),
+    CommentDirective::leading("standard:disable", "#", "standard:disable"),
+];
+
+const RUBY_STUBS: &[CodePattern] = &[CodePattern::word(
+    "NotImplementedError",
+    "NotImplementedError",
+)];
+
+const RUBY_SLEEPS: &[CodePattern] = &[CodePattern::leading("sleep", "sleep(")];
+
+const RUBY_TEST_SKIPS: &[CodePattern] = &[
+    CodePattern::call_or_member("xit", "xit"),
+    CodePattern::leading("xit", "xit "),
+    CodePattern::call_or_member("xdescribe", "xdescribe"),
+    CodePattern::leading("xdescribe", "xdescribe "),
+    CodePattern::call_or_member("xcontext", "xcontext"),
+    CodePattern::leading("xcontext", "xcontext "),
+    CodePattern::call_or_member("xspecify", "xspecify"),
+    CodePattern::leading("xspecify", "xspecify "),
+];
+
+const RUBY_HOOKS: &[SyntaxHook] = &[SyntaxHook::RubyTestSkip, SyntaxHook::RubyDebugPrint];
+
+const fn ruby_heuristics() -> LanguageHeuristics {
+    LanguageHeuristics::new("ruby", &["rb", "rake"])
+        .with_filenames(&["Gemfile", "Rakefile"])
+        .with_structured_logs(RUBY_STRUCTURED_LOGS)
+        .with_debug_logs(RUBY_DEBUG_LOGS)
+        .with_comment_suppressions(RUBY_COMMENT_SUPPRESSIONS)
+        .with_stubs(RUBY_STUBS)
+        .with_sleeps(RUBY_SLEEPS)
+        .with_test_skips(RUBY_TEST_SKIPS)
+        .with_hooks(RUBY_HOOKS)
+}
+
+const PHP_STRUCTURED_LOGS: &[CodePattern] = &[
+    CodePattern::substring("logger->debug(", "logger->debug("),
+    CodePattern::substring("logger->info(", "logger->info("),
+    CodePattern::substring("logger->notice(", "logger->notice("),
+    CodePattern::substring("logger->warning(", "logger->warning("),
+    CodePattern::substring("logger->error(", "logger->error("),
+    CodePattern::substring("logger->critical(", "logger->critical("),
+    CodePattern::substring("logger->alert(", "logger->alert("),
+    CodePattern::substring("logger->emergency(", "logger->emergency("),
+    CodePattern::leading("Log::debug", "Log::debug("),
+    CodePattern::leading("Log::info", "Log::info("),
+    CodePattern::leading("Log::notice", "Log::notice("),
+    CodePattern::leading("Log::warning", "Log::warning("),
+    CodePattern::leading("Log::error", "Log::error("),
+    CodePattern::leading("Log::critical", "Log::critical("),
+    CodePattern::leading("Log::alert", "Log::alert("),
+    CodePattern::leading("Log::emergency", "Log::emergency("),
+];
+
+const PHP_DEBUG_LOGS: &[CodePattern] = &[
+    CodePattern::leading("var_dump", "var_dump("),
+    CodePattern::leading("dd", "dd("),
+    CodePattern::leading("print_r", "print_r("),
+];
+
+const PHP_COMMENT_SUPPRESSIONS: &[CommentDirective] = &[
+    CommentDirective::contains("@phpstan-ignore", "@phpstan-ignore"),
+    CommentDirective::contains("@psalm-suppress", "@psalm-suppress"),
+    CommentDirective::contains("phpcs:ignore", "phpcs:ignore"),
+    CommentDirective::contains("phpcs:disable", "phpcs:disable"),
+];
+
+const PHP_SLEEPS: &[CodePattern] = &[
+    CodePattern::leading("sleep", "sleep("),
+    CodePattern::leading("usleep", "usleep("),
+];
+
+const PHP_TEST_SKIPS: &[CodePattern] = &[
+    CodePattern::leading("markTestSkipped", "markTestSkipped("),
+    CodePattern::leading("markTestIncomplete", "markTestIncomplete("),
+];
+
+const PHP_HOOKS: &[SyntaxHook] = &[SyntaxHook::PascalCaseTestSuffixes];
+
+const PHP_HEURISTICS: LanguageHeuristics = LanguageHeuristics {
+    structured_logs: PHP_STRUCTURED_LOGS,
+    debug_logs: PHP_DEBUG_LOGS,
+    comment_suppressions: PHP_COMMENT_SUPPRESSIONS,
+    sleeps: PHP_SLEEPS,
+    test_skips: PHP_TEST_SKIPS,
+    hooks: PHP_HOOKS,
+    ..LanguageHeuristics::new("php", &["php"])
+};
+
+const SWIFT_STRUCTURED_LOGS: &[CodePattern] = &[
+    CodePattern::leading("os_log", "os_log("),
+    CodePattern::substring("logger.notice(", "logger.notice("),
+    CodePattern::substring("logger.fault(", "logger.fault("),
+];
+
+const SWIFT_DEBUG_LOGS: &[CodePattern] = &[
+    CodePattern::leading("debugPrint", "debugPrint("),
+    CodePattern::leading("dump", "dump("),
+];
+
+const SWIFT_COMMENT_SUPPRESSIONS: &[CommentDirective] = &[CommentDirective::contains(
+    "swiftlint:disable",
+    "swiftlint:disable",
+)];
+
+const SWIFT_SLEEPS: &[CodePattern] = &[
+    CodePattern::leading("Thread.sleep", "Thread.sleep("),
+    CodePattern::leading("Task.sleep", "Task.sleep("),
+];
+
+const SWIFT_TEST_SKIPS: &[CodePattern] = &[
+    CodePattern::leading("XCTSkip", "XCTSkip("),
+    CodePattern::leading("XCTSkipIf", "XCTSkipIf("),
+    CodePattern::leading("XCTSkipUnless", "XCTSkipUnless("),
+    CodePattern::substring("@Test(.disabled", "@Test(.disabled"),
+];
+
+const SWIFT_HOOKS: &[SyntaxHook] = &[
+    SyntaxHook::PascalCaseTestSuffixes,
+    SyntaxHook::BarePrintCall,
+];
+
+const SWIFT_HEURISTICS: LanguageHeuristics = LanguageHeuristics {
+    structured_logs: SWIFT_STRUCTURED_LOGS,
+    debug_logs: SWIFT_DEBUG_LOGS,
+    comment_suppressions: SWIFT_COMMENT_SUPPRESSIONS,
+    sleeps: SWIFT_SLEEPS,
+    test_skips: SWIFT_TEST_SKIPS,
+    hooks: SWIFT_HOOKS,
+    ..LanguageHeuristics::new("swift", &["swift"])
+};
 
 fn matches_rust_macro(code: &str, needle: &str) -> bool {
     let bytes = code.as_bytes();

@@ -528,7 +528,8 @@ fn extract_test_functions(
         .test_fns
         .iter()
         .map(|item| {
-            let name = match_symbol_name_for_span(item.span, item.node, symbol_nodes)
+            let name = extract_gtest_macro_test_name(item.node, source)
+                .or_else(|| match_symbol_name_for_span(item.span, item.node, symbol_nodes))
                 .or_else(|| extract_call_test_name(item.node, source));
             let scope = enclosing_scope_names(item.span, symbol_nodes, true);
             TestFunctionInfo {
@@ -561,6 +562,31 @@ fn extract_test_functions(
     }
 
     tests
+}
+
+fn extract_gtest_macro_test_name(node: Node<'_>, source: &str) -> Option<String> {
+    if node.kind() != "function_definition" {
+        return None;
+    }
+    let decl = node.child_by_field_name("declarator")?;
+    if decl.kind() != "function_declarator" {
+        return None;
+    }
+    let macro_name = decl
+        .child_by_field_name("declarator")
+        .and_then(|n| node_text(n, source))
+        .map(str::trim)?;
+    if !matches!(
+        macro_name,
+        "TEST" | "TEST_F" | "TEST_P" | "TYPED_TEST" | "TYPED_TEST_P" | "TEST_CASE"
+    ) {
+        return None;
+    }
+    let params = decl
+        .child_by_field_name("parameters")
+        .and_then(|n| node_text(n, source))
+        .map(collapse_whitespace)?;
+    Some(format!("{macro_name}{params}"))
 }
 
 fn extract_call_test_name(node: Node<'_>, source: &str) -> Option<String> {
@@ -638,6 +664,9 @@ fn classify_catch_block(
     let body = locate_catch_body(node);
     let (body_kind, has_rethrow) = match body {
         Some(body_node) => analyze_catch_body(body_node, source, semantics, has_logging),
+        // Grammars like Ruby `rescue` and Swift `catch_block` omit their body/statements node
+        // entirely when the handler contains no executable statements.
+        None if matches!(node.kind(), "rescue" | "catch_block") => (CatchBodyKind::Empty, false),
         None => (CatchBodyKind::Handled, false),
     };
 
@@ -713,7 +742,7 @@ fn is_broad_catch_handler(node: Node<'_>, source: &str, semantics: LanguageSeman
         return true;
     }
 
-    // C# / Java / Kotlin style `catch_clause` with optional `catch_declaration`.
+    // C# style `catch_clause` with optional `catch_declaration`.
     if let Some(decl) = find_direct_child_by_kind(node, &["catch_declaration"]) {
         if let Some(type_node) = decl
             .child_by_field_name("type")
@@ -722,6 +751,38 @@ fn is_broad_catch_handler(node: Node<'_>, source: &str, semantics: LanguageSeman
             return node_matches_broad_type(type_node, source, semantics.broad_catch_types);
         }
         return true;
+    }
+
+    // Java `catch_clause` with `catch_formal_parameter` -> `catch_type` (supports union `A | B`).
+    if let Some(param) = find_direct_child_by_kind(node, &["catch_formal_parameter"]) {
+        if let Some(catch_type) = find_direct_child_by_kind(param, &["catch_type"]) {
+            let mut cursor = catch_type.walk();
+            return catch_type
+                .named_children(&mut cursor)
+                .any(|child| node_matches_broad_type(child, source, semantics.broad_catch_types));
+        }
+        return true;
+    }
+
+    // PHP `catch_clause` with `type: (type_list ...)` (e.g., `catch (\Throwable | \Exception $e)`).
+    if kind == "catch_clause" {
+        if let Some(type_node) = node.child_by_field_name("type") {
+            return php_catch_type_is_broad(type_node, source, semantics.broad_catch_types);
+        }
+        // C++ `catch_clause` with `parameters: (parameter_list ...)` (`catch (...)` or `catch (const std::exception&)`).
+        if let Some(params) = node.child_by_field_name("parameters") {
+            return cpp_catch_params_are_broad(params, source, semantics.broad_catch_types);
+        }
+    }
+
+    // Kotlin and Swift `catch_block`.
+    if kind == "catch_block" {
+        return catch_block_is_broad(node, source, semantics.broad_catch_types);
+    }
+
+    // Ruby `rescue` clause (`rescue`, `rescue => e`, `rescue StandardError, FooError => e`).
+    if kind == "rescue" {
+        return ruby_rescue_is_broad(node, source, semantics.broad_catch_types);
     }
 
     // Python `except_clause`: optional type / `as_pattern` / `tuple` before `block`.
@@ -803,7 +864,117 @@ fn node_matches_broad_type(node: Node<'_>, source: &str, broad_types: &[&str]) -
         return false;
     };
     let trimmed = raw.trim();
-    broad_types.contains(&trimmed)
+    if broad_types.contains(&trimmed) {
+        return true;
+    }
+    let normalized = trimmed
+        .trim_start_matches('\\')
+        .trim_start_matches("::")
+        .trim();
+    broad_types.contains(&normalized)
+}
+
+fn php_catch_type_is_broad(type_node: Node<'_>, source: &str, broad_types: &[&str]) -> bool {
+    if type_node.kind() == "type_list" {
+        let mut cursor = type_node.walk();
+        return type_node
+            .named_children(&mut cursor)
+            .any(|child| node_matches_broad_type(child, source, broad_types));
+    }
+    node_matches_broad_type(type_node, source, broad_types)
+}
+
+fn cpp_catch_params_are_broad(params: Node<'_>, source: &str, broad_types: &[&str]) -> bool {
+    let mut cursor = params.walk();
+    if params
+        .children(&mut cursor)
+        .any(|child| matches!(child.kind(), "..." | "variadic_parameter"))
+    {
+        return true;
+    }
+    let Some(param_decl) = find_direct_child_by_kind(params, &["parameter_declaration"]) else {
+        return false;
+    };
+    let Some(type_node) = param_decl.child_by_field_name("type") else {
+        return false;
+    };
+    node_matches_broad_type(type_node, source, broad_types)
+}
+
+fn catch_block_is_broad(node: Node<'_>, source: &str, broad_types: &[&str]) -> bool {
+    // Swift `catch_block` carries `catch_keyword` / optional `where_clause` / optional `error` pattern.
+    if has_direct_child_kind(node, &["catch_keyword"]) {
+        if has_direct_child_kind(node, &["where_clause"]) {
+            return false;
+        }
+        let Some(err_pattern) = node.child_by_field_name("error") else {
+            // Bare `catch { ... }` catches all Swift `Error` values.
+            return true;
+        };
+        return swift_catch_pattern_is_broad(err_pattern, source, broad_types);
+    }
+
+    // Kotlin `catch_block`: `catch (e: Exception) { ... }` has a `user_type`/`nullable_type` child.
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        if matches!(
+            child.kind(),
+            "user_type" | "nullable_type" | "non_nullable_type"
+        ) {
+            return node_matches_broad_type(child, source, broad_types);
+        }
+    }
+    true
+}
+
+fn swift_catch_pattern_is_broad(pattern: Node<'_>, source: &str, broad_types: &[&str]) -> bool {
+    let raw = node_text(pattern, source).unwrap_or("").trim();
+    if raw.is_empty() || raw == "_" {
+        return true;
+    }
+    // `catch let error` / `catch var error` / `catch error` without `as` or `.` is broad.
+    let stripped = raw
+        .strip_prefix("let ")
+        .or_else(|| raw.strip_prefix("var "))
+        .unwrap_or(raw)
+        .trim();
+    if stripped == "_"
+        || (!stripped.is_empty()
+            && stripped
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+    {
+        return true;
+    }
+    // `catch is Error` / `catch let e as Error` / `catch is any Error`
+    if let Some(type_part) = stripped
+        .strip_prefix("is ")
+        .or_else(|| stripped.rsplit_once(" as ").map(|(_, rhs)| rhs))
+    {
+        let cleaned = type_part
+            .trim()
+            .strip_prefix("any ")
+            .unwrap_or(type_part)
+            .trim();
+        return broad_types.contains(&cleaned);
+    }
+    false
+}
+
+fn ruby_rescue_is_broad(node: Node<'_>, source: &str, broad_types: &[&str]) -> bool {
+    let Some(exceptions) = node.child_by_field_name("exceptions") else {
+        // Bare `rescue` / `rescue => e` rescues `StandardError`.
+        return true;
+    };
+    let mut cursor = exceptions.walk();
+    let mut any_child = false;
+    for child in exceptions.named_children(&mut cursor) {
+        any_child = true;
+        if node_matches_broad_type(child, source, broad_types) {
+            return true;
+        }
+    }
+    !any_child
 }
 
 fn analyze_catch_body(
@@ -885,6 +1056,9 @@ fn is_noop_statement(node: Node<'_>, source: &str, semantics: LanguageSemantics)
             .named_children(&mut cursor)
             .filter(|c| !c.is_extra() && !is_comment_node(*c))
             .collect();
+        if named.is_empty() {
+            return true;
+        }
         if named.len() == 1 {
             let inner = named[0];
             if semantics.noop_statement_kinds.contains(&inner.kind())
@@ -924,6 +1098,25 @@ fn subtree_has_rethrow(root: Node<'_>, source: &str) -> bool {
         ) {
             return true;
         }
+        // Swift `control_transfer_statement` (`throw err`)
+        if kind == "control_transfer_statement"
+            && (has_direct_child_kind(node, &["throw_keyword"])
+                || node_text(node, source).is_some_and(|t| t.trim_start().starts_with("throw")))
+        {
+            return true;
+        }
+        // Ruby `raise` / `fail` calls or bare re-raise statement inside a rescue block
+        if kind == "call" && is_ruby_rethrow_call(node, source) {
+            return true;
+        }
+        if kind == "identifier"
+            && node_text(node, source).is_some_and(|t| matches!(t.trim(), "raise" | "fail"))
+            && node
+                .parent()
+                .is_some_and(|p| matches!(p.kind(), "then" | "body_statement" | "else" | "do"))
+        {
+            return true;
+        }
         if kind == "macro_invocation" {
             if let Some(macro_node) = node.child_by_field_name("macro") {
                 if let Some(name) = node_text(macro_node, source) {
@@ -954,16 +1147,31 @@ fn subtree_has_rethrow(root: Node<'_>, source: &str) -> bool {
     false
 }
 
+fn is_ruby_rethrow_call(node: Node<'_>, source: &str) -> bool {
+    let Some(method) = node.child_by_field_name("method") else {
+        return false;
+    };
+    if !node_text(method, source).is_some_and(|t| matches!(t.trim(), "raise" | "fail")) {
+        return false;
+    }
+    match node.child_by_field_name("receiver") {
+        None => true,
+        Some(recv) => {
+            node_text(recv, source).is_some_and(|t| matches!(t.trim(), "Kernel" | "::Kernel"))
+        }
+    }
+}
+
 fn statement_returns_silent_default(stmt: Node<'_>, source: &str) -> bool {
     let kind = stmt.kind();
-    if matches!(kind, "return_statement" | "return_expression") {
+    if matches!(kind, "return_statement" | "return_expression" | "return") {
         let mut cursor = stmt.walk();
         let mut exprs = Vec::new();
         for child in stmt.named_children(&mut cursor) {
             if child.is_extra() || is_comment_node(child) {
                 continue;
             }
-            if child.kind() == "expression_list" {
+            if matches!(child.kind(), "expression_list" | "argument_list") {
                 let mut list_cursor = child.walk();
                 for item in child.named_children(&mut list_cursor) {
                     if !item.is_extra() && !is_comment_node(item) {
@@ -982,7 +1190,17 @@ fn statement_returns_silent_default(stmt: Node<'_>, source: &str) -> bool {
             .all(|&expr| is_silent_default_expr(expr, source));
     }
 
-    // Expression-oriented catch bodies (e.g., Rust `Err(_) => None` or `Err(_) => Default::default()`).
+    // Swift `control_transfer_statement` (`return` / `return nil` / `return 0` / `return []`)
+    if kind == "control_transfer_statement"
+        && node_text(stmt, source).is_some_and(|t| t.trim_start().starts_with("return"))
+    {
+        return match stmt.child_by_field_name("result") {
+            None => true,
+            Some(result) => is_silent_default_expr(result, source),
+        };
+    }
+
+    // Expression-oriented catch bodies (e.g., Rust `Err(_) => None` or Ruby implicit `nil`).
     let expr = unwrap_expression(stmt);
     is_silent_default_expr(expr, source)
 }
@@ -1034,11 +1252,15 @@ fn is_silent_default_text(text: &str) -> bool {
     matches!(
         text,
         "null"
+            | "nullptr"
+            | "NULL"
+            | "std::nullopt"
             | "nil"
             | "None"
             | "undefined"
             | "default"
             | "Default::default()"
+            | "Unit"
             | "false"
             | "False"
             | "0"
@@ -1072,8 +1294,10 @@ fn is_silent_default_text(text: &str) -> bool {
             | "\"\".to_string()"
             | "\"\".to_owned()"
             | "[]"
+            | "[:]"
             | "{}"
             | "()"
+            | "array()"
             | "vec![]"
             | "Vec::new()"
             | "HashMap::new()"
@@ -1084,6 +1308,19 @@ fn is_silent_default_text(text: &str) -> bool {
             | "dict()"
             | "set()"
             | "tuple()"
+            | "Collections.emptyList()"
+            | "Collections.emptyMap()"
+            | "Collections.emptySet()"
+            | "List.of()"
+            | "Map.of()"
+            | "Set.of()"
+            | "Optional.empty()"
+            | "emptyList()"
+            | "emptyMap()"
+            | "emptySet()"
+            | "listOf()"
+            | "mapOf()"
+            | "setOf()"
     )
 }
 
@@ -1175,8 +1412,17 @@ fn compute_symbol_header_span(
             node.kind(),
             "class_declaration"
                 | "class_definition"
+                | "class_specifier"
+                | "class"
+                | "module"
+                | "object_declaration"
+                | "companion_object"
                 | "struct_declaration"
+                | "struct_specifier"
                 | "record_declaration"
+                | "interface_declaration"
+                | "protocol_declaration"
+                | "trait_declaration"
                 | "trait_item"
                 | "mod_item"
         ),
@@ -1192,9 +1438,15 @@ fn compute_symbol_header_span(
                 "block",
                 "statement_block",
                 "compound_statement",
+                "function_body",
+                "body_statement",
                 "suite",
                 "declaration_list",
+                "field_declaration_list",
                 "class_body",
+                "enum_class_body",
+                "protocol_body",
+                "statements",
             ],
         )
     });
@@ -1287,64 +1539,114 @@ fn classify_symbol_visibility(
     }
 }
 
+#[derive(Default)]
+struct ModifierFlags {
+    widest: Option<VisibilityLevel>,
+}
+
+impl ModifierFlags {
+    fn set(&mut self, level: VisibilityLevel) {
+        self.widest = Some(match self.widest {
+            Some(existing) => existing.max(level),
+            None => level,
+        });
+    }
+
+    fn record(&mut self, raw: &str) {
+        let compact: String = raw.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+        // Swift setter-only modifiers (e.g., `private(set)`, `internal(set)`) do not narrow
+        // read visibility when paired with `public`.
+        if compact.ends_with("(set)") {
+            return;
+        }
+        if compact == "public" || compact == "pub" || compact == "open" {
+            self.set(VisibilityLevel::Public);
+        } else if compact == "internal"
+            || compact == "package"
+            || compact == "file"
+            || (compact.starts_with("pub(") && compact != "pub(self)")
+        {
+            self.set(VisibilityLevel::Internal);
+        } else if compact == "protected" {
+            self.set(VisibilityLevel::Protected);
+        } else if compact == "private" || compact == "fileprivate" || compact == "pub(self)" {
+            self.set(VisibilityLevel::Private);
+        }
+    }
+
+    const fn resolve(self) -> Option<VisibilityLevel> {
+        self.widest
+    }
+}
+
 fn classify_modifier_based_visibility(
     node: Node<'_>,
     source: &str,
     default_top_level: VisibilityLevel,
     default_member: VisibilityLevel,
 ) -> VisibilityLevel {
-    let mut has_public = false;
-    let mut has_internal = false;
-    let mut has_protected = false;
-    let mut has_private = false;
+    let mut flags = ModifierFlags::default();
 
     let mut cursor = node.walk();
     for child in node.named_children(&mut cursor) {
-        if !matches!(
-            child.kind(),
-            "modifier" | "visibility_modifier" | "accessibility_modifier"
-        ) {
-            continue;
-        }
-        let Some(text) = node_text(child, source) else {
-            continue;
-        };
-        let compact: String = text.chars().filter(|c| !c.is_ascii_whitespace()).collect();
-        if compact == "public" || compact == "pub" {
-            has_public = true;
-        } else if compact == "internal"
-            || compact == "file"
-            || (compact.starts_with("pub(") && compact != "pub(self)")
-        {
-            has_internal = true;
-        } else if compact == "protected" {
-            has_protected = true;
-        } else if compact == "private" || compact == "pub(self)" {
-            has_private = true;
+        match child.kind() {
+            "modifier" | "visibility_modifier" | "accessibility_modifier" => {
+                if let Some(text) = node_text(child, source) {
+                    flags.record(text);
+                }
+            }
+            // C/C++ file-local `static` function/declaration storage class.
+            "storage_class_specifier" => {
+                if node_text(child, source).is_some_and(|t| t.trim() == "static") {
+                    flags.set(VisibilityLevel::Private);
+                }
+            }
+            // Java / Kotlin / Swift container `modifiers` node holding keyword tokens or `visibility_modifier`.
+            "modifiers" => {
+                let mut mod_cursor = child.walk();
+                for mod_child in child.children(&mut mod_cursor) {
+                    if mod_child.kind() == "visibility_modifier" || !mod_child.is_named() {
+                        if let Some(text) = node_text(mod_child, source) {
+                            flags.record(text);
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
-    if has_public {
-        return VisibilityLevel::Public;
+    if let Some(level) = flags.resolve() {
+        return level;
     }
-    if has_internal {
-        return VisibilityLevel::Internal;
+
+    // Ruby inline visibility wrapper (`private def foo ... end`) and section-level `private`/`protected`/`public`.
+    if matches!(node.kind(), "method" | "singleton_method") {
+        if let Some(level) = classify_ruby_method_visibility(node, source) {
+            return level;
+        }
     }
-    if has_protected {
-        return VisibilityLevel::Protected;
-    }
-    if has_private {
-        return VisibilityLevel::Private;
+
+    // C++ class/struct member visibility via preceding `access_specifier` (`public:`, `protected:`, `private:`).
+    if let Some(level) = classify_cpp_member_visibility(node, source) {
+        return level;
     }
 
     // No explicit access modifier: distinguish interface/trait members vs type members vs top-level.
     let mut ancestor = node.parent();
     while let Some(parent) = ancestor {
         match parent.kind() {
-            "interface_declaration" | "trait_item" => return VisibilityLevel::Public,
+            "interface_declaration" | "trait_item" | "protocol_declaration" | "protocol_body" => {
+                return VisibilityLevel::Public;
+            }
+            "namespace_definition" if parent.child_by_field_name("name").is_none() => {
+                // Anonymous C++ `namespace { ... }` gives internal linkage.
+                return VisibilityLevel::Private;
+            }
             "class_declaration" | "struct_declaration" | "record_declaration"
             | "enum_declaration" | "impl_item" | "struct_item" | "enum_item"
-            | "declaration_list" => {
+            | "object_declaration" | "companion_object" | "trait_declaration" | "class"
+            | "module" | "class_body" | "enum_class_body" | "declaration_list" => {
                 // Keep walking past `declaration_list` to distinguish namespace vs class/interface.
                 if parent.kind() != "declaration_list" {
                     return default_member;
@@ -1354,6 +1656,8 @@ fn classify_modifier_based_visibility(
             | "file_scoped_namespace_declaration"
             | "compilation_unit"
             | "source_file"
+            | "translation_unit"
+            | "program"
             | "mod_item" => return default_top_level,
             _ => {}
         }
@@ -1361,6 +1665,93 @@ fn classify_modifier_based_visibility(
     }
 
     default_top_level
+}
+
+fn parse_ruby_visibility_keyword(raw: &str) -> Option<VisibilityLevel> {
+    match raw.trim() {
+        "private" | "private_class_method" => Some(VisibilityLevel::Private),
+        "protected" => Some(VisibilityLevel::Protected),
+        "public" | "public_class_method" => Some(VisibilityLevel::Public),
+        _ => None,
+    }
+}
+
+fn inline_ruby_method_visibility(node: Node<'_>, source: &str) -> Option<VisibilityLevel> {
+    let parent = node.parent().filter(|p| p.kind() == "argument_list")?;
+    let call = parent.parent().filter(|gp| gp.kind() == "call")?;
+    let method = call.child_by_field_name("method")?;
+    parse_ruby_visibility_keyword(node_text(method, source)?)
+}
+
+fn ruby_in_singleton_class(node: Node<'_>) -> bool {
+    let mut cur = node.parent();
+    while let Some(parent) = cur {
+        match parent.kind() {
+            "singleton_class" => return true,
+            "class" | "module" => return false,
+            _ => cur = parent.parent(),
+        }
+    }
+    false
+}
+
+fn classify_ruby_method_visibility(node: Node<'_>, source: &str) -> Option<VisibilityLevel> {
+    if let Some(level) = inline_ruby_method_visibility(node, source) {
+        return Some(level);
+    }
+
+    // Bare `private`/`protected` in a class body does not affect `def self.foo` class methods
+    // unless defined inside a `class << self` singleton class block.
+    if node.kind() == "singleton_method" && !ruby_in_singleton_class(node) {
+        return None;
+    }
+
+    // Section form inside `body_statement`: scan preceding siblings in reverse for bare visibility markers.
+    let mut prev = node.prev_named_sibling();
+    while let Some(sib) = prev {
+        let is_bare_marker = sib.kind() == "identifier"
+            || (sib.kind() == "call"
+                && sib.child_by_field_name("arguments").is_none()
+                && sib.child_by_field_name("receiver").is_none());
+        if is_bare_marker {
+            if let Some(level) = node_text(sib, source).and_then(parse_ruby_visibility_keyword) {
+                return Some(level);
+            }
+        }
+        prev = sib.prev_named_sibling();
+    }
+    None
+}
+
+fn classify_cpp_member_visibility(node: Node<'_>, source: &str) -> Option<VisibilityLevel> {
+    let (member_node, list) = match node.parent()? {
+        p if p.kind() == "field_declaration_list" => (node, p),
+        p if p.kind() == "template_declaration" => {
+            let gp = p
+                .parent()
+                .filter(|g| g.kind() == "field_declaration_list")?;
+            (p, gp)
+        }
+        _ => return None,
+    };
+    let mut prev = member_node.prev_named_sibling();
+    while let Some(sib) = prev {
+        if sib.kind() == "access_specifier" {
+            match node_text(sib, source).map(str::trim) {
+                Some("public") => return Some(VisibilityLevel::Public),
+                Some("protected") => return Some(VisibilityLevel::Protected),
+                Some("private") => return Some(VisibilityLevel::Private),
+                _ => {}
+            }
+        }
+        prev = sib.prev_named_sibling();
+    }
+    // No preceding access_specifier: C++ `class` defaults to `Private`, `struct` defaults to `Public`.
+    match list.parent().map(|gp| gp.kind()) {
+        Some("class_specifier") => Some(VisibilityLevel::Private),
+        Some("struct_specifier") => Some(VisibilityLevel::Public),
+        _ => None,
+    }
 }
 
 fn classify_export_and_member_visibility(
@@ -1466,6 +1857,30 @@ fn has_cfg_test_attribute(mod_node: Node<'_>, source: &str) -> bool {
 // 4. Function complexity metrics (`code.complexity-spike`)
 // ---------------------------------------------------------------------------
 
+fn find_function_body(node: Node<'_>) -> Option<Node<'_>> {
+    let raw = node.child_by_field_name("body").or_else(|| {
+        find_direct_child_by_kind(
+            node,
+            &[
+                "function_body",
+                "block",
+                "compound_statement",
+                "body_statement",
+                "statements",
+                "statement_block",
+                "suite",
+            ],
+        )
+    })?;
+    // Unwrap wrapper `function_body` nodes (Kotlin / Swift) to their inner block/statements when present.
+    if raw.kind() == "function_body" {
+        if let Some(inner) = find_direct_child_by_kind(raw, &["block", "statements"]) {
+            return Some(inner);
+        }
+    }
+    Some(raw)
+}
+
 fn extract_function_metrics(
     function_defs: &[CapturedNode<'_>],
     symbol_nodes: &[SymbolNode<'_>],
@@ -1476,7 +1891,7 @@ fn extract_function_metrics(
         .map(|item| {
             let name = match_symbol_name_for_span(item.span, item.node, symbol_nodes);
             let scope = enclosing_scope_names(item.span, symbol_nodes, true);
-            let body = item.node.child_by_field_name("body").unwrap_or(item.node);
+            let body = find_function_body(item.node).unwrap_or(item.node);
             let (max_nesting, cyclomatic) = measure_body_complexity(body, item.node.id(), source);
 
             FunctionMetrics {
@@ -1539,12 +1954,21 @@ fn is_nested_function_boundary(kind: &str) -> bool {
             | "generator_function_declaration"
             | "function_definition"
             | "function_expression"
+            | "anonymous_function"
             | "method_declaration"
             | "method_definition"
+            | "method"
+            | "singleton_method"
+            | "constructor_declaration"
+            | "compact_constructor_declaration"
+            | "secondary_constructor"
+            | "init_declaration"
+            | "deinit_declaration"
             | "local_function_statement"
             | "arrow_function"
             | "closure_expression"
             | "lambda_expression"
+            | "lambda_literal"
             | "anonymous_method_expression"
             | "func_literal"
             | "lambda"
@@ -1553,7 +1977,7 @@ fn is_nested_function_boundary(kind: &str) -> bool {
 
 fn is_nesting_construct(node: Node<'_>) -> bool {
     let kind = node.kind();
-    if matches!(kind, "if_statement" | "if_expression") {
+    if matches!(kind, "if_statement" | "if_expression" | "if") {
         // `else if` chains stay at the same nesting level as the parent `if`.
         return !is_else_if_branch(node);
     }
@@ -1563,10 +1987,17 @@ fn is_nesting_construct(node: Node<'_>) -> bool {
             | "for_in_statement"
             | "for_each_statement"
             | "foreach_statement"
+            | "enhanced_for_statement"
+            | "for_range_loop"
             | "for_expression"
+            | "for"
             | "while_statement"
             | "while_expression"
+            | "while"
+            | "until"
             | "do_statement"
+            | "do_while_statement"
+            | "repeat_while_statement"
             | "loop_expression"
             | "switch_statement"
             | "switch_expression"
@@ -1575,9 +2006,19 @@ fn is_nesting_construct(node: Node<'_>) -> bool {
             | "select_statement"
             | "match_expression"
             | "match_statement"
+            | "when_expression"
+            | "case"
+            | "case_match"
+            | "unless"
+            | "guard_statement"
             | "try_statement"
+            | "try_with_resources_statement"
+            | "try_expression"
+            | "seh_try_statement"
+            | "begin"
             | "with_statement"
             | "using_statement"
+            | "synchronized_statement"
             | "lock_statement"
             | "fixed_statement"
             | "checked_statement"
@@ -1588,38 +2029,91 @@ fn is_else_if_branch(node: Node<'_>) -> bool {
     let Some(parent) = node.parent() else {
         return false;
     };
-    if parent.kind() == "else_clause" {
+    if matches!(parent.kind(), "else_clause" | "else") {
         return true;
     }
-    matches!(parent.kind(), "if_statement" | "if_expression")
-        && parent
+    if matches!(parent.kind(), "if_statement" | "if_expression" | "if") {
+        if parent
             .child_by_field_name("alternative")
             .is_some_and(|alt| alt.id() == node.id())
+        {
+            return true;
+        }
+        // Swift `if ... else if ...` attaches nested `if_statement` directly after an `else` child.
+        if has_direct_child_kind(parent, &["else"])
+            && parent
+                .named_child(
+                    u32::try_from(parent.named_child_count().saturating_sub(1)).unwrap_or(0),
+                )
+                .is_some_and(|last| last.id() == node.id())
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn is_cyclomatic_decision(node: Node<'_>, source: &str) -> bool {
     match node.kind() {
         "if_statement"
         | "if_expression"
+        | "if"
         | "elif_clause"
+        | "elsif"
+        | "else_if_clause"
+        | "if_modifier"
+        | "unless"
+        | "unless_modifier"
+        | "guard_statement"
         | "for_statement"
         | "for_in_statement"
         | "for_each_statement"
         | "foreach_statement"
+        | "enhanced_for_statement"
+        | "for_range_loop"
         | "for_expression"
+        | "for"
         | "while_statement"
         | "while_expression"
+        | "while"
+        | "while_modifier"
+        | "until"
+        | "until_modifier"
         | "do_statement"
+        | "do_while_statement"
+        | "repeat_while_statement"
         | "loop_expression"
         | "catch_clause"
+        | "catch_block"
         | "except_clause"
+        | "seh_except_clause"
+        | "rescue"
+        | "rescue_modifier"
         | "conditional_expression"
+        | "conditional"
         | "ternary_expression"
         | "switch_case"
         | "case_clause"
         | "expression_case"
         | "type_case"
-        | "communication_case" => true,
+        | "communication_case"
+        | "when"
+        | "in_clause"
+        | "match_conditional_expression"
+        | "conjunction_expression"
+        | "disjunction_expression"
+        | "nil_coalescing_expression" => true,
+        "case_statement" => {
+            // Skip `default:` in C/C++/PHP switches.
+            !node_text(node, source).is_some_and(|t| starts_with_keyword(t, "default"))
+        }
+        "switch_block_statement_group" | "switch_rule" | "switch_entry" => {
+            !node_text(node, source).is_some_and(|t| starts_with_keyword(t, "default"))
+        }
+        "when_entry" => {
+            // Skip Kotlin `else ->` branch in `when` expressions.
+            !node_text(node, source).is_some_and(|t| starts_with_keyword(t, "else"))
+        }
         "match_arm" => {
             // Skip unguarded wildcard `_ =>` catch-all arms (analogous to `default:` in switches).
             if let Some(pattern) = node.child_by_field_name("pattern") {
@@ -1639,21 +2133,32 @@ fn is_cyclomatic_decision(node: Node<'_>, source: &str) -> bool {
                 .named_children(&mut cursor)
                 .any(|child| child.kind() == "default_switch_label")
         }
-        "binary_expression" | "boolean_operator" => {
+        "binary_expression" | "boolean_operator" | "binary" => {
             if let Some(op) = node.child_by_field_name("operator") {
                 return node_text(op, source)
-                    .is_some_and(|t| matches!(t.trim(), "&&" | "||" | "??" | "and" | "or"));
+                    .is_some_and(|t| matches!(t.trim(), "&&" | "||" | "??" | "?:" | "and" | "or"));
             }
             // Fallback for grammars without an `operator` field name on binary expressions.
             let mut cursor = node.walk();
             node.children(&mut cursor).any(|child| {
                 !child.is_named()
-                    && node_text(child, source)
-                        .is_some_and(|t| matches!(t.trim(), "&&" | "||" | "??" | "and" | "or"))
+                    && node_text(child, source).is_some_and(|t| {
+                        matches!(t.trim(), "&&" | "||" | "??" | "?:" | "and" | "or")
+                    })
             })
         }
         _ => false,
     }
+}
+
+fn starts_with_keyword(text: &str, keyword: &str) -> bool {
+    let trimmed = text.trim_start();
+    trimmed.strip_prefix(keyword).is_some_and(|rest| {
+        !rest
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphanumeric() || b == b'_')
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -1680,8 +2185,15 @@ fn extract_block_fingerprints(
         if line_count < min_lines {
             continue;
         }
-        let body = func.node.child_by_field_name("body").unwrap_or(func.node);
+        let body = find_function_body(func.node).unwrap_or(func.node);
         fn_body_ids.insert(body.id());
+        if let Some(wrapper) = func
+            .node
+            .child_by_field_name("body")
+            .or_else(|| find_direct_child_by_kind(func.node, &["function_body"]))
+        {
+            fn_body_ids.insert(wrapper.id());
+        }
 
         let (hash, token_count) = fingerprint_subtree(language_id, body, source);
         if token_count >= min_tokens {
@@ -1823,7 +2335,7 @@ fn hash_leaf_token<'a>(
         hasher.write_tag_str(0x04, text);
     } else if is_member_or_type_name(node) {
         hasher.write_tag_str(0x05, text);
-    } else if is_alpha_renamable_ident(kind) {
+    } else if is_alpha_renamable_ident(node) {
         let id = *ident_map.entry(text).or_insert_with(|| {
             let assigned = *next_ident_id;
             *next_ident_id = next_ident_id.saturating_add(1);
@@ -1846,6 +2358,15 @@ fn is_string_literal_kind(kind: &str) -> bool {
             | "interpreted_string_literal"
             | "verbatim_string_literal"
             | "interpolated_string_expression"
+            | "multiline_string_literal"
+            | "multi_line_string_literal"
+            | "line_string_literal"
+            | "encapsed_string"
+            | "heredoc"
+            | "heredoc_body"
+            | "nowdoc"
+            | "bare_string"
+            | "concatenated_string"
             | "template_string"
             | "char_literal"
             | "character_literal"
@@ -1857,11 +2378,21 @@ fn is_number_literal_kind(kind: &str) -> bool {
         kind,
         "integer"
             | "integer_literal"
+            | "decimal_integer_literal"
+            | "hex_integer_literal"
+            | "octal_integer_literal"
+            | "binary_integer_literal"
+            | "decimal_floating_point_literal"
+            | "hex_floating_point_literal"
             | "float"
             | "float_literal"
             | "number"
+            | "number_literal"
             | "real_literal"
             | "int_literal"
+            | "hex_literal"
+            | "oct_literal"
+            | "bin_literal"
             | "imaginary_literal"
     )
 }
@@ -1871,10 +2402,12 @@ fn is_preserved_literal_kind(kind: &str) -> bool {
         kind,
         "true"
             | "false"
+            | "boolean"
             | "boolean_literal"
             | "null"
             | "null_literal"
             | "nil"
+            | "nil_literal"
             | "none"
             | "undefined"
     )
@@ -1895,11 +2428,20 @@ fn is_member_or_type_name(node: Node<'_>) -> bool {
     }
 
     if let Some(parent) = node.parent() {
+        if is_positional_member_or_callee(parent, node) {
+            return true;
+        }
         let pkind = parent.kind();
         if matches!(
             pkind,
             "member_access_expression"
                 | "member_expression"
+                | "member_call_expression"
+                | "nullsafe_member_call_expression"
+                | "scoped_call_expression"
+                | "function_call_expression"
+                | "method_invocation"
+                | "field_access"
                 | "field_expression"
                 | "selector_expression"
                 | "attribute"
@@ -1915,6 +2457,7 @@ fn is_member_or_type_name(node: Node<'_>) -> bool {
                 "property",
                 "attribute",
                 "function",
+                "method",
                 "macro",
             ] {
                 if parent
@@ -1930,8 +2473,34 @@ fn is_member_or_type_name(node: Node<'_>) -> bool {
     false
 }
 
-fn is_alpha_renamable_ident(kind: &str) -> bool {
-    matches!(kind, "identifier" | "shorthand_field_identifier")
+fn is_positional_member_or_callee(parent: Node<'_>, node: Node<'_>) -> bool {
+    match parent.kind() {
+        // Swift `obj.member` wraps the member name in `(navigation_suffix (simple_identifier))`.
+        "navigation_suffix" => true,
+        // Kotlin `obj.member` has receiver at named child 0 and member name as a subsequent child.
+        "navigation_expression" => parent
+            .named_child(0)
+            .is_some_and(|first| first.id() != node.id()),
+        // Kotlin/Swift `foo(...)` free calls place the callee at named child 0 without a field name.
+        "call_expression" => {
+            parent.child_by_field_name("function").is_none()
+                && parent
+                    .named_child(0)
+                    .is_some_and(|first| first.id() == node.id())
+        }
+        _ => false,
+    }
+}
+
+fn is_alpha_renamable_ident(node: Node<'_>) -> bool {
+    match node.kind() {
+        "identifier" | "simple_identifier" | "variable_name" | "shorthand_field_identifier" => true,
+        // PHP variables parse as `(variable_name "$" (name))` where `(name)` is the variable leaf.
+        "name" => node
+            .parent()
+            .is_some_and(|parent| parent.kind() == "variable_name"),
+        _ => false,
+    }
 }
 
 /// Deterministic 128-bit FNV-1a hasher (stable across runs, platforms, and Rust versions).
@@ -1978,14 +2547,24 @@ fn node_text<'a>(node: Node<'_>, source: &'a str) -> Option<&'a str> {
 fn is_comment_node(node: Node<'_>) -> bool {
     matches!(
         node.kind(),
-        "comment" | "line_comment" | "block_comment" | "doc_comment"
+        "comment" | "line_comment" | "block_comment" | "multiline_comment" | "doc_comment"
     )
 }
 
 fn is_block_node_kind(kind: &str) -> bool {
     matches!(
         kind,
-        "block" | "statement_block" | "compound_statement" | "suite"
+        "block"
+            | "statement_block"
+            | "compound_statement"
+            | "constructor_body"
+            | "body_statement"
+            | "then"
+            | "do"
+            | "block_body"
+            | "colon_block"
+            | "statements"
+            | "suite"
     )
 }
 
