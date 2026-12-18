@@ -288,6 +288,10 @@ impl Keymap {
                 "Cycle line-number gutter mode",
             ),
             (
+                KeyAction::ToggleDiffLayout,
+                "Toggle unified / side-by-side diff layout",
+            ),
+            (
                 KeyAction::ToggleRawDiff,
                 "Toggle raw uncollapsed unified diff",
             ),
@@ -509,6 +513,10 @@ impl Keymap {
         hints.push(FooterHint {
             keys: self.binding_label(KeyAction::ToggleSidebar),
             label: "sidebar",
+        });
+        hints.push(FooterHint {
+            keys: self.binding_label(KeyAction::ToggleDiffLayout),
+            label: "split",
         });
         hints.push(FooterHint {
             keys: self.binding_label(KeyAction::ToggleRawDiff),

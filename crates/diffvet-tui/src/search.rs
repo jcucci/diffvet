@@ -30,11 +30,25 @@ impl SearchDirection {
     }
 }
 
+/// Which column side of a rendered diff row a [`SearchMatch`] belongs to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SearchMatchSide {
+    /// Unified single-column row, or symmetric context row appearing identically on both columns.
+    #[default]
+    Both,
+    /// Left (old) column of a paired [`DiffRow::SplitLine`].
+    Left,
+    /// Right (new) column of a paired [`DiffRow::SplitLine`].
+    Right,
+}
+
 /// A single matched byte span within a rendered [`DiffRow`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SearchMatch {
     /// Index into [`crate::DiffViewState::rows`].
     pub row_index: usize,
+    /// Column side targeted by this match (`Both` for unified/context, `Left`/`Right` for split edits).
+    pub side: SearchMatchSide,
     /// Inclusive UTF-8 byte start offset in the row's raw content/header string.
     pub start_byte: usize,
     /// Exclusive UTF-8 byte end offset in the row's raw content/header string.
@@ -483,6 +497,55 @@ impl SearchState {
             .map(|idx| (self.matches[idx].start_byte, self.matches[idx].end_byte));
         (&self.matches[start..end], active_span)
     }
+
+    /// Returns `(matches_for_side, active_match_span_for_side)` for a specific side (`Left` or
+    /// `Right`) of a paired side-by-side row in `O(log M)` without allocating.
+    #[must_use]
+    pub fn matches_for_row_side(
+        &self,
+        row_index: usize,
+        side: SearchMatchSide,
+    ) -> (&[SearchMatch], Option<(usize, usize)>) {
+        if self.matches.is_empty() {
+            return (&[], None);
+        }
+        let row_start = self.matches.partition_point(|m| m.row_index < row_index);
+        if row_start >= self.matches.len() || self.matches[row_start].row_index != row_index {
+            return (&[], None);
+        }
+        let mut row_end = row_start + 1;
+        while row_end < self.matches.len() && self.matches[row_end].row_index == row_index {
+            row_end += 1;
+        }
+
+        // Within a single row, matches are either all `Both` (symmetric context/unified) or
+        // contiguous `Left` matches followed by contiguous `Right` matches.
+        if self.matches[row_start].side == SearchMatchSide::Both {
+            let active_span = self
+                .active_match
+                .filter(|&idx| idx >= row_start && idx < row_end)
+                .map(|idx| (self.matches[idx].start_byte, self.matches[idx].end_byte));
+            return (&self.matches[row_start..row_end], active_span);
+        }
+
+        let mut split = row_start;
+        while split < row_end && self.matches[split].side == SearchMatchSide::Left {
+            split += 1;
+        }
+        let (seg_start, seg_end) = match side {
+            SearchMatchSide::Left => (row_start, split),
+            SearchMatchSide::Right => (split, row_end),
+            SearchMatchSide::Both => (row_start, row_end),
+        };
+        if seg_start >= seg_end {
+            return (&[], None);
+        }
+        let active_span = self
+            .active_match
+            .filter(|&idx| idx >= seg_start && idx < seg_end)
+            .map(|idx| (self.matches[idx].start_byte, self.matches[idx].end_byte));
+        (&self.matches[seg_start..seg_end], active_span)
+    }
 }
 
 /// Finds all non-overlapping smartcase matches of `query` across `rows`.
@@ -500,21 +563,76 @@ pub fn find_matches_in_rows(rows: &[DiffRow], query: &str) -> Vec<SearchMatch> {
     let mut matches = Vec::new();
 
     for (row_index, row) in rows.iter().enumerate() {
-        let text = match row {
+        match row {
             DiffRow::DiffLine { content, .. }
             | DiffRow::ExpandedContext { content, .. }
-            | DiffRow::ReindentedLine { content, .. } => content.as_str(),
+            | DiffRow::ReindentedLine { content, .. } => {
+                collect_row_matches(
+                    row_index,
+                    SearchMatchSide::Both,
+                    content.as_str(),
+                    query,
+                    case_sensitive,
+                    &mut matches,
+                );
+            }
+            DiffRow::SplitLine { left, right, .. } => {
+                let symmetric_context = matches!(
+                    (left, right),
+                    (Some(l), Some(r))
+                        if l.kind == diffvet_core::DiffLineKind::Context
+                            && r.kind == diffvet_core::DiffLineKind::Context
+                            && l.content == r.content
+                );
+                if symmetric_context {
+                    if let Some(r) = right {
+                        collect_row_matches(
+                            row_index,
+                            SearchMatchSide::Both,
+                            r.content.as_str(),
+                            query,
+                            case_sensitive,
+                            &mut matches,
+                        );
+                    }
+                } else {
+                    if let Some(l) = left {
+                        collect_row_matches(
+                            row_index,
+                            SearchMatchSide::Left,
+                            l.content.as_str(),
+                            query,
+                            case_sensitive,
+                            &mut matches,
+                        );
+                    }
+                    if let Some(r) = right {
+                        collect_row_matches(
+                            row_index,
+                            SearchMatchSide::Right,
+                            r.content.as_str(),
+                            query,
+                            case_sensitive,
+                            &mut matches,
+                        );
+                    }
+                }
+            }
             DiffRow::HunkHeader { header, .. } | DiffRow::GroupedHunkSeparator { header, .. } => {
-                header.as_str()
+                collect_row_matches(
+                    row_index,
+                    SearchMatchSide::Both,
+                    header.as_str(),
+                    query,
+                    case_sensitive,
+                    &mut matches,
+                );
             }
             DiffRow::CollapsedReindented { .. }
             | DiffRow::InlineFinding { .. }
             | DiffRow::InlineComment { .. }
-            | DiffRow::Notice(_) => {
-                continue;
-            }
-        };
-        collect_row_matches(row_index, text, query, case_sensitive, &mut matches);
+            | DiffRow::Notice(_) => {}
+        }
     }
 
     matches
@@ -522,22 +640,24 @@ pub fn find_matches_in_rows(rows: &[DiffRow], query: &str) -> Vec<SearchMatch> {
 
 fn collect_row_matches(
     row_index: usize,
+    side: SearchMatchSide,
     text: &str,
     query: &str,
     case_sensitive: bool,
     out: &mut Vec<SearchMatch>,
 ) {
     if case_sensitive {
-        collect_case_sensitive_matches(row_index, text, query, out);
+        collect_case_sensitive_matches(row_index, side, text, query, out);
     } else if query.is_ascii() {
-        collect_ascii_case_insensitive_matches(row_index, text, query, out);
+        collect_ascii_case_insensitive_matches(row_index, side, text, query, out);
     } else {
-        collect_unicode_case_insensitive_matches(row_index, text, query, out);
+        collect_unicode_case_insensitive_matches(row_index, side, text, query, out);
     }
 }
 
 fn collect_case_sensitive_matches(
     row_index: usize,
+    side: SearchMatchSide,
     text: &str,
     query: &str,
     out: &mut Vec<SearchMatch>,
@@ -551,6 +671,7 @@ fn collect_case_sensitive_matches(
         let end_byte = start_byte + query.len();
         out.push(SearchMatch {
             row_index,
+            side,
             start_byte,
             end_byte,
         });
@@ -560,6 +681,7 @@ fn collect_case_sensitive_matches(
 
 fn collect_ascii_case_insensitive_matches(
     row_index: usize,
+    side: SearchMatchSide,
     text: &str,
     query: &str,
     out: &mut Vec<SearchMatch>,
@@ -575,6 +697,7 @@ fn collect_ascii_case_insensitive_matches(
         if bytes[i..i + qlen].eq_ignore_ascii_case(qbytes) {
             out.push(SearchMatch {
                 row_index,
+                side,
                 start_byte: i,
                 end_byte: i + qlen,
             });
@@ -587,6 +710,7 @@ fn collect_ascii_case_insensitive_matches(
 
 fn collect_unicode_case_insensitive_matches(
     row_index: usize,
+    side: SearchMatchSide,
     text: &str,
     query: &str,
     out: &mut Vec<SearchMatch>,
@@ -616,6 +740,7 @@ fn collect_unicode_case_insensitive_matches(
             let end_byte = lowered[i + qlen - 1].2;
             out.push(SearchMatch {
                 row_index,
+                side,
                 start_byte,
                 end_byte,
             });
@@ -667,7 +792,8 @@ mod tests {
     use crate::state::DiffRow;
 
     use super::{
-        SearchDirection, SearchInputEvent, SearchMatch, SearchState, find_matches_in_rows,
+        SearchDirection, SearchInputEvent, SearchMatch, SearchMatchSide, SearchState,
+        find_matches_in_rows,
     };
 
     fn diff_line(content: &str) -> DiffRow {
@@ -696,6 +822,7 @@ mod tests {
             lower[0],
             SearchMatch {
                 row_index: 0,
+                side: SearchMatchSide::Both,
                 start_byte: 10,
                 end_byte: 15,
             }
@@ -704,6 +831,7 @@ mod tests {
             lower[1],
             SearchMatch {
                 row_index: 0,
+                side: SearchMatchSide::Both,
                 start_byte: 16,
                 end_byte: 21,
             }

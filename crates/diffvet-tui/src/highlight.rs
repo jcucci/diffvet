@@ -784,7 +784,7 @@ mod tests {
     use diffvet_langs::{HighlightKind, LineHighlightSpan};
     use ratatui::style::{Color, Modifier, Style};
 
-    use crate::search::SearchMatch;
+    use crate::search::{SearchMatch, SearchMatchSide};
 
     use super::{SearchHighlightOverlay, render_diff_code_spans, render_highlighted_spans};
 
@@ -796,11 +796,13 @@ mod tests {
         let matches = vec![
             SearchMatch {
                 row_index: 0,
+                side: SearchMatchSide::Both,
                 start_byte: first_alpha,
                 end_byte: first_alpha + 5,
             },
             SearchMatch {
                 row_index: 0,
+                side: SearchMatchSide::Both,
                 start_byte: second_alpha,
                 end_byte: second_alpha + 5,
             },
@@ -983,6 +985,7 @@ mod tests {
         ];
         let search_matches = [SearchMatch {
             row_index: 0,
+            side: SearchMatchSide::Both,
             start_byte: fresh_start,
             end_byte: fresh_start + 5,
         }];

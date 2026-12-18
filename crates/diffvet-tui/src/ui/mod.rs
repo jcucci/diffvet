@@ -13,6 +13,7 @@ pub mod footer;
 pub mod header;
 pub mod help;
 pub mod round2;
+pub mod side_by_side;
 pub mod sidebar;
 pub mod verdict_modal;
 

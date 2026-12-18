@@ -337,7 +337,7 @@ next_unreviewed = "enter"
 
     // Scrolling inside Help Overlay reaches the bottom section (`View & Session`).
     state.handle_key_stroke(KeyStroke::char('G'));
-    let scrolled_help = buffer_to_text(&render_to_buffer(&mut state, 80, 24));
+    let scrolled_help = buffer_to_text(&render_to_buffer(&mut state, 80, 26));
     assert!(scrolled_help.contains("space m"), "help:\n{scrolled_help}");
     assert!(scrolled_help.contains("ctrl+q"), "help:\n{scrolled_help}");
 
