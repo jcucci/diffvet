@@ -6,6 +6,12 @@ A fast, flow-first terminal code reviewer and deterministic **agent-smell linter
 
 > **Status:** Early design / pre-MVP. See [`PRD.md`](./PRD.md) for the full product specification, architecture, and roadmap.
 
+## Demo
+
+[![diffvet terminal demo showing diffvet check catching agent smells, Ratatui TUI risk-ordered triage and mechanical collapse, and diffvet prompt output](./docs/demo/diffvet-demo-poster.png)](https://jcucci.dev/projects/diffvet#demo)
+
+[Watch the 26-second terminal demo on jcucci.dev/projects/diffvet](https://jcucci.dev/projects/diffvet#demo) — recorded deterministically with [Charm VHS](https://github.com/charmbracelet/vhs) from [`docs/demo/diffvet-demo.tape`](./docs/demo/diffvet-demo.tape) (`./docs/demo/render.sh`).
+
 ## Why `diffvet`?
 
 AI coding agents make writing code cheap, shifting the real bottleneck to **reviewing large diffs** and **catching subtle agent failure modes** (tampered tests, swallowed exceptions, secret leaks, unexpected lockfile edits, verbose debug logs, or bloated mechanical churn).
