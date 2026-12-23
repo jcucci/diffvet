@@ -19,7 +19,7 @@ Set Width 1520
 Set Height 856
 Set Padding 20
 Set Framerate 30
-Set TypingSpeed 36ms
+Set TypingSpeed 45ms
 Set CursorBlink false
 Set Theme { "name": "ObsidianTerminal", "black": "#161c28", "red": "#f85149", "green": "#34d399", "yellow": "#f59e0b", "blue": "#58a6ff", "magenta": "#d2a8ff", "cyan": "#39c5cf", "white": "#e6edf3", "brightBlack": "#6e7681", "brightRed": "#ff7b72", "brightGreen": "#4adeaa", "brightYellow": "#fbbf24", "brightBlue": "#79c0ff", "brightMagenta": "#e2c5ff", "brightCyan": "#56d4dd", "brightWhite": "#f0f6fc", "background": "#0b0e14", "foreground": "#e6edf3", "selection": "#1f3a5f", "cursor": "#34d399" }
 
@@ -37,59 +37,59 @@ Sleep 350ms
 Show
 
 # --- Act 1: Deterministic headless smell check ---
-Sleep 300ms
+Sleep 400ms
 Type "diffvet check --staged --fail-on warn"
-Sleep 200ms
+Sleep 650ms
 Enter
-Sleep 2800ms
+Sleep 4500ms
 
 # --- Act 2: Interactive Ratatui review TUI ---
 Type "diffvet review --staged"
-Sleep 200ms
+Sleep 650ms
 Enter
-Sleep 2000ms
+Sleep 3000ms
 
 # Flagged #1 (tests/auth_tests.rs): keep both tampered-test smells
 Type "f"
-Sleep 550ms
+Sleep 1000ms
 Type "jjjjjj"
-Sleep 350ms
+Sleep 600ms
 Type "f"
-Sleep 700ms
+Sleep 1200ms
 
 # Jump to Flagged #2 (src/worker.ts: swallowed catch), keep smell & leave a note
 Space
-Sleep 1300ms
+Sleep 1800ms
 Type "f"
-Sleep 550ms
+Sleep 1000ms
 Type "c"
-Sleep 350ms
+Sleep 600ms
 Type "Propagate payment failure to caller"
-Sleep 400ms
+Sleep 700ms
 Ctrl+S
-Sleep 1100ms
+Sleep 1800ms
 
 # Jump to Core Logic (src/billing.rs) and approve the clean hunk
 Space
-Sleep 1100ms
+Sleep 1600ms
 Type "a"
-Sleep 950ms
+Sleep 1400ms
 
 # Now on Mechanical lane (4 files): bulk-approve & collapse mechanical noise in one keystroke
 Type "A"
-Sleep 1400ms
+Sleep 2200ms
 
 # Open Gate Verdict modal (REQUEST_CHANGES + compiled Markdown prompt preview)
 Type "v"
-Sleep 2500ms
+Sleep 3800ms
 Enter
-Sleep 450ms
+Sleep 1000ms
 
 # --- Act 3: Print compiled file:line-anchored AIDLC prompt ---
 Type "clear"
 Enter
-Sleep 200ms
+Sleep 400ms
 Type "diffvet prompt"
-Sleep 200ms
+Sleep 650ms
 Enter
-Sleep 3400ms
+Sleep 5000ms

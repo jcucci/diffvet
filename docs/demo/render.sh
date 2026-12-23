@@ -17,7 +17,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 OUT_DIR="${1:-${SCRIPT_DIR}}"
-POSTER_TIME="${POSTER_TIME:-00:00:13.8}"
+POSTER_TIME="${POSTER_TIME:-00:00:21.8}"
 
 mkdir -p "${OUT_DIR}"
 
