@@ -10,6 +10,11 @@
 # Local diffvet checkpoints & scratch state
 .diffvet/
 
+# Generated VHS video outputs (regenerate via ./docs/demo/render.sh)
+docs/demo/*.mp4
+docs/demo/*.webm
+docs/demo/*.webp
+
 # Editor / IDE
 .vscode/
 .idea/
