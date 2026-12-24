@@ -84,10 +84,8 @@ impl FileHighlights {
     ) -> bool {
         if new_line_no.is_some() {
             self.new_active
-        } else if old_line_no.is_some() {
-            self.old_active
         } else {
-            false
+            old_line_no.is_some() && self.old_active
         }
     }
 
