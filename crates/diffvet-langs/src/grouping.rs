@@ -158,6 +158,116 @@ pub struct FileHunkGrouping {
     pub groups: Vec<HunkGroup>,
 }
 
+/// Reason a slider run could not advance one more line in a given direction inside the hunk window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SlideBlocker {
+    /// Reached the start or end of the unified diff hunk window (`hunk.lines`).
+    HunkBoundary,
+    /// Adjacent line in the hunk was another changed line rather than unchanged context.
+    NonContextLine,
+    /// Adjacent context line did not match the edge line of the run byte-for-byte.
+    LineMismatch {
+        /// Edge line of the changed run being slid.
+        run_edge_line: String,
+        /// Adjacent context line that failed byte-for-byte equality.
+        adjacent_context_line: String,
+    },
+}
+
+/// Outcome chosen by the AST slider pass for a single contiguous changed-line run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SliderDecision {
+    /// Run was shifted by `delta` lines (`< 0` slides up, `> 0` slides down).
+    Shifted {
+        /// Applied signed shift delta.
+        delta: isize,
+    },
+    /// Run touches an opposite-kind changed line (`-` adjacent to `+`), so pure-run sliding was skipped.
+    SkippedAdjacentOppositeKind,
+    /// Neither sliding up nor sliding down was possible inside the hunk context window.
+    NoSlideRoom,
+    /// Valid alternate positions existed, but the original placement (`delta = 0`) scored highest
+    /// (or tied with a smaller shift).
+    BaselineWon,
+    /// Run contained only blank lines or lacked line numbers needed for AST scoring.
+    UnscorableRun,
+}
+
+/// How a candidate slider placement aligns with Tree-sitter AST node boundaries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SliderBoundaryMatch {
+    /// Candidate `(first, last)` matches an exact named AST node span (`+1000`).
+    ExactSpan,
+    /// Candidate `first` and `last` share an AST parent (`+800`).
+    SharedParent,
+    /// Partial alignment where named AST nodes start at `first` and/or end at `last`.
+    Partial {
+        /// Whether a named AST node starts on `first` (`+200`).
+        starts_at_first: bool,
+        /// Whether a named AST node ends on `last` (`+200`).
+        ends_at_last: bool,
+    },
+    /// No named AST boundary matched either edge (`0`).
+    None,
+}
+
+/// Detailed AST score breakdown for a single candidate slider placement `delta`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SliderCandidateScore {
+    /// Candidate signed shift delta (`0` is the unshifted baseline placement).
+    pub delta: isize,
+    /// Composite score for this candidate.
+    pub total_score: i32,
+    /// 1-based line number of the first non-blank line in the candidate run.
+    pub first_non_blank_line: u32,
+    /// 1-based line number of the last non-blank line in the candidate run.
+    pub last_non_blank_line: u32,
+    /// Text of the first non-blank line in the candidate run.
+    pub first_non_blank_content: String,
+    /// Tree-sitter AST boundary alignment achieved by this placement.
+    pub boundary_match: SliderBoundaryMatch,
+    /// Whether `first` was recognized as a closing-delimiter-only line (`-400`).
+    pub penalized_closing_start: bool,
+    /// Whether `last` was recognized as an opening-delimiter-only line (`-150`).
+    pub penalized_opening_end: bool,
+    /// Blank-line boundary polish bonus (`+40`, `+30`, or `0`).
+    pub blank_line_bonus: i32,
+}
+
+/// Diagnostic trace for a single contiguous changed-line run inside a hunk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SliderRunTrace {
+    /// Inclusive start index of the run in `hunk.lines` when inspected.
+    pub run_start: usize,
+    /// Exclusive end index of the run in `hunk.lines` when inspected.
+    pub run_end: usize,
+    /// Kind of changed run (`Added` or `Removed`).
+    pub kind: GroupingLineKind,
+    /// First non-blank line content of the run prior to any shift.
+    pub first_non_blank_content: String,
+    /// Maximum lines the run could slide up within the hunk window.
+    pub max_up: usize,
+    /// Maximum lines the run could slide down within the hunk window.
+    pub max_down: usize,
+    /// Why sliding up stopped after `max_up` steps (when evaluated).
+    pub up_blocker: Option<SlideBlocker>,
+    /// Why sliding down stopped after `max_down` steps (when evaluated).
+    pub down_blocker: Option<SlideBlocker>,
+    /// Decision made by the AST slider pass for this run.
+    pub decision: SliderDecision,
+    /// Scored candidate placements (including `delta = 0` when scorable).
+    pub candidates: Vec<SliderCandidateScore>,
+}
+
+/// Complete AST slider diagnostic trace for a single hunk.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HunkSliderTrace {
+    /// Index of this hunk in the file's hunk list.
+    pub hunk_index: usize,
+    /// Ordered traces for every contiguous `Added` or `Removed` run in the hunk.
+    pub runs: Vec<SliderRunTrace>,
+}
+
 impl FileHunkGrouping {
     /// Returns `true` when no sliders, re-indented blocks, or hunk groups were detected.
     #[must_use]
@@ -331,6 +441,47 @@ fn shift_run_up(
         }
         pos -= 1;
     }
+}
+
+/// Runs read-only AST slider diagnostic tracing for every hunk in a parsed before/after file pair.
+///
+/// Mirrors the exact slider pass run by [`analyze_file_hunk_grouping`] while recording why each
+/// changed-line run shifted, stayed at baseline, or was skipped.
+#[must_use]
+pub(crate) fn trace_file_hunk_sliders(
+    before_source: &str,
+    before_root: Node<'_>,
+    after_source: &str,
+    after_root: Node<'_>,
+    hunks: &[GroupingHunkInput<'_>],
+) -> Vec<HunkSliderTrace> {
+    if hunks.is_empty() {
+        return Vec::new();
+    }
+
+    let before_bounds = compute_line_bounds(hunks, false);
+    let after_bounds = compute_line_bounds(hunks, true);
+    let before_boundaries = before_bounds.map(|(lo, hi)| {
+        AstBoundaryIndex::build(before_root, before_source, lo.saturating_sub(2), hi + 2)
+    });
+    let after_boundaries = after_bounds.map(|(lo, hi)| {
+        AstBoundaryIndex::build(after_root, after_source, lo.saturating_sub(2), hi + 2)
+    });
+
+    hunks
+        .iter()
+        .enumerate()
+        .map(|(hunk_index, hunk)| {
+            let mut runs = Vec::new();
+            let _ = refine_hunk_sliders_inner(
+                hunk.lines,
+                before_boundaries.as_ref(),
+                after_boundaries.as_ref(),
+                Some(&mut runs),
+            );
+            HunkSliderTrace { hunk_index, runs }
+        })
+        .collect()
 }
 
 /// Runs AST-aware slider refinement, re-indented unchanged-interior detection, and
@@ -673,6 +824,19 @@ fn refine_hunk_sliders<'a>(
     before_boundaries: Option<&AstBoundaryIndex>,
     after_boundaries: Option<&AstBoundaryIndex>,
 ) -> (Vec<GroupingDiffLine<'a>>, Vec<SliderShift>) {
+    refine_hunk_sliders_inner(lines, before_boundaries, after_boundaries, None)
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Coordinates slider run detection, optional diagnostic tracing, and in-place shift advancement"
+)]
+fn refine_hunk_sliders_inner<'a>(
+    lines: &[GroupingDiffLine<'a>],
+    before_boundaries: Option<&AstBoundaryIndex>,
+    after_boundaries: Option<&AstBoundaryIndex>,
+    mut trace_out: Option<&mut Vec<SliderRunTrace>>,
+) -> (Vec<GroupingDiffLine<'a>>, Vec<SliderShift>) {
     let mut working = lines.to_vec();
     let mut shifts = Vec::new();
     let mut i = 0usize;
@@ -690,12 +854,32 @@ fn refine_hunk_sliders<'a>(
         }
         let run_end = i;
 
+        let first_non_blank_content = working[run_start..run_end]
+            .iter()
+            .find(|l| !l.content.trim().is_empty())
+            .map(|l| l.content.to_owned())
+            .unwrap_or_default();
+
         // Only slide pure-insertion or pure-deletion runs (never runs directly touching the opposite kind).
         let prev_is_other =
             run_start > 0 && working[run_start - 1].kind != GroupingLineKind::Context;
         let next_is_other =
             run_end < working.len() && working[run_end].kind != GroupingLineKind::Context;
         if prev_is_other || next_is_other {
+            if let Some(traces) = trace_out.as_deref_mut() {
+                traces.push(SliderRunTrace {
+                    run_start,
+                    run_end,
+                    kind,
+                    first_non_blank_content,
+                    max_up: 0,
+                    max_down: 0,
+                    up_blocker: None,
+                    down_blocker: None,
+                    decision: SliderDecision::SkippedAdjacentOppositeKind,
+                    candidates: Vec::new(),
+                });
+            }
             continue;
         }
 
@@ -705,57 +889,133 @@ fn refine_hunk_sliders<'a>(
             GroupingLineKind::Context => None,
         };
         let Some(boundaries) = boundaries else {
+            if let Some(traces) = trace_out.as_deref_mut() {
+                traces.push(SliderRunTrace {
+                    run_start,
+                    run_end,
+                    kind,
+                    first_non_blank_content,
+                    max_up: 0,
+                    max_down: 0,
+                    up_blocker: None,
+                    down_blocker: None,
+                    decision: SliderDecision::UnscorableRun,
+                    candidates: Vec::new(),
+                });
+            }
             continue;
         };
 
-        let Some(best_delta) =
-            find_best_slider_delta(&working, run_start, run_end, kind, boundaries)
-        else {
-            continue;
-        };
+        let eval = evaluate_slider_run(
+            &working,
+            run_start,
+            run_end,
+            kind,
+            boundaries,
+            trace_out.is_some(),
+        );
 
-        if best_delta != 0 {
-            let shift = SliderShift {
-                original_start: run_start,
-                original_end: run_end,
-                delta: best_delta,
-            };
-            apply_single_shift_in_place(&mut working, shift);
-            shifts.push(shift);
-            // Advance past the shifted run so we never re-inspect it.
-            let shifted_end = if best_delta > 0 {
-                run_end.saturating_add(best_delta.unsigned_abs())
-            } else {
-                run_end
-            };
-            i = shifted_end.min(working.len());
+        if let Some(traces) = trace_out.as_deref_mut() {
+            traces.push(SliderRunTrace {
+                run_start,
+                run_end,
+                kind,
+                first_non_blank_content,
+                max_up: eval.max_up,
+                max_down: eval.max_down,
+                up_blocker: eval.up_blocker,
+                down_blocker: eval.down_blocker,
+                decision: eval.decision,
+                candidates: eval.candidates,
+            });
+        }
+
+        if let Some(best_delta) = eval.best_delta {
+            if best_delta != 0 {
+                let shift = SliderShift {
+                    original_start: run_start,
+                    original_end: run_end,
+                    delta: best_delta,
+                };
+                apply_single_shift_in_place(&mut working, shift);
+                shifts.push(shift);
+                // Advance past the shifted run so we never re-inspect it.
+                let shifted_end = if best_delta > 0 {
+                    run_end.saturating_add(best_delta.unsigned_abs())
+                } else {
+                    run_end
+                };
+                i = shifted_end.min(working.len());
+            }
         }
     }
 
     (working, shifts)
 }
 
-fn find_best_slider_delta(
+struct SliderRunEvaluation {
+    best_delta: Option<isize>,
+    max_up: usize,
+    max_down: usize,
+    up_blocker: Option<SlideBlocker>,
+    down_blocker: Option<SlideBlocker>,
+    decision: SliderDecision,
+    candidates: Vec<SliderCandidateScore>,
+}
+
+#[expect(
+    clippy::too_many_lines,
+    reason = "Computes exact up/down slide bounds, blockers, and candidate AST scores in one pass"
+)]
+fn evaluate_slider_run(
     lines: &[GroupingDiffLine<'_>],
     run_start: usize,
     run_end: usize,
     kind: GroupingLineKind,
     boundaries: &AstBoundaryIndex,
-) -> Option<isize> {
+    collect_trace: bool,
+) -> SliderRunEvaluation {
     let len = run_end.saturating_sub(run_start);
     if len == 0 {
-        return None;
+        return SliderRunEvaluation {
+            best_delta: None,
+            max_up: 0,
+            max_down: 0,
+            up_blocker: None,
+            down_blocker: None,
+            decision: SliderDecision::UnscorableRun,
+            candidates: Vec::new(),
+        };
     }
 
     // Compute maximum valid slide up (`max_up`) without crossing any non-context line.
     let mut max_up = 0usize;
+    let mut up_blocker = None;
     {
         let mut scratch = lines.to_vec();
         let mut pos = run_start;
-        while pos > 0 {
+        loop {
+            if pos == 0 {
+                if collect_trace {
+                    up_blocker = Some(SlideBlocker::HunkBoundary);
+                }
+                break;
+            }
             let prev = scratch[pos - 1];
             let last = scratch[pos + len - 1];
-            if prev.kind != GroupingLineKind::Context || prev.content != last.content {
+            if prev.kind != GroupingLineKind::Context {
+                if collect_trace {
+                    up_blocker = Some(SlideBlocker::NonContextLine);
+                }
+                break;
+            }
+            if prev.content != last.content {
+                if collect_trace {
+                    up_blocker = Some(SlideBlocker::LineMismatch {
+                        run_edge_line: last.content.to_owned(),
+                        adjacent_context_line: prev.content.to_owned(),
+                    });
+                }
                 break;
             }
             apply_single_shift_in_place(
@@ -773,13 +1033,32 @@ fn find_best_slider_delta(
 
     // Compute maximum valid slide down (`max_down`) without crossing any non-context line.
     let mut max_down = 0usize;
+    let mut down_blocker = None;
     {
         let mut scratch = lines.to_vec();
         let mut pos = run_start;
-        while pos + len < scratch.len() {
+        loop {
+            if pos + len >= scratch.len() {
+                if collect_trace {
+                    down_blocker = Some(SlideBlocker::HunkBoundary);
+                }
+                break;
+            }
             let first = scratch[pos];
             let next = scratch[pos + len];
-            if next.kind != GroupingLineKind::Context || first.content != next.content {
+            if next.kind != GroupingLineKind::Context {
+                if collect_trace {
+                    down_blocker = Some(SlideBlocker::NonContextLine);
+                }
+                break;
+            }
+            if first.content != next.content {
+                if collect_trace {
+                    down_blocker = Some(SlideBlocker::LineMismatch {
+                        run_edge_line: first.content.to_owned(),
+                        adjacent_context_line: next.content.to_owned(),
+                    });
+                }
                 break;
             }
             apply_single_shift_in_place(
@@ -796,15 +1075,48 @@ fn find_best_slider_delta(
     }
 
     if max_up == 0 && max_down == 0 {
-        return None;
+        let mut candidates = Vec::new();
+        if collect_trace {
+            if let Some(baseline) =
+                score_slider_placement_detail(lines, run_start, run_end, kind, boundaries, 0)
+            {
+                candidates.push(baseline);
+            }
+        }
+        return SliderRunEvaluation {
+            best_delta: None,
+            max_up,
+            max_down,
+            up_blocker,
+            down_blocker,
+            decision: SliderDecision::NoSlideRoom,
+            candidates,
+        };
     }
 
     let min_delta = -isize::try_from(max_up).unwrap_or(isize::MAX);
     let max_delta = isize::try_from(max_down).unwrap_or(isize::MAX);
 
-    let baseline_score = score_slider_placement(lines, run_start, run_end, kind, boundaries)?;
+    let Some(baseline) =
+        score_slider_placement_detail(lines, run_start, run_end, kind, boundaries, 0)
+    else {
+        return SliderRunEvaluation {
+            best_delta: None,
+            max_up,
+            max_down,
+            up_blocker,
+            down_blocker,
+            decision: SliderDecision::UnscorableRun,
+            candidates: Vec::new(),
+        };
+    };
+
     let mut best_delta = 0isize;
-    let mut best_score = baseline_score;
+    let mut best_score = baseline.total_score;
+    let mut candidates = Vec::new();
+    if collect_trace {
+        candidates.push(baseline);
+    }
 
     for delta in min_delta..=max_delta {
         if delta == 0 {
@@ -825,28 +1137,56 @@ fn find_best_slider_delta(
             run_start.saturating_sub(delta.unsigned_abs())
         };
         let shifted_end = shifted_start + len;
-        if let Some(score) =
-            score_slider_placement(&candidate, shifted_start, shifted_end, kind, boundaries)
-        {
+        if let Some(detail) = score_slider_placement_detail(
+            &candidate,
+            shifted_start,
+            shifted_end,
+            kind,
+            boundaries,
+            delta,
+        ) {
+            let score = detail.total_score;
             if score > best_score
                 || (score == best_score && delta.unsigned_abs() < best_delta.unsigned_abs())
             {
                 best_score = score;
                 best_delta = delta;
             }
+            if collect_trace {
+                candidates.push(detail);
+            }
         }
     }
 
-    Some(best_delta)
+    if collect_trace {
+        candidates.sort_by_key(|c| c.delta);
+    }
+
+    let decision = if best_delta != 0 {
+        SliderDecision::Shifted { delta: best_delta }
+    } else {
+        SliderDecision::BaselineWon
+    };
+
+    SliderRunEvaluation {
+        best_delta: Some(best_delta),
+        max_up,
+        max_down,
+        up_blocker,
+        down_blocker,
+        decision,
+        candidates,
+    }
 }
 
-fn score_slider_placement(
+fn score_slider_placement_detail(
     lines: &[GroupingDiffLine<'_>],
     start: usize,
     end: usize,
     kind: GroupingLineKind,
     boundaries: &AstBoundaryIndex,
-) -> Option<i32> {
+    delta: isize,
+) -> Option<SliderCandidateScore> {
     let slice = lines.get(start..end)?;
     let first_nb = slice.iter().find(|l| !l.content.trim().is_empty())?;
     let last_nb = slice.iter().rev().find(|l| !l.content.trim().is_empty())?;
@@ -863,37 +1203,63 @@ fn score_slider_placement(
     };
 
     let mut score = 0i32;
-
-    if boundaries.exact_spans.contains(&(first_line, last_line)) {
+    let boundary_match = if boundaries.exact_spans.contains(&(first_line, last_line)) {
         score += 1_000;
+        SliderBoundaryMatch::ExactSpan
     } else if boundaries.has_shared_parent(first_line, last_line) {
         score += 800;
+        SliderBoundaryMatch::SharedParent
     } else {
-        if boundaries.has_node_starting_at(first_line) {
+        let starts_at_first = boundaries.has_node_starting_at(first_line);
+        let ends_at_last = boundaries.has_node_ending_at(last_line);
+        if starts_at_first {
             score += 200;
         }
-        if boundaries.has_node_ending_at(last_line) {
+        if ends_at_last {
             score += 200;
         }
-    }
+        if starts_at_first || ends_at_last {
+            SliderBoundaryMatch::Partial {
+                starts_at_first,
+                ends_at_last,
+            }
+        } else {
+            SliderBoundaryMatch::None
+        }
+    };
 
-    if is_closing_delimiter_only(first_nb.content) {
+    let penalized_closing_start = is_closing_delimiter_only(first_nb.content);
+    if penalized_closing_start {
         score -= 400;
     }
-    if is_opening_delimiter_only(last_nb.content) {
+    let penalized_opening_end = is_opening_delimiter_only(last_nb.content);
+    if penalized_opening_end {
         score -= 150;
     }
 
     // Blank-line placement polish (prefer clean blank separators around AST nodes).
     let starts_blank = slice.first().is_some_and(|l| l.content.trim().is_empty());
     let ends_blank = slice.last().is_some_and(|l| l.content.trim().is_empty());
-    if starts_blank && !ends_blank {
-        score += 40;
+    let blank_line_bonus = if starts_blank && !ends_blank {
+        40
     } else if !starts_blank && ends_blank {
-        score += 30;
-    }
+        30
+    } else {
+        0
+    };
+    score += blank_line_bonus;
 
-    Some(score)
+    Some(SliderCandidateScore {
+        delta,
+        total_score: score,
+        first_non_blank_line: first_line,
+        last_non_blank_line: last_line,
+        first_non_blank_content: first_nb.content.to_owned(),
+        boundary_match,
+        penalized_closing_start,
+        penalized_opening_end,
+        blank_line_bonus,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -2541,5 +2907,98 @@ mod tests {
         assert!(!collapsed_new_lines.contains(&4));
         assert!(!collapsed_new_lines.contains(&5));
         assert_eq!(collapsed_new_lines, vec![7]);
+    }
+
+    #[cfg(feature = "lang-rust")]
+    #[test]
+    fn slider_trace_reports_shifted_candidates_and_blockers() {
+        let before = "fn a() {\n    first();\n}\n";
+        let after = "fn a() {\n    first();\n}\n\nfn b() {\n    second();\n}\n";
+
+        let reg = LanguageRegistry::shared_defaults().unwrap();
+        let before_parsed = reg
+            .parse_for_path(Path::new("lib.rs"), before)
+            .unwrap()
+            .unwrap();
+        let after_parsed = reg
+            .parse_for_path(Path::new("lib.rs"), after)
+            .unwrap()
+            .unwrap();
+
+        let hunk_lines = vec![
+            ctx(1, 1, "fn a() {"),
+            ctx(2, 2, "    first();"),
+            add(3, "}"),
+            add(4, ""),
+            add(5, "fn b() {"),
+            add(6, "    second();"),
+            ctx(3, 7, "}"),
+        ];
+        let hunk = GroupingHunkInput {
+            old_lines: Some((1, 3)),
+            new_lines: Some((1, 7)),
+            lines: &hunk_lines,
+        };
+
+        let traces = before_parsed.trace_hunk_sliders_against(&after_parsed, &[hunk]);
+        assert_eq!(traces.len(), 1);
+        assert_eq!(traces[0].runs.len(), 1);
+
+        let run = &traces[0].runs[0];
+        assert_eq!(run.decision, super::SliderDecision::Shifted { delta: 1 });
+        assert_eq!(run.max_up, 0);
+        assert_eq!(run.max_down, 1);
+        assert!(matches!(
+            run.down_blocker,
+            Some(super::SlideBlocker::HunkBoundary)
+        ));
+        assert_eq!(run.candidates.len(), 2);
+        let baseline = &run.candidates[0];
+        let shifted = &run.candidates[1];
+        assert_eq!(baseline.delta, 0);
+        assert!(baseline.penalized_closing_start);
+        assert_eq!(shifted.delta, 1);
+        assert!(!shifted.penalized_closing_start);
+        assert!(shifted.total_score > baseline.total_score);
+    }
+
+    #[cfg(feature = "lang-rust")]
+    #[test]
+    fn slider_trace_reports_skipped_adjacent_opposite_kind() {
+        let before = "fn demo() -> i32 {\n    1\n}\n";
+        let after = "fn demo() -> i32 {\n    2\n}\n";
+
+        let reg = LanguageRegistry::shared_defaults().unwrap();
+        let before_parsed = reg
+            .parse_for_path(Path::new("demo.rs"), before)
+            .unwrap()
+            .unwrap();
+        let after_parsed = reg
+            .parse_for_path(Path::new("demo.rs"), after)
+            .unwrap()
+            .unwrap();
+
+        let hunk_lines = vec![
+            ctx(1, 1, "fn demo() -> i32 {"),
+            rem(2, "    1"),
+            add(2, "    2"),
+            ctx(3, 3, "}"),
+        ];
+        let hunk = GroupingHunkInput {
+            old_lines: Some((1, 3)),
+            new_lines: Some((1, 3)),
+            lines: &hunk_lines,
+        };
+
+        let traces = before_parsed.trace_hunk_sliders_against(&after_parsed, &[hunk]);
+        assert_eq!(traces[0].runs.len(), 2);
+        assert_eq!(
+            traces[0].runs[0].decision,
+            super::SliderDecision::SkippedAdjacentOppositeKind
+        );
+        assert_eq!(
+            traces[0].runs[1].decision,
+            super::SliderDecision::SkippedAdjacentOppositeKind
+        );
     }
 }

@@ -1,0 +1,5 @@
+description = "Extracting a forwarding Rust wrapper function leaves hunk starting on `) -> Self {` because closing-delimiter penalty ignores trailing return type"
+status = "known_bad"
+category = "unrecognized_closing_line"
+file_name = "builder.rs"
+expected_first_changed_contains = "Self::build_with_mode("

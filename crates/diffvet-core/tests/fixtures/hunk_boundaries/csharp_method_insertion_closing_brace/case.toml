@@ -1,0 +1,5 @@
+description = "Inserting a sibling C# method where raw git diff aligns onto the previous closing brace"
+status = "fixed"
+category = "slider_closing_brace"
+file_name = "Account.cs"
+expected_first_changed_contains = "public bool Credit("
