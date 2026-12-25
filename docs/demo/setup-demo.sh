@@ -23,10 +23,12 @@ WORK_DIR="${DEMO_ROOT}/repo"
 rm -rf "${XDG_DIR}" "${WORK_DIR}"
 mkdir -p "${XDG_DIR}/diffvet" "${WORK_DIR}"
 
-# Match jcucci.dev dark obsidian + phosphor emerald aesthetic while staying
-# crisp on dark GitHub themes. Use `default_target = "none"` so Gate Verdict
-# saves the checkpoint and compiled prompt cleanly in headless recording mode
-# before `diffvet prompt` prints it to stdout.
+# Match the jcucci.dev Rust-docs Coal dark palette (#151719 canvas, #e07b4f
+# burnt-sienna accent, #6ea8e5 rustdoc blue, #4dc482 success, #e5a446 warning)
+# while staying crisp on both light/dark site themes and GitHub README.
+# Use `default_target = "none"` so Gate Verdict saves the checkpoint and
+# compiled prompt cleanly in headless recording mode before `diffvet prompt`
+# prints it to stdout.
 cat > "${XDG_DIR}/diffvet/config.toml" <<'EOF'
 [ui]
 line_numbers = "hybrid"
@@ -38,13 +40,38 @@ default_target = "none"
 
 [theme]
 preset = "dark"
-background = "#0b0e14"
-border = "#222938"
-border_focused = "#34d399"
-accent = "#34d399"
-lane_core = "#34d399"
-approved = "#34d399"
-smell_warn = "#f59e0b"
+background = "#151719"
+text_fg = "#d9dde3"
+text_muted = "#949ca6"
+border = "#2c3137"
+border_focused = "#e07b4f"
+accent = "#e07b4f"
+selection_fg = "#eef1f5"
+selection_bg = "#233447"
+lane_flagged = "#e8635b"
+lane_core = "#6ea8e5"
+lane_mechanical = "#949ca6"
+approved = "#4dc482"
+smell_error = "#e8635b"
+smell_warn = "#e5a446"
+smell_info = "#6ea8e5"
+diff_hunk_header = "#6ea8e5"
+diff_context_fg = "#c9ced6"
+diff_add_fg = "#4dc482"
+diff_add_bg = "#162920"
+diff_add_emphasis_bg = "#234434"
+diff_del_fg = "#f2847d"
+diff_del_bg = "#2d1a1c"
+diff_del_emphasis_bg = "#4e262a"
+line_number_fg = "#69717c"
+line_number_active = "#e5a446"
+syntax_keyword = "#f07b72"
+syntax_string = "#91bef0"
+syntax_comment = "#7b838e"
+syntax_function = "#d2a8ff"
+syntax_type = "#ec966f"
+syntax_number = "#6ea8e5"
+syntax_operator = "#91bef0"
 EOF
 
 # Isolated empty global git config for deterministic commits & diffs.

@@ -21,7 +21,7 @@ Set Padding 20
 Set Framerate 30
 Set TypingSpeed 36ms
 Set CursorBlink false
-Set Theme { "name": "ObsidianTerminal", "black": "#161c28", "red": "#f85149", "green": "#34d399", "yellow": "#f59e0b", "blue": "#58a6ff", "magenta": "#d2a8ff", "cyan": "#39c5cf", "white": "#e6edf3", "brightBlack": "#6e7681", "brightRed": "#ff7b72", "brightGreen": "#4adeaa", "brightYellow": "#fbbf24", "brightBlue": "#79c0ff", "brightMagenta": "#e2c5ff", "brightCyan": "#56d4dd", "brightWhite": "#f0f6fc", "background": "#0b0e14", "foreground": "#e6edf3", "selection": "#1f3a5f", "cursor": "#34d399" }
+Set Theme { "name": "RustDocsCoal", "black": "#1c1f22", "red": "#e8635b", "green": "#4dc482", "yellow": "#e5a446", "blue": "#6ea8e5", "magenta": "#c59ce6", "cyan": "#5cb8c4", "white": "#d9dde3", "brightBlack": "#6f7782", "brightRed": "#f2847d", "brightGreen": "#6ad49a", "brightYellow": "#f0bc6b", "brightBlue": "#91bef0", "brightMagenta": "#d8b9f2", "brightCyan": "#7dceca", "brightWhite": "#eef1f5", "background": "#151719", "foreground": "#d9dde3", "selection": "#233447", "cursor": "#e07b4f" }
 
 # Prepare a deterministic, isolated demo repository before recording starts.
 Hide
@@ -31,7 +31,7 @@ Type "cd $DEMO_ROOT/repo" Enter
 Type "export XDG_CONFIG_HOME=$DEMO_ROOT/.xdg" Enter
 Type "export GIT_CONFIG_GLOBAL=$DEMO_ROOT/.gitconfig" Enter
 Type "export COLORTERM=truecolor TERM=xterm-256color" Enter
-Type "export PS1='\[\e[38;2;52;211;153m\]\$\[\e[0m\] '" Enter
+Type "export PS1='\[\e[38;2;224;123;79m\]\$\[\e[0m\] '" Enter
 Type "clear" Enter
 Sleep 350ms
 Show
