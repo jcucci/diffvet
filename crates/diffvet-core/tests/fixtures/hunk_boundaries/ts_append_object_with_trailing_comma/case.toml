@@ -1,0 +1,5 @@
+description = "Appending an object to a TypeScript array with trailing commas starts cleanly on `{` rather than `},`"
+status = "fixed"
+category = "slider_closing_brace"
+file_name = "items.ts"
+expected_first_changed_contains = "{"
