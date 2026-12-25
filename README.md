@@ -4,7 +4,7 @@
 
 A fast, flow-first terminal code reviewer and deterministic **agent-smell linter** built in Rust—designed as the human-in-the-loop quality gate for modern AI-assisted development lifecycles (AIDLC).
 
-> **Status:** Early design / pre-MVP. See [`PRD.md`](./PRD.md) for the full product specification, architecture, and roadmap.
+> **Status:** `v0.1.0` — ready for local AIDLC code review and CI pull-request gates. See [`PRD.md`](./PRD.md) for the full product specification, architecture, and roadmap.
 
 ## Demo
 
@@ -18,8 +18,8 @@ AI coding agents make writing code cheap, shifting the real bottleneck to **revi
 
 `diffvet` combines three pieces in one fast binary + reusable Rust library:
 
-1. **Deterministic Agent-Smell Linter (`diffvet check`):** Local, sub-second diff + Tree-sitter AST analysis across C#, TypeScript/JS, Rust, Go, Python, Java, Kotlin, C/C++, Ruby, PHP, Swift, F#, Scala, Elixir, Dart, Zig, Lua, Bash/Shell, and structured data/IaC formats (JSON, YAML, TOML, HCL/Terraform, SQL, HTML, CSS)—usable locally by agents/humans or in CI.
-2. **Flow-First Review TUI (`diffvet` / `diffvet review`):** A Ratatui terminal interface built for Inbox-Zero momentum—risk-ordered hunks, one-keystroke bulk collapsing of mechanical noise (version bumps, lockfiles, formatting), inline smell triage, and round-2 checkpoint diffs.
+1. **Deterministic Agent-Smell Linter (`diffvet check`):** Local, sub-second diff + Tree-sitter AST analysis across C#, TypeScript/JS, Rust, Go, Python, Java, Kotlin, C/C++, Ruby, PHP, Swift, F#, Scala, Elixir, Dart, Zig, Lua, Bash/Shell, embedded templates (Vue, Svelte, Razor, Markdown), structured data/IaC formats (JSON, YAML, TOML, HCL/Terraform, SQL, HTML, CSS), and user-defined custom `.scm` rules (`[[custom_rules]]`)—usable locally by agents/humans or in CI.
+2. **Flow-First Review TUI (`diffvet` / `diffvet review`):** A Ratatui terminal interface built for Inbox-Zero momentum—risk-ordered hunks, one-keystroke bulk collapsing of mechanical noise (version bumps, lockfiles, formatting, moved code, re-indented wrappers), intra-line token diff, side-by-side split view (`S`), opt-in structural tree-diff (`T`), sticky symbol breadcrumbs (`]m`/`[m`), Vim navigation & modal comments, inline smell triage, and round-2 checkpoint diffs.
 3. **Closed-Loop AIDLC Gate:** Outputs either one clean, `file:line`-anchored **Agent Feedback Prompt** (combining confirmed smells + your review notes) or a configurable **Proceed Prompt** to trigger the next step in your local workflow (commit, PR, etc.).
 
 ## Quick Usage
@@ -109,10 +109,10 @@ Run `diffvet check` on pull requests (`origin/<base>...HEAD`) with inline PR dif
 
 ## Deep Analyzers (Compiler-Grade Semantic Sidecars)
 
-Opt into out-of-process compiler/LSP intelligence via `[[analyzers]]` in `.diffvet.toml` without adding any overhead to zero-config Tier 1 & Tier 2 analysis:
+Opt into out-of-process compiler/LSP intelligence via `[[analyzers]]` in `.diffvet.toml` (scaffolded with `diffvet init --analyzer <preset>` and verified with `diffvet analyzer list` / `diffvet analyzer doctor`) without adding any overhead to zero-config Tier 1 & Tier 2 analysis. Sidecars version and release independently of core `diffvet`:
 
-- **Sidecar Protocol (`v1`) & Integration Guide:** [`docs/DEEP_ANALYZERS.md`](./docs/DEEP_ANALYZERS.md) (covers `diffvet-roslyn` plus third-party `tsserver`, `rust-analyzer`, and `mypy` wrappers)
-- **First-Party `.NET` Roslyn Sidecar:** [`analyzers/diffvet-roslyn/`](./analyzers/diffvet-roslyn/)
+- **Sidecar Protocol (`v1` stdio & `v2` Warm IPC) & Integration Guide:** [`docs/DEEP_ANALYZERS.md`](./docs/DEEP_ANALYZERS.md)
+- **First-Party Sidecars:** [`diffvet-roslyn`](./analyzers/diffvet-roslyn/) (.NET/C#), [`diffvet-ts`](./analyzers/diffvet-ts/) (TypeScript/JS), [`diffvet-rust`](./analyzers/diffvet-rust/) (Rust), [`diffvet-python`](./analyzers/diffvet-python/) (Python), [`diffvet-go`](./analyzers/diffvet-go/) (Go), and [`diffvet-lsp`](./analyzers/diffvet-lsp/) (generic LSP bridge)
 
 ## Development & CI
 
@@ -120,8 +120,8 @@ Opt into out-of-process compiler/LSP intelligence via `[[analyzers]]` in `.diffv
 
 ```bash
 cargo fmt --all -- --check
-cargo clippy --workspace --all-targets --all-features -- -D warnings
-cargo test --workspace --all-features
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+cargo test --locked --workspace --all-features
 ```
 
 ### Required `main` Branch Status Checks

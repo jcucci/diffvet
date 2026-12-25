@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.0] - 2026-12-25
+
+Initial public release of core `diffvet` (CLI binary + `diffvet-langs`, `diffvet-core`, `diffvet-tui`, and `diffvet` workspace crates). Optional out-of-process Deep Analyzer sidecars under `analyzers/` follow an independent release lifecycle.
+
 ### Added
 - Initial repository setup with MIT `LICENSE`, `.gitignore`, `README.md`, and `PRD.md` covering the `v0.1.0` MVP and `v0.2.0`+ roadmap.
 - `AGENTS.md` with workspace architecture, PR conventions, and changelog guidelines for AI coding agents.
@@ -63,3 +67,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Fixed `a` (`ApproveHunk`) and `Space` (`NextUnreviewed`) in `diffvet-tui` skipping intermediate unreviewed hunks in files with mixed per-hunk review lanes (e.g., `CoreLogic` hunks preceding a `Flagged` hunk) by ordering the visible unreviewed queue by sidebar file order and sequential source hunk order rather than grouping globally by hunk lane, and advancing cross-file transitions forward to the next unreviewed file in sidebar order (wrapping to the top only at the end).
 - Fixed `a` (`ApproveHunk`) in `diffvet-tui` still intermittently skipping hunks or abandoning unreviewed hunks in the current file: kept `collect_visible_unreviewed_queue` aligned with rendered diff hunks and `file_progress` by including all visible hunks of non-mechanical files when `show_mechanical` is toggled off (while still keeping `Mechanical`-lane files hidden), prioritized earlier remaining unreviewed hunks in the current file before transitioning to the next file, and suppressed `KeyEventKind::Repeat` on discrete triage/state-mutating actions (`ApproveHunk`, `ApproveGroup`, smell triage, toggles, and modal confirmations) while preserving smooth key repeat for scrolling, navigation, and text editing.
 - Fixed remaining slidable closing-delimiter-leading hunks in `diffvet-langs::grouping`: penalized slider candidates starting on closing delimiters with trailing suffixes (such as `) -> ReturnType {`, `): Promise<T> {`, and `})?;`), recognized leading doc/line comment blocks attached to newly inserted or deleted AST nodes in `AstBoundaryIndex`, and extended orphan-delimiter hunk grouping to link delimiter-only wrapper/unwrapper replacements (such as `- })` / `+ }))`) to their enclosing primary hunk while keeping non-wrapping punctuation edits (`};` -> `}`) ungrouped; promoted `rust_wrapper_extraction_closing_paren` to `fixed` and expanded multi-language fixtures in `crates/diffvet-core/tests/fixtures/hunk_boundaries/`.
+- Hardened the 20-file / 1,000-LOC `analyze_report` performance test in `crates/diffvet-core/tests/mechanical_and_lanes.rs` to keep the strict `< 250ms` budget in release builds while allowing debug-build headroom (`< 1000ms`) against shared CI runner jitter.
+
+[Unreleased]: https://github.com/jcucci/diffvet/compare/v0.1.0...HEAD
+[0.1.0]: https://github.com/jcucci/diffvet/releases/tag/v0.1.0
