@@ -1,0 +1,5 @@
+description = "Inserting a doc-commented Rust method aligns to the doc comment instead of the previous closing brace"
+status = "fixed"
+category = "slider_documented_item"
+file_name = "ledger.rs"
+expected_first_changed_contains = "/// Credits the account balance."

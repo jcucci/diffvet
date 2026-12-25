@@ -1,0 +1,5 @@
+description = "Extracting a TypeScript wrapper shifts past `): Promise<User> {` onto the forwarding call"
+status = "fixed"
+category = "unrecognized_closing_line"
+file_name = "client.ts"
+expected_first_changed_contains = "return loadUserWithOptions("

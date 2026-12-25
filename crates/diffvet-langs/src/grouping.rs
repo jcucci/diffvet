@@ -226,7 +226,8 @@ pub struct SliderCandidateScore {
     pub first_non_blank_content: String,
     /// Tree-sitter AST boundary alignment achieved by this placement.
     pub boundary_match: SliderBoundaryMatch,
-    /// Whether `first` was recognized as a closing-delimiter-only line (`-400`).
+    /// Whether `first` was penalized for starting on a closing delimiter
+    /// (`-400` for delimiter-only lines, `-250` for closing delimiters with trailing syntax).
     pub penalized_closing_start: bool,
     /// Whether `last` was recognized as an opening-delimiter-only line (`-150`).
     pub penalized_opening_end: bool,
@@ -755,6 +756,8 @@ struct AstBoundaryIndex {
     start_parents: HashMap<u32, Vec<usize>>,
     /// Parent node IDs of named children ending on `line`.
     end_parents: HashMap<u32, Vec<usize>>,
+    /// 1-based lines covered by comment AST nodes within the indexed window.
+    comment_lines: HashSet<u32>,
 }
 
 impl AstBoundaryIndex {
@@ -762,6 +765,7 @@ impl AstBoundaryIndex {
         let mut exact_spans = HashSet::new();
         let mut start_parents: HashMap<u32, Vec<usize>> = HashMap::new();
         let mut end_parents: HashMap<u32, Vec<usize>> = HashMap::new();
+        let mut comment_lines = HashSet::new();
 
         let mut stack = vec![root];
         while let Some(node) = stack.pop() {
@@ -770,7 +774,16 @@ impl AstBoundaryIndex {
                 continue;
             }
 
-            if node.is_named() && node.parent().is_some() && !is_comment_node(node) {
+            if is_comment_node(node) {
+                let lo = span.start_line.max(min_line);
+                let hi = span.end_line.min(max_line);
+                for ln in lo..=hi {
+                    comment_lines.insert(ln);
+                }
+                continue;
+            }
+
+            if node.is_named() && node.parent().is_some() {
                 exact_spans.insert((span.start_line, span.end_line));
                 if let Some(parent) = node.parent() {
                     let parent_id = parent.id();
@@ -797,6 +810,7 @@ impl AstBoundaryIndex {
             exact_spans,
             start_parents,
             end_parents,
+            comment_lines,
         }
     }
 
@@ -816,6 +830,12 @@ impl AstBoundaryIndex {
 
     fn has_node_ending_at(&self, line: u32) -> bool {
         self.end_parents.contains_key(&line)
+    }
+
+    fn is_comment_only_line(&self, line: u32) -> bool {
+        self.comment_lines.contains(&line)
+            && !self.start_parents.contains_key(&line)
+            && !self.end_parents.contains_key(&line)
     }
 }
 
@@ -1179,6 +1199,37 @@ fn evaluate_slider_run(
     }
 }
 
+fn score_ast_boundary(
+    boundaries: &AstBoundaryIndex,
+    first_line: u32,
+    last_line: u32,
+) -> (i32, SliderBoundaryMatch) {
+    if boundaries.exact_spans.contains(&(first_line, last_line)) {
+        (1_000, SliderBoundaryMatch::ExactSpan)
+    } else if boundaries.has_shared_parent(first_line, last_line) {
+        (800, SliderBoundaryMatch::SharedParent)
+    } else {
+        let starts_at_first = boundaries.has_node_starting_at(first_line);
+        let ends_at_last = boundaries.has_node_ending_at(last_line);
+        let mut score = 0i32;
+        if starts_at_first {
+            score += 200;
+        }
+        if ends_at_last {
+            score += 200;
+        }
+        let boundary_match = if starts_at_first || ends_at_last {
+            SliderBoundaryMatch::Partial {
+                starts_at_first,
+                ends_at_last,
+            }
+        } else {
+            SliderBoundaryMatch::None
+        };
+        (score, boundary_match)
+    }
+}
+
 fn score_slider_placement_detail(
     lines: &[GroupingDiffLine<'_>],
     start: usize,
@@ -1188,50 +1239,53 @@ fn score_slider_placement_detail(
     delta: isize,
 ) -> Option<SliderCandidateScore> {
     let slice = lines.get(start..end)?;
-    let first_nb = slice.iter().find(|l| !l.content.trim().is_empty())?;
+    let first_nb_idx = slice.iter().position(|l| !l.content.trim().is_empty())?;
+    let first_nb = &slice[first_nb_idx];
     let last_nb = slice.iter().rev().find(|l| !l.content.trim().is_empty())?;
 
-    let first_line = match kind {
-        GroupingLineKind::Added => first_nb.new_line_no?,
-        GroupingLineKind::Removed => first_nb.old_line_no?,
-        GroupingLineKind::Context => return None,
-    };
-    let last_line = match kind {
-        GroupingLineKind::Added => last_nb.new_line_no?,
-        GroupingLineKind::Removed => last_nb.old_line_no?,
-        GroupingLineKind::Context => return None,
+    let line_no_for = |line: &GroupingDiffLine<'_>| match kind {
+        GroupingLineKind::Added => line.new_line_no,
+        GroupingLineKind::Removed => line.old_line_no,
+        GroupingLineKind::Context => None,
     };
 
-    let mut score = 0i32;
-    let boundary_match = if boundaries.exact_spans.contains(&(first_line, last_line)) {
-        score += 1_000;
-        SliderBoundaryMatch::ExactSpan
-    } else if boundaries.has_shared_parent(first_line, last_line) {
-        score += 800;
-        SliderBoundaryMatch::SharedParent
-    } else {
-        let starts_at_first = boundaries.has_node_starting_at(first_line);
-        let ends_at_last = boundaries.has_node_ending_at(last_line);
-        if starts_at_first {
-            score += 200;
-        }
-        if ends_at_last {
-            score += 200;
-        }
-        if starts_at_first || ends_at_last {
-            SliderBoundaryMatch::Partial {
-                starts_at_first,
-                ends_at_last,
+    let first_line = line_no_for(first_nb)?;
+    let last_line = line_no_for(last_nb)?;
+
+    let (mut score, mut boundary_match) = score_ast_boundary(boundaries, first_line, last_line);
+
+    // When a newly inserted/deleted item begins with contiguous leading doc/line comments
+    // (e.g. `/// ...` directly above an item, with no intervening blank line), recognize the
+    // attached AST construct immediately following those comments while keeping a slight
+    // preference (-50) for direct non-comment exact spans when both are valid.
+    if boundaries.is_comment_only_line(first_line) {
+        let first_code_line = slice[first_nb_idx..]
+            .iter()
+            .take_while(|l| !l.content.trim().is_empty())
+            .filter_map(line_no_for)
+            .find(|&ln| !boundaries.is_comment_only_line(ln));
+        if let Some(first_code_line) = first_code_line {
+            if first_code_line <= last_line {
+                let (code_score, code_match) =
+                    score_ast_boundary(boundaries, first_code_line, last_line);
+                let adjusted = code_score - 50;
+                if adjusted > score {
+                    score = adjusted;
+                    boundary_match = code_match;
+                }
             }
-        } else {
-            SliderBoundaryMatch::None
         }
-    };
-
-    let penalized_closing_start = is_closing_delimiter_only(first_nb.content);
-    if penalized_closing_start {
-        score -= 400;
     }
+
+    let penalized_closing_start = if is_closing_delimiter_only(first_nb.content) {
+        score -= 400;
+        true
+    } else if starts_with_closing_delimiter(first_nb.content) {
+        score -= 250;
+        true
+    } else {
+        false
+    };
     let penalized_opening_end = is_opening_delimiter_only(last_nb.content);
     if penalized_opening_end {
         score -= 150;
@@ -2273,30 +2327,12 @@ fn match_orphan_hunk(
             .flatten();
     }
 
-    let first_kind = remaining_changed[0].kind;
-    if !remaining_changed.iter().all(|l| l.kind == first_kind) {
-        return None;
-    }
-
-    let balance = unmatched_delimiter_balance(&remaining_changed)?;
-    if balance >= 0 {
-        return None;
-    }
-
-    let is_added = first_kind == GroupingLineKind::Added;
+    let (is_added, delimiter_line) = resolve_orphan_delimiter_side(&remaining_changed)?;
     let (root, source, line_to_hunk) = if is_added {
         (after_root, after_source, added_line_to_hunk)
     } else {
         (before_root, before_source, removed_line_to_hunk)
     };
-
-    let delimiter_line = remaining_changed.iter().rev().find_map(|l| {
-        if is_added {
-            l.new_line_no
-        } else {
-            l.old_line_no
-        }
-    })?;
 
     let (primary_idx, kind, span) =
         find_enclosing_parent_hunk(root, source, delimiter_line, hunk_idx, line_to_hunk)?;
@@ -2312,6 +2348,64 @@ fn match_orphan_hunk(
         enclosing_line_span: span,
         reason,
     })
+}
+
+/// Resolves whether a set of remaining non-blank changed lines forms a pure closing-delimiter
+/// orphan (either uniform `Added`/`Removed` closing delimiters, or delimiter-only replacement
+/// wrapping/unwrapping such as `- })` / `+ }))` whose net delimiter balance strictly closes).
+fn resolve_orphan_delimiter_side(
+    remaining_changed: &[&GroupingDiffLine<'_>],
+) -> Option<(bool, u32)> {
+    let first_kind = remaining_changed.first()?.kind;
+    if remaining_changed.iter().all(|l| l.kind == first_kind) {
+        let balance = unmatched_delimiter_balance(remaining_changed)?;
+        if balance >= 0 {
+            return None;
+        }
+        let is_added = first_kind == GroupingLineKind::Added;
+        let delimiter_line = remaining_changed.iter().rev().find_map(|l| {
+            if is_added {
+                l.new_line_no
+            } else {
+                l.old_line_no
+            }
+        })?;
+        return Some((is_added, delimiter_line));
+    }
+
+    let mut added_bal = 0i32;
+    let mut removed_bal = 0i32;
+    let mut last_added_line = None;
+    let mut last_removed_line = None;
+
+    for line in remaining_changed {
+        let bal = line_delimiter_only_balance(line.content)?;
+        match line.kind {
+            GroupingLineKind::Added => {
+                added_bal = added_bal.saturating_add(bal);
+                if let Some(n) = line.new_line_no {
+                    last_added_line = Some(n);
+                }
+            }
+            GroupingLineKind::Removed => {
+                removed_bal = removed_bal.saturating_add(bal);
+                if let Some(o) = line.old_line_no {
+                    last_removed_line = Some(o);
+                }
+            }
+            GroupingLineKind::Context => {}
+        }
+    }
+
+    match added_bal.cmp(&removed_bal) {
+        std::cmp::Ordering::Less if added_bal < 0 && removed_bal <= 0 => {
+            Some((true, last_added_line?))
+        }
+        std::cmp::Ordering::Greater if removed_bal < 0 && added_bal <= 0 => {
+            Some((false, last_removed_line?))
+        }
+        std::cmp::Ordering::Less | std::cmp::Ordering::Greater | std::cmp::Ordering::Equal => None,
+    }
 }
 
 fn flatten_hunk_group_links(raw_links: &HashMap<usize, OrphanMatch>) -> Vec<HunkGroup> {
@@ -2519,6 +2613,13 @@ fn line_delimiter_only_balance(content: &str) -> Option<i32> {
 
 fn is_closing_delimiter_only(content: &str) -> bool {
     line_delimiter_only_balance(content).is_some_and(|bal| bal < 0)
+}
+
+fn starts_with_closing_delimiter(content: &str) -> bool {
+    matches!(
+        content.trim_start().bytes().next(),
+        Some(b'}' | b')' | b']')
+    )
 }
 
 fn is_opening_delimiter_only(content: &str) -> bool {
@@ -2999,6 +3100,320 @@ mod tests {
         assert_eq!(
             traces[0].runs[1].decision,
             super::SliderDecision::SkippedAdjacentOppositeKind
+        );
+    }
+
+    #[cfg(feature = "lang-rust")]
+    #[test]
+    fn slider_refinement_shifts_closing_paren_with_return_type_suffix() {
+        let before = "\
+impl Builder {
+    pub fn build(
+        alpha: usize,
+        beta: usize,
+    ) -> Self {
+        Self { alpha, beta }
+    }
+}
+";
+        let after = "\
+impl Builder {
+    pub fn build(
+        alpha: usize,
+        beta: usize,
+    ) -> Self {
+        Self::build_with(alpha, beta, false)
+    }
+
+    fn build_with(
+        alpha: usize,
+        beta: usize,
+        strict: bool,
+    ) -> Self {
+        Self { alpha, beta }
+    }
+}
+";
+
+        let reg = LanguageRegistry::shared_defaults().unwrap();
+        let before_parsed = reg
+            .parse_for_path(Path::new("builder.rs"), before)
+            .unwrap()
+            .unwrap();
+        let after_parsed = reg
+            .parse_for_path(Path::new("builder.rs"), after)
+            .unwrap()
+            .unwrap();
+
+        let hunk_lines = vec![
+            ctx(3, 3, "        alpha: usize,"),
+            ctx(4, 4, "        beta: usize,"),
+            add(5, "    ) -> Self {"),
+            add(6, "        Self::build_with(alpha, beta, false)"),
+            add(7, "    }"),
+            add(8, ""),
+            add(9, "    fn build_with("),
+            add(10, "        alpha: usize,"),
+            add(11, "        beta: usize,"),
+            add(12, "        strict: bool,"),
+            ctx(5, 13, "    ) -> Self {"),
+            ctx(6, 14, "        Self { alpha, beta }"),
+        ];
+        let hunk = GroupingHunkInput {
+            old_lines: Some((3, 6)),
+            new_lines: Some((3, 14)),
+            lines: &hunk_lines,
+        };
+
+        let result = before_parsed.analyze_hunk_grouping_against(
+            &after_parsed,
+            &[hunk],
+            HunkGroupingOptions::default(),
+        );
+        assert_eq!(result.hunks[0].slider_shifts.len(), 1);
+        assert_eq!(result.hunks[0].slider_shifts[0].delta, 1);
+
+        let refined = apply_slider_shifts_to_lines(&hunk_lines, &result.hunks[0].slider_shifts);
+        let first_added = refined
+            .iter()
+            .find(|l| l.kind == GroupingLineKind::Added)
+            .unwrap();
+        assert_eq!(
+            first_added.content,
+            "        Self::build_with(alpha, beta, false)"
+        );
+        assert_eq!(first_added.new_line_no, Some(6));
+    }
+
+    #[cfg(feature = "lang-rust")]
+    #[test]
+    fn slider_refinement_recognizes_leading_doc_comments_above_ast_node() {
+        let before = "fn a() {\n    first();\n}\n";
+        let after = "fn a() {\n    first();\n}\n\n/// Helper doc.\nfn b() {\n    second();\n}\n";
+
+        let reg = LanguageRegistry::shared_defaults().unwrap();
+        let before_parsed = reg
+            .parse_for_path(Path::new("lib.rs"), before)
+            .unwrap()
+            .unwrap();
+        let after_parsed = reg
+            .parse_for_path(Path::new("lib.rs"), after)
+            .unwrap()
+            .unwrap();
+
+        let hunk_lines = vec![
+            ctx(1, 1, "fn a() {"),
+            ctx(2, 2, "    first();"),
+            add(3, "}"),
+            add(4, ""),
+            add(5, "/// Helper doc."),
+            add(6, "fn b() {"),
+            add(7, "    second();"),
+            ctx(3, 8, "}"),
+        ];
+        let hunk = GroupingHunkInput {
+            old_lines: Some((1, 3)),
+            new_lines: Some((1, 8)),
+            lines: &hunk_lines,
+        };
+
+        let traces = before_parsed.trace_hunk_sliders_against(&after_parsed, &[hunk]);
+        let run = &traces[0].runs[0];
+        assert_eq!(run.decision, super::SliderDecision::Shifted { delta: 1 });
+        let shifted_cand = run.candidates.iter().find(|c| c.delta == 1).unwrap();
+        assert_eq!(
+            shifted_cand.boundary_match,
+            super::SliderBoundaryMatch::ExactSpan
+        );
+        assert!(shifted_cand.total_score >= 950);
+    }
+
+    #[cfg(feature = "lang-rust")]
+    #[test]
+    fn delimiter_only_replacement_wrap_groups_with_enclosing_hunk() {
+        let before_wrap = "\
+fn demo() {
+    check(
+        Item {
+            a: 1,
+            b: 2,
+            c: 3,
+            d: 4,
+            e: 5,
+            f: 6,
+            g: 7,
+        }
+    );
+}
+";
+        let after_wrap = "\
+fn demo() {
+    check(
+        Some(Item {
+            a: 1,
+            b: 2,
+            c: 3,
+            d: 4,
+            e: 5,
+            f: 6,
+            g: 7,
+        })
+    );
+}
+";
+        let reg = LanguageRegistry::shared_defaults().unwrap();
+        let before_parsed = reg
+            .parse_for_path(Path::new("wrap.rs"), before_wrap)
+            .unwrap()
+            .unwrap();
+        let after_parsed = reg
+            .parse_for_path(Path::new("wrap.rs"), after_wrap)
+            .unwrap()
+            .unwrap();
+
+        let h0_lines = vec![
+            ctx(2, 2, "    check("),
+            rem(3, "        Item {"),
+            add(3, "        Some(Item {"),
+            ctx(4, 4, "            a: 1,"),
+        ];
+        let h1_lines = vec![
+            ctx(10, 10, "            g: 7,"),
+            rem(11, "        }"),
+            add(11, "        })"),
+            ctx(12, 12, "    );"),
+        ];
+        let hunks = vec![
+            GroupingHunkInput {
+                old_lines: Some((2, 4)),
+                new_lines: Some((2, 4)),
+                lines: &h0_lines,
+            },
+            GroupingHunkInput {
+                old_lines: Some((10, 12)),
+                new_lines: Some((10, 12)),
+                lines: &h1_lines,
+            },
+        ];
+
+        let grouped = before_parsed.analyze_hunk_grouping_against(
+            &after_parsed,
+            &hunks,
+            HunkGroupingOptions::default(),
+        );
+        assert_eq!(grouped.groups.len(), 1);
+        assert_eq!(grouped.groups[0].primary_hunk_index, 0);
+        assert_eq!(grouped.groups[0].member_hunk_indices, vec![1]);
+        assert_eq!(grouped.groups[0].reason, HunkGroupReason::OrphanDelimiter);
+    }
+
+    #[cfg(feature = "lang-rust")]
+    #[test]
+    fn delimiter_semicolon_replacement_does_not_group_as_orphan() {
+        let reg = LanguageRegistry::shared_defaults().unwrap();
+        let before_semi = "fn f() -> i32 {\n    let x = {\n        1\n    };\n    x\n}\n";
+        let after_semi = "fn f() -> i32 {\n    let x = {\n        2\n    }\n}\n";
+        let b_semi = reg
+            .parse_for_path(Path::new("semi.rs"), before_semi)
+            .unwrap()
+            .unwrap();
+        let a_semi = reg
+            .parse_for_path(Path::new("semi.rs"), after_semi)
+            .unwrap()
+            .unwrap();
+        let s0 = vec![rem(3, "        1"), add(3, "        2")];
+        let s1 = vec![rem(4, "    };"), add(4, "    }")];
+        let semi_res = b_semi.analyze_hunk_grouping_against(
+            &a_semi,
+            &[
+                GroupingHunkInput {
+                    old_lines: Some((3, 3)),
+                    new_lines: Some((3, 3)),
+                    lines: &s0,
+                },
+                GroupingHunkInput {
+                    old_lines: Some((4, 4)),
+                    new_lines: Some((4, 4)),
+                    lines: &s1,
+                },
+            ],
+            HunkGroupingOptions::default(),
+        );
+        assert_eq!(semi_res.groups.len(), 0);
+    }
+
+    #[cfg(feature = "lang-rust")]
+    #[test]
+    fn opening_delimiter_replacement_does_not_group_as_closing_orphan() {
+        let reg = LanguageRegistry::shared_defaults().unwrap();
+        let before = "fn f() {\n    let x = 1;\n    {\n        {\n            work();\n        }\n    }\n}\n";
+        let after = "fn f() {\n    let x = 2;\n    {\n        work();\n    }\n}\n";
+        let b_parsed = reg
+            .parse_for_path(Path::new("open.rs"), before)
+            .unwrap()
+            .unwrap();
+        let a_parsed = reg
+            .parse_for_path(Path::new("open.rs"), after)
+            .unwrap()
+            .unwrap();
+        let h0 = vec![rem(2, "    let x = 1;"), add(2, "    let x = 2;")];
+        let h1 = vec![rem(3, "    {"), rem(4, "        {"), add(3, "    {")];
+        let res = b_parsed.analyze_hunk_grouping_against(
+            &a_parsed,
+            &[
+                GroupingHunkInput {
+                    old_lines: Some((2, 2)),
+                    new_lines: Some((2, 2)),
+                    lines: &h0,
+                },
+                GroupingHunkInput {
+                    old_lines: Some((3, 4)),
+                    new_lines: Some((3, 3)),
+                    lines: &h1,
+                },
+            ],
+            HunkGroupingOptions::default(),
+        );
+        assert_eq!(res.groups.len(), 0);
+    }
+
+    #[cfg(feature = "lang-rust")]
+    #[test]
+    fn detached_comment_before_blank_line_does_not_inherit_following_exact_span() {
+        let before = "fn a() {\n    first();\n}\n// end\n";
+        let after = "fn a() {\n    first();\n}\n// end\n\nfn b() {\n    second();\n}\n// end\n";
+        let reg = LanguageRegistry::shared_defaults().unwrap();
+        let b_parsed = reg
+            .parse_for_path(Path::new("detached.rs"), before)
+            .unwrap()
+            .unwrap();
+        let a_parsed = reg
+            .parse_for_path(Path::new("detached.rs"), after)
+            .unwrap()
+            .unwrap();
+        let hunk_lines = vec![
+            ctx(3, 3, "}"),
+            add(4, "// end"),
+            add(5, ""),
+            add(6, "fn b() {"),
+            add(7, "    second();"),
+            add(8, "}"),
+            ctx(4, 9, "// end"),
+        ];
+        let hunk = GroupingHunkInput {
+            old_lines: Some((3, 4)),
+            new_lines: Some((3, 9)),
+            lines: &hunk_lines,
+        };
+        let traces = b_parsed.trace_hunk_sliders_against(&a_parsed, &[hunk]);
+        let baseline = traces[0].runs[0]
+            .candidates
+            .iter()
+            .find(|c| c.delta == 0)
+            .unwrap();
+        assert_ne!(
+            baseline.boundary_match,
+            super::SliderBoundaryMatch::ExactSpan
         );
     }
 }

@@ -1,0 +1,4 @@
+description = "Wrapping a multi-line struct literal in Some(...) groups the distant `- })` / `+ }))` hunk with its enclosing primary hunk"
+status = "fixed"
+category = "orphan_delimiter_replacement"
+file_name = "parse.rs"
