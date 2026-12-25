@@ -16,7 +16,8 @@ use crate::diff::{
 };
 use crate::embedded::{EmbeddedSection, EmbeddedTree, SYNTHETIC_RAZOR_CLASS_NAME};
 use crate::grouping::{
-    FileHunkGrouping, GroupingHunkInput, HunkGroupingOptions, analyze_file_hunk_grouping,
+    FileHunkGrouping, GroupingHunkInput, HunkGroupingOptions, HunkSliderTrace,
+    analyze_file_hunk_grouping, trace_file_hunk_sliders,
 };
 use crate::highlight::{
     HighlightSpan, LineHighlightSpan, extract_highlight_line_ranges, extract_highlight_spans,
@@ -712,6 +713,23 @@ impl<'a> ParsedFile<'a> {
             after.tree.root_node(),
             hunks,
             options,
+        )
+    }
+
+    /// Runs read-only AST slider diagnostic tracing comparing this parsed file (`before`)
+    /// against `after`, reporting why each changed-line run shifted, stayed at baseline, or was skipped.
+    #[must_use]
+    pub fn trace_hunk_sliders_against(
+        &self,
+        after: &ParsedFile<'_>,
+        hunks: &[GroupingHunkInput<'_>],
+    ) -> Vec<HunkSliderTrace> {
+        trace_file_hunk_sliders(
+            self.source,
+            self.tree.root_node(),
+            after.source,
+            after.tree.root_node(),
+            hunks,
         )
     }
 

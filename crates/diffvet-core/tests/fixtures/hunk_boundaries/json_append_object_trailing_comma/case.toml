@@ -1,0 +1,4 @@
+description = "Appending an object to a JSON array emits a pure insertion starting with `    },` right above `    }` that exact-byte sliding cannot move"
+status = "known_bad"
+category = "line_mismatch"
+file_name = "items.json"

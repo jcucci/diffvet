@@ -1,0 +1,5 @@
+description = "Inserting a sibling Rust method where raw git diff starts on the previous closing brace"
+status = "fixed"
+category = "slider_closing_brace"
+file_name = "service.rs"
+expected_first_changed_contains = "pub fn credit("

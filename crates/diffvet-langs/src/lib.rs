@@ -40,8 +40,9 @@ pub use embedded::{
 pub use error::{LangError, Result};
 pub use grouping::{
     FileHunkGrouping, GroupingDiffLine, GroupingHunkInput, GroupingLineKind, HunkGroup,
-    HunkGroupReason, HunkGrouping, HunkGroupingOptions, ReindentedBlock, ReindentedLinePair,
-    SliderShift, apply_slider_shifts_to_lines,
+    HunkGroupReason, HunkGrouping, HunkGroupingOptions, HunkSliderTrace, ReindentedBlock,
+    ReindentedLinePair, SlideBlocker, SliderBoundaryMatch, SliderCandidateScore, SliderDecision,
+    SliderRunTrace, SliderShift, apply_slider_shifts_to_lines,
 };
 pub use highlight::{HighlightSpan, LineHighlightSpan};
 pub use moved::{
