@@ -262,10 +262,10 @@ fn build_structural_diff_title(
 
     let status_tag = match file.status {
         FileStatus::Added => "A",
-        FileStatus::Modified => "M",
         FileStatus::Deleted => "D",
         FileStatus::Renamed => "R",
         FileStatus::Binary => "BIN",
+        FileStatus::Modified | _ => "M",
     };
 
     let path_display = match &file.old_path {
@@ -756,7 +756,6 @@ fn append_split_side_gutter(
     let div_style = theme.gutter_divider_style(is_cursor);
 
     let text = match mode {
-        LineNumberMode::Off => return,
         LineNumberMode::Absolute => format_opt_line_no(line_no, num_width),
         LineNumberMode::Relative => {
             if show_relative_on_cell {
@@ -776,6 +775,7 @@ fn append_split_side_gutter(
                 " ".repeat(num_width)
             }
         }
+        LineNumberMode::Off | _ => return,
     };
     spans.push(Span::styled(text, num_style));
     spans.push(Span::styled("│", div_style));

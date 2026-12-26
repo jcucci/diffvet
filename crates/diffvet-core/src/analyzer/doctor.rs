@@ -29,6 +29,7 @@ use super::runner::{
 use super::session::{IpcConnection, connect_existing_session, resolve_session_endpoint};
 
 /// Health check outcome for a single configured `[[analyzers]]` entry.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DoctorCheckStatus {

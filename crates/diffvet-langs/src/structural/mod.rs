@@ -55,6 +55,7 @@ impl Default for StructuralDiffOptions {
 }
 
 /// Structured reason explaining why structural tree-diffing fell back to standard line diffing.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum StructuralFallbackReason {
     /// One or both file versions exceeded [`StructuralDiffOptions::max_file_bytes`].

@@ -36,6 +36,7 @@ const MIN_LINE_SIMILARITY: u32 = 350;
 const MAX_DELIM_REPAIR_PASSES: usize = 4;
 
 /// Kind of intra-line visual decoration applied to a UTF-8 byte range of a diff line.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum IntralineSpanKind {
     /// Novel added or removed token/delimiter emphasized over the row background.
@@ -662,7 +663,7 @@ fn tokenize_line_body<'a>(
             | HighlightKind::Type
             | HighlightKind::Number => !seg.chars().any(is_delim_or_ws),
             HighlightKind::String => !seg.chars().any(char::is_whitespace),
-            HighlightKind::Comment | HighlightKind::Operator => false,
+            HighlightKind::Comment | HighlightKind::Operator | _ => false,
         };
 
         if keep_atomic {

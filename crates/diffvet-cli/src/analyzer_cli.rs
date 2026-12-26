@@ -357,7 +357,8 @@ fn write_doctor_check_human(out: &mut String, check: &AnalyzerDoctorCheck) {
         | DoctorCheckStatus::Timeout
         | DoctorCheckStatus::NonZeroExit
         | DoctorCheckStatus::MalformedOutput
-        | DoctorCheckStatus::SpawnFailed => "[FAIL]",
+        | DoctorCheckStatus::SpawnFailed
+        | _ => "[FAIL]",
     };
 
     let _ = writeln!(out, "  {badge:<11} {}", check.name);

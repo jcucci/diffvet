@@ -54,6 +54,7 @@ pub struct EditorCommand {
 }
 
 /// Structured error returned when `$VISUAL` / `$EDITOR` handoff fails.
+#[non_exhaustive]
 #[derive(Debug)]
 pub enum EditorHandoffError {
     /// Editor command string was empty or had malformed quoting.

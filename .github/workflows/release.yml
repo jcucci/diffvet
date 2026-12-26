@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Simulated SemVer tag for dry-run (e.g. v0.1.0 or v0.1.0-alpha.1). Defaults to v<workspace-version>."
+        description: "Simulated SemVer tag for dry-run (e.g. v1.0.0 or v1.0.0-rc.1). Defaults to v<workspace-version>."
         type: string
         required: false
 

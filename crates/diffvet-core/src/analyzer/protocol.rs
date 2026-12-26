@@ -45,6 +45,7 @@ pub const fn is_supported_protocol_version(version: u32) -> bool {
 }
 
 /// Lightweight Protocol `v2` session control message sent over local IPC.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SessionControlRequest {
@@ -115,6 +116,7 @@ pub struct AnalyzeHunkRequest {
 }
 
 /// One NDJSON record streamed from a sidecar on `stdout`.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum SidecarMessage {

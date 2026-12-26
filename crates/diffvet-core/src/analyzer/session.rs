@@ -38,6 +38,7 @@ const INITIAL_CONNECT_POLL: Duration = Duration::from_millis(10);
 const MAX_CONNECT_POLL: Duration = Duration::from_millis(50);
 
 /// Local IPC transport mechanism used by Protocol `v2` warm analyzer sessions.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SessionTransport {

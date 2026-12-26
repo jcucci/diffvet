@@ -75,7 +75,7 @@ impl FileMechanicalState {
                 return Some(MechanicalReason::CommentOnly);
             }
             Some(HunkAstKind::ImportOnly) => return Some(MechanicalReason::ImportOnly),
-            Some(HunkAstKind::CommentOnly | HunkAstKind::SemanticChange) | None => {}
+            Some(_) | None => {}
         }
 
         if self.collapse_moved_code && is_pure_moved_hunk {

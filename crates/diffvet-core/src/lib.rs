@@ -81,16 +81,10 @@ pub const CRATE_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[cfg(test)]
 mod tests {
-    use super::{CRATE_VERSION, Error};
+    use super::CRATE_VERSION;
 
     #[test]
     fn exposes_non_empty_crate_version() {
         assert_ne!(CRATE_VERSION, "");
-    }
-
-    #[test]
-    fn formats_not_implemented_error() {
-        let err = Error::NotImplemented("rule engine");
-        assert_eq!(err.to_string(), "rule engine is not yet implemented");
     }
 }

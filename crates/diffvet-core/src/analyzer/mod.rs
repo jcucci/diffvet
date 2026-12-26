@@ -65,6 +65,7 @@ impl fmt::Display for AnalyzerDiagnosticLevel {
 }
 
 /// Machine-readable reason code describing a deep analyzer warning or operational notice.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AnalyzerDiagnosticKind {

@@ -174,6 +174,7 @@ pub enum FocusPane {
 }
 
 /// Modal overlay currently displayed on top of the main review layout.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActiveOverlay {
     /// No modal overlay is active.
@@ -221,6 +222,7 @@ pub enum SmellTriageState {
 }
 
 /// Visual entry in the risk-grouped sidebar list.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SidebarRow {
     /// Section header for a [`ReviewLane`] (`Flagged`, `Core Logic`, or `Mechanical`).
@@ -256,6 +258,7 @@ pub struct SplitCell {
 ///
 /// Structured explicitly so future issues (#17 syntax highlighting & gutter, #18 Vim navigation
 /// & search) can attach styled spans or markers per row cleanly.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DiffRow {
     /// Unified diff hunk header (`@@ -a,b +c,d @@ section`) with lane, progress, and fold state.
@@ -1445,9 +1448,9 @@ impl AppState {
 
     fn is_side_by_side_for_metrics(&self, max_old: u32, max_new: u32, total_rows: usize) -> bool {
         let wants_split = match self.diff_layout {
-            DiffLayout::Unified => false,
             DiffLayout::SideBySide => true,
             DiffLayout::Auto => self.layout_body_width >= self.config.ui.side_by_side_min_width,
+            DiffLayout::Unified | _ => false,
         };
         if !wants_split {
             return false;
@@ -1467,7 +1470,6 @@ impl AppState {
     /// [`KeyAction::ToggleDiffLayout`]), preserving the current cursor position.
     pub fn toggle_diff_layout(&mut self) {
         let next = match self.diff_layout {
-            DiffLayout::Unified => DiffLayout::SideBySide,
             DiffLayout::SideBySide => DiffLayout::Unified,
             DiffLayout::Auto => {
                 if self.is_side_by_side_effective() {
@@ -1476,6 +1478,7 @@ impl AppState {
                     DiffLayout::SideBySide
                 }
             }
+            DiffLayout::Unified | _ => DiffLayout::SideBySide,
         };
         self.diff_layout = next;
         let effective_split = self.is_side_by_side_effective();
@@ -1483,12 +1486,12 @@ impl AppState {
             self.rebuild_current_diff_view_preserving_cursor();
         }
         self.status_message = Some(match next {
-            DiffLayout::Unified => "Diff layout: unified".to_owned(),
             DiffLayout::SideBySide if effective_split => "Diff layout: side-by-side".to_owned(),
             DiffLayout::SideBySide => {
                 "Diff layout: side-by-side (pane too narrow — showing unified)".to_owned()
             }
             DiffLayout::Auto => "Diff layout: auto".to_owned(),
+            DiffLayout::Unified | _ => "Diff layout: unified".to_owned(),
         });
     }
 
@@ -2211,7 +2214,7 @@ impl AppState {
                         file.hunks.len()
                     )]
                 }),
-            CommentAnchor::Overall => vec![format!(
+            CommentAnchor::Overall | _ => vec![format!(
                 "{} ({} files, +{} -{}, {} hunks)",
                 self.diff.source_label,
                 self.report.budget.total_files,
@@ -3744,7 +3747,6 @@ impl AppState {
 
     fn resolve_hunk_id_for_anchor(&self, anchor: &CommentAnchor) -> Option<HunkId> {
         match anchor {
-            CommentAnchor::Overall | CommentAnchor::File { .. } => None,
             CommentAnchor::Hunk {
                 path,
                 line_start,
@@ -3759,6 +3761,7 @@ impl AppState {
             CommentAnchor::LineRange {
                 path, line_start, ..
             } => self.find_hunk_id_for_line(path, *line_start),
+            CommentAnchor::Overall | CommentAnchor::File { .. } | _ => None,
         }
     }
 
@@ -4401,7 +4404,8 @@ const fn action_allows_repeat(action: KeyAction) -> bool {
         | KeyAction::ExpandContext
         | KeyAction::GateVerdict
         | KeyAction::Help
-        | KeyAction::Quit => false,
+        | KeyAction::Quit
+        | _ => false,
     }
 }
 
@@ -5208,7 +5212,8 @@ fn partition_file_comments_by_hunk_lines(
             CommentAnchor::Overall
             | CommentAnchor::File { .. }
             | CommentAnchor::Hunk { .. }
-            | CommentAnchor::LineRange { .. } => {}
+            | CommentAnchor::LineRange { .. }
+            | _ => {}
         }
     }
 
@@ -5323,7 +5328,7 @@ const fn empty_file_notice(status: FileStatus) -> &'static str {
         FileStatus::Renamed => "File renamed without content changes.",
         FileStatus::Added => "New empty file added (0 changed lines).",
         FileStatus::Deleted => "Empty file deleted (0 changed lines).",
-        FileStatus::Modified => "Metadata or mode-only change (0 text hunks).",
+        FileStatus::Modified | _ => "Metadata or mode-only change (0 text hunks).",
     }
 }
 

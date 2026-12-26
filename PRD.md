@@ -1,6 +1,6 @@
 # diffvet — Product Requirements Document (PRD)
 
-**Status:** Draft v0.1  
+**Status:** Implemented (`v1.0.0` released; Phase 3 items remain future roadmap)  
 **Author:** Joe Cucci  
 **License:** MIT  
 **Repository:** `https://github.com/jcucci/diffvet`

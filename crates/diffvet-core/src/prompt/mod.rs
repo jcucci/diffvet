@@ -88,6 +88,7 @@ impl DiffScopeSummary {
 }
 
 /// Target coordinate anchoring a reviewer-authored comment inside a diff.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum CommentAnchor {

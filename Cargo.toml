@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT"
@@ -20,9 +20,9 @@ keywords = ["git", "diff", "code-review", "tui", "linter"]
 categories = ["command-line-utilities", "development-tools"]
 
 [workspace.dependencies]
-diffvet-core = { path = "crates/diffvet-core", version = "0.1.0" }
-diffvet-langs = { path = "crates/diffvet-langs", version = "0.1.0" }
-diffvet-tui = { path = "crates/diffvet-tui", version = "0.1.0" }
+diffvet-core = { path = "crates/diffvet-core", version = "1.0.0" }
+diffvet-langs = { path = "crates/diffvet-langs", version = "1.0.0" }
+diffvet-tui = { path = "crates/diffvet-tui", version = "1.0.0" }
 
 clap = { version = "4.5", features = ["derive"] }
 crossterm = "0.28"

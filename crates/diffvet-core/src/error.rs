@@ -5,12 +5,9 @@ use std::path::PathBuf;
 use crate::config::ConfigError;
 
 /// Structured error type for `diffvet-core` operations.
+#[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
-    /// Placeholder error returned by scaffolded components not yet implemented.
-    #[error("{0} is not yet implemented")]
-    NotImplemented(&'static str),
-
     /// Filesystem or stream I/O failure.
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),

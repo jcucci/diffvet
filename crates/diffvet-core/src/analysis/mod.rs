@@ -58,6 +58,7 @@ impl fmt::Display for ReviewLane {
 }
 
 /// Reason a hunk or file was classified as low-signal mechanical churn.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MechanicalReason {
@@ -101,6 +102,7 @@ impl fmt::Display for MechanicalReason {
 }
 
 /// Reason a hunk or file was promoted into the [`ReviewLane::Flagged`] lane.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FlagReason {

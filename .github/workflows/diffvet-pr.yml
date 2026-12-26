@@ -65,7 +65,7 @@ on:
         required: false
         default: "."
       version:
-        description: "`diffvet` release version to install (`latest` or a SemVer tag like `v0.2.0`)."
+        description: "`diffvet` release version to install (`latest` or a SemVer tag like `v1.0.0`)."
         type: string
         required: false
         default: "latest"

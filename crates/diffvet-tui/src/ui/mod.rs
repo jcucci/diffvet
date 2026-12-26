@@ -30,10 +30,10 @@ use crate::state::{ActiveOverlay, AppState, FocusPane, SIDEBAR_MIN_DIFF_WIDTH, s
 #[must_use]
 pub(crate) const fn border_type(style: BorderStyle) -> BorderType {
     match style {
-        BorderStyle::Rounded => BorderType::Rounded,
         BorderStyle::Plain => BorderType::Plain,
         BorderStyle::Double => BorderType::Double,
         BorderStyle::Thick => BorderType::Thick,
+        BorderStyle::Rounded | _ => BorderType::Rounded,
     }
 }
 

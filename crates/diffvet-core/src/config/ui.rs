@@ -18,6 +18,7 @@ pub const DEFAULT_SIDE_BY_SIDE_MIN_WIDTH: u16 = 120;
 pub const MIN_SIDE_BY_SIDE_MIN_WIDTH: u16 = 60;
 
 /// Diff pane display layout mode in `diffvet review`.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum DiffLayout {
@@ -73,6 +74,7 @@ impl fmt::Display for DiffLayout {
 }
 
 /// Comment composer editing mode in `diffvet review`.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum EditorMode {
@@ -122,6 +124,7 @@ impl fmt::Display for EditorMode {
 }
 
 /// Line-number gutter display mode in `diffvet review`.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum LineNumberMode {
@@ -190,6 +193,7 @@ impl fmt::Display for LineNumberMode {
 }
 
 /// Pane border corner style in `diffvet review`.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum BorderStyle {

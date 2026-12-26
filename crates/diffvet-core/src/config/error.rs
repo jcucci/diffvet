@@ -38,6 +38,7 @@ pub enum KeyConflictKind {
 }
 
 /// Errors produced when discovering, parsing, validating, or scaffolding configuration.
+#[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     /// Failed to read a configuration file from disk.

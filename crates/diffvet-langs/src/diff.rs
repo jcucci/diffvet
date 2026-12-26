@@ -73,6 +73,7 @@ pub struct DiffEquivalenceOptions {
 }
 
 /// Semantic AST classification of a diff hunk comparing before and after Tree-sitter parse trees.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HunkAstKind {
     /// Zero semantic AST difference (whitespace, indentation, line wrapping, trailing commas,

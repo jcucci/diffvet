@@ -93,12 +93,12 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &AppState) {
 
 fn mode_badge_style(composer: &CommentComposer, theme: &ResolvedTheme) -> Style {
     let color = match composer.editor_mode() {
-        EditorMode::Standard => theme.color(ThemeToken::Accent),
         EditorMode::Vim => match composer.mode() {
             ComposerMode::Normal => theme.color(ThemeToken::Accent),
             ComposerMode::Insert => theme.color(ThemeToken::Approved),
             ComposerMode::Visual => theme.color(ThemeToken::SmellWarn),
         },
+        EditorMode::Standard | _ => theme.color(ThemeToken::Accent),
     };
     Style::default().fg(color).add_modifier(Modifier::BOLD)
 }
@@ -110,14 +110,14 @@ fn border_bottom_hint(composer: &CommentComposer, popup_width: usize) -> String 
     }
     let full = match composer.editor_mode() {
         EditorMode::Vim => " Ctrl+S/:wq Save · q/Esc×2 Cancel · Ctrl+E $EDITOR ",
-        EditorMode::Standard => " Enter/Ctrl+S Save · Esc Cancel · Ctrl+E $EDITOR ",
+        EditorMode::Standard | _ => " Enter/Ctrl+S Save · Esc Cancel · Ctrl+E $EDITOR ",
     };
     if display_width(full) <= budget {
         return full.to_owned();
     }
     let compact = match composer.editor_mode() {
         EditorMode::Vim => " Ctrl+S Save · q/Esc×2 Cancel ",
-        EditorMode::Standard => " Enter Save · Esc Cancel ",
+        EditorMode::Standard | _ => " Enter Save · Esc Cancel ",
     };
     if display_width(compact) <= budget {
         compact.to_owned()
@@ -245,11 +245,6 @@ fn render_empty_placeholder(
     theme: &ResolvedTheme,
 ) -> Line<'static> {
     let (cursor_glyph, cursor_style, placeholder) = match composer.editor_mode() {
-        EditorMode::Standard => (
-            "▎",
-            theme.accent_bold_style(),
-            "Type review feedback for the agent…",
-        ),
         EditorMode::Vim => match composer.mode() {
             ComposerMode::Insert => (
                 "▎",
@@ -269,6 +264,11 @@ fn render_empty_placeholder(
                 "Visual mode (Esc for Normal)",
             ),
         },
+        EditorMode::Standard | _ => (
+            "▎",
+            theme.accent_bold_style(),
+            "Type review feedback for the agent…",
+        ),
     };
 
     Line::from(vec![
@@ -615,13 +615,6 @@ fn render_footer_hints(
 
 fn modal_footer_hint_pairs(composer: &CommentComposer) -> Vec<(&'static str, &'static str)> {
     let mut pairs: Vec<(&'static str, &'static str)> = match composer.editor_mode() {
-        EditorMode::Standard => vec![
-            ("Enter/Ctrl+S", "save"),
-            ("Esc", "cancel"),
-            ("Ctrl+E", "$EDITOR"),
-            ("Tab", "scope"),
-            ("Ctrl+J", "newline"),
-        ],
         EditorMode::Vim => match composer.mode() {
             ComposerMode::Normal => vec![
                 ("i/a", "insert"),
@@ -647,6 +640,13 @@ fn modal_footer_hint_pairs(composer: &CommentComposer) -> Vec<(&'static str, &'s
                 ("Ctrl+C", "cancel"),
             ],
         },
+        EditorMode::Standard | _ => vec![
+            ("Enter/Ctrl+S", "save"),
+            ("Esc", "cancel"),
+            ("Ctrl+E", "$EDITOR"),
+            ("Tab", "scope"),
+            ("Ctrl+J", "newline"),
+        ],
     };
     if composer.editing_id().is_some() {
         pairs.push(("Ctrl+D", "delete"));

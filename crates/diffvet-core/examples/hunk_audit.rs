@@ -148,6 +148,11 @@ impl From<&SlideBlocker> for TraceBlockerDto {
                 run_edge_line: Some(run_edge_line.clone()),
                 adjacent_context_line: Some(adjacent_context_line.clone()),
             },
+            _ => Self {
+                kind: "other",
+                run_edge_line: None,
+                adjacent_context_line: None,
+            },
         }
     }
 }
@@ -186,7 +191,8 @@ impl From<&SliderCandidateScore> for CandidateScoreDto {
                 starts_at_first: false,
                 ends_at_last: false,
             }
-            | SliderBoundaryMatch::None => "none",
+            | SliderBoundaryMatch::None
+            | _ => "none",
         };
         Self {
             delta: c.delta,
@@ -228,6 +234,7 @@ impl From<&SliderRunTrace> for RunTraceDto {
             SliderDecision::NoSlideRoom => "no_slide_room".to_owned(),
             SliderDecision::BaselineWon => "baseline_won".to_owned(),
             SliderDecision::UnscorableRun => "unscorable_run".to_owned(),
+            _ => "other".to_owned(),
         };
         Self {
             run_start: run.run_start,
@@ -907,7 +914,6 @@ fn classify_root_cause(
     match run.decision {
         SliderDecision::SkippedAdjacentOppositeKind => RootCause::AdjacentOppositeKind,
         SliderDecision::Shifted { .. } => RootCause::ShiftedStillClosing,
-        SliderDecision::UnscorableRun => RootCause::UnscorableOrOther,
         SliderDecision::NoSlideRoom => {
             if matches!(run.down_blocker, Some(SlideBlocker::HunkBoundary))
                 || matches!(run.up_blocker, Some(SlideBlocker::HunkBoundary))
@@ -935,6 +941,7 @@ fn classify_root_cause(
                 RootCause::ScoreLost
             }
         }
+        SliderDecision::UnscorableRun | _ => RootCause::UnscorableOrOther,
     }
 }
 

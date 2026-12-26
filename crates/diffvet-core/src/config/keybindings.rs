@@ -9,6 +9,7 @@ use serde::Serialize;
 use super::error::{ConfigError, ConfigSource, KeyConflictKind};
 
 /// Remappable interactive TUI actions in `diffvet review`.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum KeyAction {
     /// Move down one line (`j`).
@@ -352,6 +353,7 @@ impl KeyModifiers {
 }
 
 /// Terminal-independent key code for a single [`KeyStroke`].
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum KeyCode {
     /// Printable character key (case-sensitive when unmodified).

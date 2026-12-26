@@ -6,6 +6,7 @@ use std::fmt;
 ///
 /// Downstream Tier 2 smell rules operate on these language-agnostic captures rather than
 /// branching on grammar-specific AST node names.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum CaptureKind {
     /// Exception or error catch/rescue block (`@catch_block`).
@@ -76,6 +77,7 @@ impl fmt::Display for CaptureKind {
 }
 
 /// Kind of enclosing symbol returned by scope-inspection helpers.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum SymbolKind {
     /// Function, method, constructor, or named callable.
@@ -88,6 +90,7 @@ pub enum SymbolKind {
 ///
 /// Maps directly onto `diffvet`'s `[theme]` syntax tokens (`syntax_keyword`, `syntax_string`,
 /// `syntax_comment`, `syntax_function`, `syntax_type`, `syntax_number`, `syntax_operator`).
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub enum HighlightKind {
     /// Language keywords, control-flow statements, modifiers, and attributes (`@keyword`, `@attribute`).

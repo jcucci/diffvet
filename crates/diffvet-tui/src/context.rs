@@ -47,6 +47,7 @@ pub struct HunkContextExpansion {
 }
 
 /// Outcome of requesting the next on-demand context expansion step for a hunk.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ContextExpansionOutcome {
     /// Expanded (or stepped wider) to the returned [`HunkContextExpansion`].
@@ -441,6 +442,7 @@ fn format_symbol_scope_label(sym: &EnclosingSymbol) -> String {
     let kind_prefix = match sym.kind {
         SymbolKind::Function => "fn",
         SymbolKind::Type => "type",
+        _ => "symbol",
     };
     match &sym.name {
         Some(name) => format!(

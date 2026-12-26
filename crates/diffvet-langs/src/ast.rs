@@ -64,6 +64,7 @@ pub enum CatchScope {
 }
 
 /// Structural disposition of a `@catch_block` handler body.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum CatchBodyKind {
     /// No executable statements (empty block, comments only, or no-op such as `pass`, `...`, `()`).

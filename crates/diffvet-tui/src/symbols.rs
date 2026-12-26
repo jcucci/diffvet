@@ -132,6 +132,7 @@ pub struct BreadcrumbPart {
 }
 
 /// Visual role of a [`BreadcrumbPart`].
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum BreadcrumbPartRole {
     /// Leading elision prefix (`… › `) or inter-segment separator (` › `).
