@@ -20,6 +20,7 @@ pub const DEFAULT_CHORD_TIMEOUT: Duration = Duration::from_millis(1000);
 pub const MAX_MOTION_COUNT: usize = 100_000;
 
 /// Validation error returned when constructing a [`Keymap`] directly from conflicting bindings.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum KeymapConflictError {
     /// Two actions share the exact same key chord.
@@ -482,6 +483,7 @@ impl Keymap {
 }
 
 /// Outcome of feeding a single [`KeyStroke`] into [`KeyDispatcher`].
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DispatchOutcome {
     /// A configured [`KeyAction`] chord completed, optionally preceded by a Vim numeric count.

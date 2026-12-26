@@ -113,6 +113,7 @@ pub struct ReindentedBlock {
 }
 
 /// Why an orphan hunk was grouped with an earlier primary hunk.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HunkGroupReason {
     /// Non-whitespace diff consists solely of unmatched delimiters closing/opening the enclosing AST node.
@@ -159,6 +160,7 @@ pub struct FileHunkGrouping {
 }
 
 /// Reason a slider run could not advance one more line in a given direction inside the hunk window.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SlideBlocker {
     /// Reached the start or end of the unified diff hunk window (`hunk.lines`).
@@ -175,6 +177,7 @@ pub enum SlideBlocker {
 }
 
 /// Outcome chosen by the AST slider pass for a single contiguous changed-line run.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SliderDecision {
     /// Run was shifted by `delta` lines (`< 0` slides up, `> 0` slides down).
@@ -194,6 +197,7 @@ pub enum SliderDecision {
 }
 
 /// How a candidate slider placement aligns with Tree-sitter AST node boundaries.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SliderBoundaryMatch {
     /// Candidate `(first, last)` matches an exact named AST node span (`+1000`).

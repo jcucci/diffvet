@@ -61,7 +61,7 @@ inputs:
     default: "."
   version:
     description: >-
-      `diffvet` release version to install (`latest`, a tag such as `v0.2.0`,
+      `diffvet` release version to install (`latest`, a tag such as `v1.0.0`,
       or `path` to use an already-installed `diffvet` binary on `PATH`).
     required: false
     default: "latest"

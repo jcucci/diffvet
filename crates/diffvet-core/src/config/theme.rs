@@ -10,6 +10,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use super::error::{ConfigError, ConfigSource};
 
 /// Built-in terminal theme presets from `PRD.md` section 4.1.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum ThemePreset {
@@ -265,6 +266,7 @@ impl Serialize for ColorSpec {
 }
 
 /// Configurable UI and syntax color tokens under `[theme]`.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ThemeToken {
     /// Foreground color for added diff lines.

@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use super::error::{ConfigError, ConfigSource};
 
 /// Delivery destination for compiled AIDLC review gate prompts.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum OutputTarget {
     /// Copy the compiled prompt to the system clipboard.

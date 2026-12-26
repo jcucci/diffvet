@@ -23,6 +23,7 @@ pub const DEFAULT_STRUCTURAL_PARSE_ERROR_LIMIT: usize = LANG_DEFAULT_STRUCTURAL_
 pub const DEFAULT_STRUCTURAL_MAX_FILE_BYTES: usize = LANG_DEFAULT_STRUCTURAL_MAX_FILE_BYTES;
 
 /// Git diff algorithm passed to `git diff --diff-algorithm=<algorithm>`.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DiffAlgorithm {

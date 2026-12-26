@@ -21,6 +21,7 @@ use crate::state::{DiffRow, SplitCell};
 const MAX_STRUCTURAL_PAIR_CELLS: usize = 4_096;
 
 /// Cached structural tree-diff outcome for a single [`FileDiff`].
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileStructuralDiff {
     /// Structural AST diff succeeded and is ready for rendering.
@@ -306,6 +307,9 @@ pub fn build_file_structural_diff(
         }
         FileStatus::Binary => {
             return FileStructuralDiff::Fallback(StructuralFallbackReason::BinaryFile);
+        }
+        _ => {
+            return FileStructuralDiff::Fallback(StructuralFallbackReason::MissingFullContent);
         }
     };
 

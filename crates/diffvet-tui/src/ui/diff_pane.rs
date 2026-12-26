@@ -66,11 +66,11 @@ impl GutterMetrics {
 
     pub(crate) const fn cell_width(self) -> usize {
         match self.mode {
-            LineNumberMode::Off => 0,
             LineNumberMode::Absolute | LineNumberMode::Hybrid => {
                 self.old_width + 1 + self.new_width + 1
             }
             LineNumberMode::Relative => self.rel_width + 1,
+            LineNumberMode::Off | _ => 0,
         }
     }
 }
@@ -728,10 +728,10 @@ fn build_diff_title(
 
     let status_tag = match file.status {
         FileStatus::Added => "A",
-        FileStatus::Modified => "M",
         FileStatus::Deleted => "D",
         FileStatus::Renamed => "R",
         FileStatus::Binary => "BIN",
+        FileStatus::Modified | _ => "M",
     };
 
     let path_display = match &file.old_path {
@@ -1164,7 +1164,6 @@ pub(crate) fn append_gutter_spans(
     let div_style = theme.gutter_divider_style(is_cursor);
 
     match gutter.mode {
-        LineNumberMode::Off => 0,
         LineNumberMode::Absolute => {
             let old_str = format_opt_line_no(old_line_no, gutter.old_width);
             let new_str = format_opt_line_no(new_line_no, gutter.new_width);
@@ -1203,6 +1202,7 @@ pub(crate) fn append_gutter_spans(
             }
             gutter.old_width + 1 + gutter.new_width + 1
         }
+        LineNumberMode::Off | _ => 0,
     }
 }
 

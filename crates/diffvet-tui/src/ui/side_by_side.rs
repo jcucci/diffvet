@@ -74,7 +74,6 @@ impl SplitLayoutMetrics {
 
         let (left_num_width, right_num_width, left_gutter_width, right_gutter_width) =
             match gutter.mode {
-                LineNumberMode::Off => (0, 0, 0, 0),
                 LineNumberMode::Absolute => (
                     gutter.old_width,
                     gutter.new_width,
@@ -100,6 +99,7 @@ impl SplitLayoutMetrics {
                     };
                     (lw, rw, lw + 1, rw + 1)
                 }
+                LineNumberMode::Off | _ => (0, 0, 0, 0),
             };
 
         // Fixed cells per row:
@@ -751,7 +751,6 @@ fn append_side_gutter_spans(
     let div_style = theme.gutter_divider_style(is_cursor);
 
     let text = match mode {
-        LineNumberMode::Off => return,
         LineNumberMode::Absolute => format_opt_line_no(line_no, num_width),
         LineNumberMode::Relative => {
             if show_relative_on_cell {
@@ -771,6 +770,7 @@ fn append_side_gutter_spans(
                 " ".repeat(num_width)
             }
         }
+        LineNumberMode::Off | _ => return,
     };
 
     spans.push(Span::styled(text, num_style));

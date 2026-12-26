@@ -61,6 +61,7 @@ pub fn all_rules() -> Vec<Box<dyn Rule>> {
 }
 
 /// High-level category for a smell rule per `PRD.md` section 4.3.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum RuleCategory {

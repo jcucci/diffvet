@@ -34,7 +34,6 @@ const fn token_index(token: ThemeToken) -> usize {
         ThemeToken::BorderFocused => 16,
         ThemeToken::SelectionFg => 17,
         ThemeToken::SelectionBg => 18,
-        ThemeToken::TextFg => 19,
         ThemeToken::TextMuted => 20,
         ThemeToken::Background => 21,
         ThemeToken::LineNumberFg => 22,
@@ -47,6 +46,7 @@ const fn token_index(token: ThemeToken) -> usize {
         ThemeToken::SyntaxType => 29,
         ThemeToken::SyntaxNumber => 30,
         ThemeToken::SyntaxOperator => 31,
+        ThemeToken::TextFg | _ => 19,
     }
 }
 
@@ -114,11 +114,11 @@ impl ResolvedTheme {
     #[must_use]
     pub const fn from_preset(preset: ThemePreset) -> Self {
         let tokens = match preset {
-            ThemePreset::Ansi => ansi_palette(),
             ThemePreset::Dark => dark_palette(),
             ThemePreset::Light => light_palette(),
             ThemePreset::Catppuccin => catppuccin_palette(),
             ThemePreset::TokyoNight => tokyo_night_palette(),
+            ThemePreset::Ansi | _ => ansi_palette(),
         };
         Self {
             preset,
@@ -286,6 +286,7 @@ impl ResolvedTheme {
             HighlightKind::Type => ThemeToken::SyntaxType,
             HighlightKind::Number => ThemeToken::SyntaxNumber,
             HighlightKind::Operator => ThemeToken::SyntaxOperator,
+            _ => ThemeToken::TextFg,
         }
     }
 
@@ -490,6 +491,7 @@ impl ResolvedTheme {
         let raw_fg = match kind {
             SymbolKind::Type => self.color(ThemeToken::SyntaxType),
             SymbolKind::Function => self.color(ThemeToken::SyntaxFunction),
+            _ => self.color(ThemeToken::TextFg),
         };
         let fg = self.legible_fg(raw_fg, bar_bg);
         let mut style = Style::default().fg(fg);
@@ -541,7 +543,8 @@ impl ResolvedTheme {
             ThemePreset::Dark
             | ThemePreset::Light
             | ThemePreset::Catppuccin
-            | ThemePreset::TokyoNight => self.color(ThemeToken::Background),
+            | ThemePreset::TokyoNight
+            | _ => self.color(ThemeToken::Background),
         };
         if candidate != bg && candidate != Color::Reset {
             candidate

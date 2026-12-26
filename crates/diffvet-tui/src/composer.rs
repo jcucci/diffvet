@@ -48,6 +48,7 @@ impl ComposerMode {
 }
 
 /// High-level action returned when feeding a [`KeyStroke`] into [`CommentComposer`].
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ComposerEvent {
     /// Key was consumed internally by the buffer; keep the composer open.
@@ -229,7 +230,7 @@ impl CommentComposer {
         let (mode, cursor_row, cursor_col) = match (editor_mode, editing_id.is_some()) {
             (EditorMode::Vim, true) => (ComposerMode::Normal, 0, 0),
             (EditorMode::Vim, false) => (ComposerMode::Insert, 0, 0),
-            (EditorMode::Standard, _) => {
+            (EditorMode::Standard | _, _) => {
                 let row = lines.len().saturating_sub(1);
                 let col = lines.get(row).map_or(0, |line| line.chars().count());
                 (ComposerMode::Insert, row, col)
@@ -307,7 +308,6 @@ impl CommentComposer {
     #[must_use]
     pub fn mode_badge(&self) -> &'static str {
         match self.editor_mode {
-            EditorMode::Standard => "STANDARD",
             EditorMode::Vim => match self.mode {
                 ComposerMode::Visual
                     if matches!(
@@ -322,6 +322,7 @@ impl CommentComposer {
                 }
                 mode => mode.badge(),
             },
+            EditorMode::Standard | _ => "STANDARD",
         }
     }
 
@@ -446,17 +447,14 @@ impl CommentComposer {
         self.esc_armed = false;
         self.feedback = None;
 
-        match self.editor_mode {
-            EditorMode::Vim => {
-                self.mode = ComposerMode::Normal;
-                self.cursor_row = self.cursor_row.min(self.lines.len().saturating_sub(1));
-                self.clamp_cursor_normal();
-            }
-            EditorMode::Standard => {
-                self.mode = ComposerMode::Insert;
-                self.cursor_row = self.lines.len().saturating_sub(1);
-                self.cursor_col = self.current_line_char_len();
-            }
+        if self.editor_mode == EditorMode::Vim {
+            self.mode = ComposerMode::Normal;
+            self.cursor_row = self.cursor_row.min(self.lines.len().saturating_sub(1));
+            self.clamp_cursor_normal();
+        } else {
+            self.mode = ComposerMode::Insert;
+            self.cursor_row = self.lines.len().saturating_sub(1);
+            self.cursor_col = self.current_line_char_len();
         }
     }
 
@@ -484,7 +482,6 @@ impl CommentComposer {
         }
 
         match self.editor_mode {
-            EditorMode::Standard => self.handle_standard_stroke(stroke),
             EditorMode::Vim => {
                 if self.command_line.is_some() {
                     self.handle_command_line_stroke(stroke)
@@ -496,6 +493,7 @@ impl CommentComposer {
                     }
                 }
             }
+            EditorMode::Standard | _ => self.handle_standard_stroke(stroke),
         }
     }
 
@@ -1824,6 +1822,9 @@ pub fn format_anchor_badge(anchor: &CommentAnchor) -> String {
             format!("{loc} (hunk)")
         }
         CommentAnchor::LineRange { .. } => anchor.format_location().unwrap_or_default(),
+        _ => anchor
+            .format_location()
+            .unwrap_or_else(|| "Review note".to_owned()),
     }
 }
 
@@ -1834,7 +1835,7 @@ pub const fn anchor_kind_label(anchor: &CommentAnchor) -> &'static str {
         CommentAnchor::LineRange { .. } => "Line",
         CommentAnchor::Hunk { .. } => "Hunk",
         CommentAnchor::File { .. } => "File",
-        CommentAnchor::Overall => "Overall",
+        CommentAnchor::Overall | _ => "Overall",
     }
 }
 

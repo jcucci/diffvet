@@ -23,7 +23,8 @@ pub const DEFAULT_DUPLICATE_MIN_LINES: usize = 6;
 /// Default minimum duplicate block token count for `code.duplicate-block`.
 pub const DEFAULT_DUPLICATE_MIN_TOKENS: usize = 40;
 
-/// Built-in v0.1 agent-smell rule identifiers from `PRD.md` section 4.3.
+/// Built-in agent-smell rule identifiers from `PRD.md` section 4.3.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum RuleId {
     /// Tier 1: Edits to `.env*` files or added secret/token/private-key patterns.
@@ -319,6 +320,7 @@ impl fmt::Display for RuleSeverity {
 }
 
 /// Rule-specific configurable numeric thresholds.
+#[non_exhaustive]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RuleThresholds {

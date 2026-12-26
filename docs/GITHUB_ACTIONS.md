@@ -38,14 +38,14 @@ jobs:
           fetch-depth: 0
 
       - name: Run diffvet check
-        uses: jcucci/diffvet@main
+        uses: jcucci/diffvet@v1.0.0
         with:
           fail-on: error
           annotations: "true"
           summary: "true"
 ```
 
-> **Tip:** Replace `jcucci/diffvet@main` with a pinned release tag (e.g., `jcucci/diffvet@v0.2.0`) or commit SHA for production repositories.
+> **Tip:** Pin `jcucci/diffvet@v1.0.0` (or a specific release tag / commit SHA) for reproducible CI runs.
 
 ---
 
@@ -81,7 +81,7 @@ jobs:
           fetch-depth: 0
 
       - name: Run diffvet check and upload SARIF
-        uses: jcucci/diffvet@main
+        uses: jcucci/diffvet@v1.0.0
         with:
           fail-on: error
           annotations: "true"
@@ -116,7 +116,7 @@ permissions:
 
 jobs:
   diffvet:
-    uses: jcucci/diffvet/.github/workflows/diffvet-pr.yml@main
+    uses: jcucci/diffvet/.github/workflows/diffvet-pr.yml@v1.0.0
     with:
       fail-on: error
       annotations: true
@@ -142,7 +142,7 @@ If you only need inline PR annotations (`upload-sarif: false`), you only need `p
 | `sarif-category` | `"diffvet"` | Code Scanning category string for multi-job/monorepo uploads. |
 | `summary` | `"true"` | Append `--format markdown` output to `$GITHUB_STEP_SUMMARY`. |
 | `working-directory` | `"."` | Repository directory in which to run `diffvet`. |
-| `version` | `"latest"` | Release tag to download & verify via `SHA256SUMS` (`latest`, `v0.2.0`, or `path` to reuse a pre-installed `diffvet`). |
+| `version` | `"latest"` | Release tag to download & verify via `SHA256SUMS` (`latest`, `v1.0.0`, or `path` to reuse a pre-installed `diffvet`). |
 | `github-token` | `${{ github.token }}` | Token used when querying `jcucci/diffvet` releases. |
 
 ### Outputs

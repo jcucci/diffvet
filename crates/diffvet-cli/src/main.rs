@@ -92,6 +92,7 @@ fn print_verdict_confirmation(
             }
         }
         OutputTarget::None => parts.push("saved locally (output=none)".to_owned()),
+        _ => parts.push(format!("delivered ({})", result.delivery.target)),
     }
 
     if result.delivery.hook_executed {
@@ -295,7 +296,7 @@ fn run_prompt(
                 );
             }
         }
-        OutputTarget::Stdout | OutputTarget::None => {}
+        OutputTarget::Stdout | OutputTarget::None | _ => {}
     }
 
     Ok(ExitCode::SUCCESS)

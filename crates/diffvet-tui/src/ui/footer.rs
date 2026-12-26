@@ -264,13 +264,6 @@ fn comment_footer_hints(state: &AppState) -> Vec<crate::keymap::FooterHint> {
     };
 
     match composer.editor_mode() {
-        EditorMode::Standard => vec![
-            hint("Enter/Ctrl+S", "save"),
-            hint("Ctrl+E", "$EDITOR"),
-            hint("Tab", "scope"),
-            hint("Ctrl+J", "newline"),
-            hint("Esc", "cancel"),
-        ],
         EditorMode::Vim => match composer.mode() {
             ComposerMode::Normal => vec![
                 hint("i/a", "insert"),
@@ -294,6 +287,13 @@ fn comment_footer_hints(state: &AppState) -> Vec<crate::keymap::FooterHint> {
                 hint("Ctrl+C", "cancel"),
             ],
         },
+        EditorMode::Standard | _ => vec![
+            hint("Enter/Ctrl+S", "save"),
+            hint("Ctrl+E", "$EDITOR"),
+            hint("Tab", "scope"),
+            hint("Ctrl+J", "newline"),
+            hint("Esc", "cancel"),
+        ],
     }
 }
 

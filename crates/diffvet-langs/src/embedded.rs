@@ -29,6 +29,7 @@ pub const MAX_EMBEDDED_REGIONS: usize = 256;
 
 /// Declarative specification describing how a host [`crate::LanguageSupport`] pack embeds
 /// sub-languages within its source buffer.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SubLanguageSpec {
     /// Extracts the `raw_text` body of an HTML-style container element (such as `script_element`

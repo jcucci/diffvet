@@ -79,6 +79,7 @@ impl fmt::Display for VisibilityLevel {
 }
 
 /// Strategy used by a language pack to classify symbol visibility from AST nodes.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VisibilityModel {
     /// Explicit access modifiers (`public`/`pub`/`protected`/`internal`/`private`) on

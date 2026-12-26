@@ -21,6 +21,7 @@ use super::helpers::is_test_file;
 use super::heuristics::HeuristicRegistry;
 
 /// Reason a file in a [`DiffSet`] was gracefully skipped by [`AstDiffRunner`].
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AstSkipReason {
     /// File is binary and cannot be parsed as source text.
@@ -821,7 +822,8 @@ impl<'a> AstDiffRunner<'a> {
                     | LangError::GrammarLoad { .. }
                     | LangError::ParseFailed { .. }
                     | LangError::QueryCompile { .. }
-                    | LangError::MissingQuery { .. } => AstSkipReason::ParseFailed,
+                    | LangError::MissingQuery { .. }
+                    | _ => AstSkipReason::ParseFailed,
                 });
         }
 

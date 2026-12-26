@@ -1,6 +1,7 @@
 //! Structured error types for `diffvet-langs`.
 
 /// Structured error type for Tree-sitter language registry and query operations.
+#[non_exhaustive]
 #[derive(Debug, thiserror::Error)]
 pub enum LangError {
     /// Attempted to register a language pack whose identifier is already registered.

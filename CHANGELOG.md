@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-26
+
+First stable release of `diffvet` (`diffvet-langs`, `diffvet-core`, `diffvet-tui`, and `diffvet`) with stabilized `1.x` public library APIs, full Phase 1 & Phase 2 capabilities, and OIDC-backed cross-platform distribution. Optional out-of-process Deep Analyzer sidecars under `analyzers/` continue to follow an independent release lifecycle.
+
+### Added
+- Added [`analyzers/diffvet-roslyn/README.md`](./analyzers/diffvet-roslyn/README.md) documenting capabilities, `.NET 10` build/test instructions, emitted `roslyn.*` rule IDs, and workspace `options`, bringing all six first-party Deep Analyzer sidecars to README parity.
+
+### Changed
+- **Breaking (library APIs):** Marked extensible public error, configuration, catalog, protocol, AST, and TUI enums across `diffvet-langs`, `diffvet-core`, and `diffvet-tui` with `#[non_exhaustive]` (`LangError`, `Error`, `ConfigError`, `EditorHandoffError`, `KeymapConflictError`, `RuleId`, `RuleCategory`, `RuleThresholds`, `MechanicalReason`, `FlagReason`, `KeyAction`, `KeyCode`, `ThemePreset`, `ThemeToken`, `BorderStyle`, `DiffAlgorithm`, `DiffLayout`, `EditorMode`, `LineNumberMode`, `OutputTarget`, `FileStatus`, `CommentAnchor`, `AnalyzerPreset`, `AnalyzerDiagnosticKind`, `DoctorCheckStatus`, `SessionTransport`, `SessionControlRequest`, `SidecarMessage`, `AstSkipReason`, `SyntaxHook`, `CommentDirectiveKind`, `CodeMatchKind`, `SingleQuoteMode`, `MovedBlockKind`, `CaptureKind`, `SymbolKind`, `HighlightKind`, `HunkAstKind`, `HunkGroupReason`, `SlideBlocker`, `SliderDecision`, `SliderBoundaryMatch`, `StructuralFallbackReason`, `SubLanguageSpec`, `MoveBlockKind`, `CatchBodyKind`, `VisibilityModel`, `ActiveOverlay`, `DiffRow`, `SidebarRow`, `ContextExpansionOutcome`, `ComposerEvent`, `DispatchOutcome`, `IntralineSpanKind`, `FileStructuralDiff`, and `BreadcrumbPartRole`) so new variants can be added in `1.x` minor releases without breaking SemVer compatibility.
+- Updated [`README.md`](./README.md), [`PRD.md`](./PRD.md), [`action.yml`](./action.yml), [`.github/workflows/diffvet-pr.yml`](./.github/workflows/diffvet-pr.yml), [`.github/workflows/release.yml`](./.github/workflows/release.yml), and [`docs/GITHUB_ACTIONS.md`](./docs/GITHUB_ACTIONS.md) to reflect `v1.0.0` release tags and stable status.
+
+### Removed
+- **Breaking (library API):** Removed the unused scaffold placeholder variant `diffvet_core::Error::NotImplemented`.
+
 ## [0.1.0] - 2026-12-25
 
 Initial public release of core `diffvet` (CLI binary + `diffvet-langs`, `diffvet-core`, `diffvet-tui`, and `diffvet` workspace crates). Optional out-of-process Deep Analyzer sidecars under `analyzers/` follow an independent release lifecycle.
@@ -69,5 +83,6 @@ Initial public release of core `diffvet` (CLI binary + `diffvet-langs`, `diffvet
 - Fixed remaining slidable closing-delimiter-leading hunks in `diffvet-langs::grouping`: penalized slider candidates starting on closing delimiters with trailing suffixes (such as `) -> ReturnType {`, `): Promise<T> {`, and `})?;`), recognized leading doc/line comment blocks attached to newly inserted or deleted AST nodes in `AstBoundaryIndex`, and extended orphan-delimiter hunk grouping to link delimiter-only wrapper/unwrapper replacements (such as `- })` / `+ }))`) to their enclosing primary hunk while keeping non-wrapping punctuation edits (`};` -> `}`) ungrouped; promoted `rust_wrapper_extraction_closing_paren` to `fixed` and expanded multi-language fixtures in `crates/diffvet-core/tests/fixtures/hunk_boundaries/`.
 - Hardened the 20-file / 1,000-LOC `analyze_report` performance test in `crates/diffvet-core/tests/mechanical_and_lanes.rs` to keep the strict `< 250ms` budget in release builds while allowing debug-build headroom (`< 1000ms`) against shared CI runner jitter.
 
-[Unreleased]: https://github.com/jcucci/diffvet/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/jcucci/diffvet/compare/v1.0.0...HEAD
+[1.0.0]: https://github.com/jcucci/diffvet/compare/v0.1.0...v1.0.0
 [0.1.0]: https://github.com/jcucci/diffvet/releases/tag/v0.1.0

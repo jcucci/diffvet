@@ -4,7 +4,7 @@
 
 A fast, flow-first terminal code reviewer and deterministic **agent-smell linter** built in Rust—designed as the human-in-the-loop quality gate for modern AI-assisted development lifecycles (AIDLC).
 
-> **Status:** `v0.1.0` — ready for local AIDLC code review and CI pull-request gates. See [`PRD.md`](./PRD.md) for the full product specification, architecture, and roadmap.
+> **Status:** `v1.0.0` — stable release for local AIDLC code review and CI pull-request gates. See [`PRD.md`](./PRD.md) for the product specification, architecture, and roadmap.
 
 ## Demo
 
@@ -62,7 +62,7 @@ Download the archive for your platform from [GitHub Releases](https://github.com
 
 ```bash
 # Example (Linux x86_64 — replace VERSION with the desired release tag)
-VERSION=v0.1.0
+VERSION=v1.0.0
 curl -LO "https://github.com/jcucci/diffvet/releases/download/${VERSION}/diffvet-${VERSION}-x86_64-unknown-linux-gnu.tar.gz"
 curl -LO "https://github.com/jcucci/diffvet/releases/download/${VERSION}/SHA256SUMS"
 sha256sum -c SHA256SUMS --ignore-missing
@@ -104,7 +104,7 @@ Plug `diffvet` directly into your local AI coding agent loop—including **Antig
 Run `diffvet check` on pull requests (`origin/<base>...HEAD`) with inline PR diff annotations (`--format github`) and **SARIF 2.1.0** uploads to GitHub Code Scanning (`--format sarif`):
 
 - **GitHub Actions & SARIF Guide (Copy-Paste Workflows):** [`docs/GITHUB_ACTIONS.md`](./docs/GITHUB_ACTIONS.md)
-- **Composite GitHub Action:** [`action.yml`](./action.yml) (`uses: jcucci/diffvet@main`)
+- **Composite GitHub Action:** [`action.yml`](./action.yml) (`uses: jcucci/diffvet@v1.0.0`)
 - **Reusable PR Workflow:** [`.github/workflows/diffvet-pr.yml`](./.github/workflows/diffvet-pr.yml)
 
 ## Deep Analyzers (Compiler-Grade Semantic Sidecars)

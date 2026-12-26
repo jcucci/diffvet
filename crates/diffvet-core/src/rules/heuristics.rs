@@ -12,6 +12,7 @@ use std::sync::LazyLock;
 use super::helpers::{find_with_leading_boundary, find_word, is_ident_byte};
 
 /// How single-quote characters (`'`) behave in source lines when splitting code from comments.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SingleQuoteMode {
     /// Single quotes delimit string literals (JavaScript, TypeScript, Python, Ruby, PHP, SQL, etc.).
@@ -23,6 +24,7 @@ pub enum SingleQuoteMode {
 }
 
 /// Boundary rule used when matching a [`CodePattern`] against a line's non-comment code portion.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodeMatchKind {
     /// Plain substring match (e.g., `".LogInformation("`, `"@pytest.mark.skip"`).
@@ -167,6 +169,7 @@ impl CodePattern {
 }
 
 /// Matching mode for comment-based suppression directives.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommentDirectiveKind {
     /// Matches anywhere inside an extracted comment slice (e.g., `"@ts-ignore"`, `"eslint-disable"`).
@@ -256,6 +259,7 @@ impl CommentDirective {
 }
 
 /// Opt-in structural matchers for language-specific syntax that needs richer checks than literal tokens.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SyntaxHook {
     /// C#/JVM `PascalCase` `*Tests`/`*Test`/`*Specs`/`*Spec` file stem test classification.

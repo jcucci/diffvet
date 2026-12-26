@@ -81,6 +81,7 @@ impl DiffSet {
 }
 
 /// High-level change classification for a file in a [`DiffSet`].
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum FileStatus {

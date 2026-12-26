@@ -42,6 +42,7 @@ const MAX_LCS_DP_CELLS: usize = 250_000;
 const MAX_LINE_LCS_CELLS: usize = 160_000;
 
 /// Category of AST construct fingerprinted for move/extraction detection.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum MoveBlockKind {
     /// Top-level function, method, or named function expression.

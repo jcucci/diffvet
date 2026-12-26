@@ -45,6 +45,7 @@ pub enum MoveKind {
 }
 
 /// Structural category of a moved/extracted AST block.
+#[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MovedBlockKind {
@@ -73,7 +74,7 @@ impl From<MoveBlockKind> for MovedBlockKind {
         match kind {
             MoveBlockKind::Function => Self::Function,
             MoveBlockKind::Type => Self::Type,
-            MoveBlockKind::StatementBlock => Self::StatementBlock,
+            MoveBlockKind::StatementBlock | _ => Self::StatementBlock,
         }
     }
 }
