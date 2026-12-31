@@ -330,7 +330,7 @@ runs:
 
     - name: Upload SARIF report to GitHub Code Scanning
       if: inputs.upload-sarif == 'true' && steps.check.outputs.sarif-file != ''
-      uses: github/codeql-action/upload-sarif@6c5e0c29fc5fd9142d11e4ec66d615dd8aeeb0fc # v3
+      uses: github/codeql-action/upload-sarif@107d1bed955603d0450c957e04541fd3660ec063 # v3
       with:
         sarif_file: ${{ steps.check.outputs.sarif-file }}
         category: ${{ inputs.sarif-category }}
