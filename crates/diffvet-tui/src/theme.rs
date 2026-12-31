@@ -5,8 +5,8 @@
 //! per-token overrides (`ANSI` names, 256-color indices, and `#RRGGBB` hex colors).
 
 use diffvet_core::{
-    AnsiColor, ColorSpec, DiffLineKind, ReviewGroup, ReviewLane, RuleSeverity, ThemeConfig,
-    ThemePreset, ThemeToken,
+    AnsiColor, ColorSpec, DiffLineKind, FileStatus, ReviewGroup, ReviewLane, RuleSeverity,
+    ThemeConfig, ThemePreset, ThemeToken,
 };
 use diffvet_langs::{HighlightKind, SymbolKind};
 use ratatui::style::{Color, Modifier, Style};
@@ -203,6 +203,66 @@ impl ResolvedTheme {
             .fg(self.color(ThemeToken::SelectionFg))
             .bg(self.color(ThemeToken::SelectionBg))
             .add_modifier(Modifier::DIM)
+    }
+
+    /// Semantic color style for a [`FileStatus`] indicator in unselected sidebar rows and diff
+    /// pane titles.
+    ///
+    /// Reuses existing theme tokens so all built-in presets (`ansi`, `dark`, `light`, `catppuccin`,
+    /// `tokyo-night`) and user overrides work out of the box:
+    /// - [`FileStatus::Added`] — bold `DiffAddFg` (green)
+    /// - [`FileStatus::Deleted`] — bold `DiffDelFg` (red)
+    /// - [`FileStatus::Renamed`] — bold `Accent`
+    /// - [`FileStatus::Modified`] / [`FileStatus::Binary`] — `TextMuted` (keeps `A`/`D`/`R`
+    ///   visually prominent while preserving fixed-width column alignment)
+    #[must_use]
+    pub fn file_status_style(&self, status: FileStatus) -> Style {
+        match status {
+            FileStatus::Added => Style::default()
+                .fg(self.color(ThemeToken::DiffAddFg))
+                .add_modifier(Modifier::BOLD),
+            FileStatus::Deleted => Style::default()
+                .fg(self.color(ThemeToken::DiffDelFg))
+                .add_modifier(Modifier::BOLD),
+            FileStatus::Renamed => self.accent_bold_style(),
+            FileStatus::Binary | FileStatus::Modified | _ => self.muted_style(),
+        }
+    }
+
+    /// Contrast-safe style for a [`FileStatus`] indicator inside a selected sidebar row.
+    ///
+    /// - [`FileStatus::Modified`] and [`FileStatus::Binary`] use [`Self::selection_muted_style`]
+    ///   (`SelectionFg` on `SelectionBg` with [`Modifier::DIM`]) so subtle status markers stay
+    ///   legible across dark and light selection backgrounds (including `tokyo-night` and `ansi`).
+    /// - [`FileStatus::Added`], [`FileStatus::Deleted`], and [`FileStatus::Renamed`] preserve
+    ///   their bold semantic foreground colors over `SelectionBg` on truecolor presets (and when
+    ///   `selection_bg` is explicitly overridden), falling back to [`Self::selection_style`] on
+    ///   default terminal-native `ansi` (where `SelectionBg` is `Cyan`) or if a user override
+    ///   collides with `SelectionBg`.
+    #[must_use]
+    pub fn selected_file_status_style(&self, status: FileStatus) -> Style {
+        let semantic_token = match status {
+            FileStatus::Added => ThemeToken::DiffAddFg,
+            FileStatus::Deleted => ThemeToken::DiffDelFg,
+            FileStatus::Renamed => ThemeToken::Accent,
+            FileStatus::Binary | FileStatus::Modified | _ => return self.selection_muted_style(),
+        };
+
+        if !self.should_apply_context_cursor_bg() {
+            return self.selection_style();
+        }
+
+        let sel_bg = self.color(ThemeToken::SelectionBg);
+        let raw_fg = self.color(semantic_token);
+        let fg = if raw_fg == sel_bg || (sel_bg != Color::Reset && raw_fg == Color::Reset) {
+            self.color(ThemeToken::SelectionFg)
+        } else {
+            raw_fg
+        };
+        Style::default()
+            .fg(fg)
+            .bg(sel_bg)
+            .add_modifier(Modifier::BOLD)
     }
 
     /// Color style for a [`ReviewLane`] badge or section header.
@@ -1085,6 +1145,160 @@ border_focused = "208"
         assert_eq!(
             custom.group_style(ReviewGroup::Tests).fg,
             Some(Color::Rgb(0x39, 0xc5, 0xcf))
+        );
+    }
+
+    #[test]
+    fn file_status_style_maps_all_variants_semantically_across_all_five_presets_and_overrides() {
+        use diffvet_core::FileStatus;
+        use ratatui::style::Modifier;
+
+        for preset in [
+            ThemePreset::Ansi,
+            ThemePreset::Dark,
+            ThemePreset::Light,
+            ThemePreset::Catppuccin,
+            ThemePreset::TokyoNight,
+        ] {
+            let theme = ResolvedTheme::from_preset(preset);
+
+            let added = theme.file_status_style(FileStatus::Added);
+            assert_eq!(added.fg, Some(theme.color(ThemeToken::DiffAddFg)));
+            assert!(added.add_modifier.contains(Modifier::BOLD));
+
+            let deleted = theme.file_status_style(FileStatus::Deleted);
+            assert_eq!(deleted.fg, Some(theme.color(ThemeToken::DiffDelFg)));
+            assert!(deleted.add_modifier.contains(Modifier::BOLD));
+
+            let renamed = theme.file_status_style(FileStatus::Renamed);
+            assert_eq!(renamed.fg, Some(theme.color(ThemeToken::Accent)));
+            assert!(renamed.add_modifier.contains(Modifier::BOLD));
+
+            let modified = theme.file_status_style(FileStatus::Modified);
+            assert_eq!(modified.fg, Some(theme.color(ThemeToken::TextMuted)));
+            assert!(!modified.add_modifier.contains(Modifier::BOLD));
+
+            let binary = theme.file_status_style(FileStatus::Binary);
+            assert_eq!(binary.fg, Some(theme.color(ThemeToken::TextMuted)));
+            assert!(!binary.add_modifier.contains(Modifier::BOLD));
+
+            // Added, Deleted, Renamed, and Modified are visually distinct on every preset.
+            assert_ne!(added.fg, deleted.fg, "preset {preset:?}");
+            assert_ne!(added.fg, modified.fg, "preset {preset:?}");
+            assert_ne!(deleted.fg, modified.fg, "preset {preset:?}");
+            assert_ne!(renamed.fg, modified.fg, "preset {preset:?}");
+        }
+
+        let cfg = Config::from_toml_str(
+            "[theme]\npreset = \"dark\"\ndiff_add_fg = \"#00ff88\"\ndiff_del_fg = \"#ff3344\"\naccent = \"#44aaff\"\ntext_muted = \"#778899\"\n",
+            Path::new("status-overrides.toml"),
+        )
+        .unwrap();
+        let custom = ResolvedTheme::from_config(&cfg.theme);
+        assert_eq!(
+            custom.file_status_style(FileStatus::Added).fg,
+            Some(Color::Rgb(0x00, 0xff, 0x88))
+        );
+        assert_eq!(
+            custom.file_status_style(FileStatus::Deleted).fg,
+            Some(Color::Rgb(0xff, 0x33, 0x44))
+        );
+        assert_eq!(
+            custom.file_status_style(FileStatus::Renamed).fg,
+            Some(Color::Rgb(0x44, 0xaa, 0xff))
+        );
+        assert_eq!(
+            custom.file_status_style(FileStatus::Modified).fg,
+            Some(Color::Rgb(0x77, 0x88, 0x99))
+        );
+    }
+
+    #[test]
+    fn selected_file_status_style_preserves_contrast_across_all_five_presets() {
+        use diffvet_core::FileStatus;
+        use ratatui::style::Modifier;
+
+        // Default ANSI uses SelectionFg (Black) on SelectionBg (Cyan) to prevent Cyan-on-Cyan
+        // invisibility for Renamed and low contrast on ANSI cyan backgrounds.
+        let ansi = ResolvedTheme::from_preset(ThemePreset::Ansi);
+        for prominent in [FileStatus::Added, FileStatus::Deleted, FileStatus::Renamed] {
+            let style = ansi.selected_file_status_style(prominent);
+            assert_eq!(style, ansi.selection_style());
+            assert_ne!(style.fg, style.bg);
+        }
+        for subtle in [FileStatus::Modified, FileStatus::Binary] {
+            let style = ansi.selected_file_status_style(subtle);
+            assert_eq!(style, ansi.selection_muted_style());
+            assert_ne!(style.fg, style.bg);
+        }
+
+        // Truecolor presets preserve semantic fg colors for Added/Deleted/Renamed on SelectionBg
+        // while keeping Modified/Binary crisp via selection_muted_style().
+        for preset in [
+            ThemePreset::Dark,
+            ThemePreset::Light,
+            ThemePreset::Catppuccin,
+            ThemePreset::TokyoNight,
+        ] {
+            let theme = ResolvedTheme::from_preset(preset);
+            let sel_bg = Some(theme.color(ThemeToken::SelectionBg));
+
+            let add = theme.selected_file_status_style(FileStatus::Added);
+            let del = theme.selected_file_status_style(FileStatus::Deleted);
+            let ren = theme.selected_file_status_style(FileStatus::Renamed);
+            let mdf = theme.selected_file_status_style(FileStatus::Modified);
+            let bin = theme.selected_file_status_style(FileStatus::Binary);
+
+            assert_eq!(add.fg, Some(theme.color(ThemeToken::DiffAddFg)));
+            assert_eq!(del.fg, Some(theme.color(ThemeToken::DiffDelFg)));
+            assert_eq!(ren.fg, Some(theme.color(ThemeToken::Accent)));
+            assert_eq!(mdf, theme.selection_muted_style());
+            assert_eq!(bin, theme.selection_muted_style());
+
+            for style in [add, del, ren] {
+                assert_eq!(style.bg, sel_bg, "preset {preset:?}");
+                assert_ne!(style.fg, style.bg, "preset {preset:?}");
+                assert!(style.add_modifier.contains(Modifier::BOLD));
+            }
+            for style in [mdf, bin] {
+                assert_eq!(style.bg, sel_bg, "preset {preset:?}");
+                assert_ne!(style.fg, style.bg, "preset {preset:?}");
+                assert!(style.add_modifier.contains(Modifier::DIM));
+                assert!(!style.add_modifier.contains(Modifier::BOLD));
+            }
+        }
+    }
+
+    #[test]
+    fn selected_file_status_style_guards_override_collisions_and_custom_ansi_selection_bg() {
+        use diffvet_core::FileStatus;
+
+        // Explicit collision guard: when accent == selection_bg, fall back to selection_fg.
+        let colliding_cfg = Config::from_toml_str(
+            "[theme]\npreset = \"dark\"\nselection_bg = \"#58a6ff\"\nselection_fg = \"#0d1117\"\naccent = \"#58a6ff\"\n",
+            Path::new("collide.toml"),
+        )
+        .unwrap();
+        let colliding = ResolvedTheme::from_config(&colliding_cfg.theme);
+        let ren_colliding = colliding.selected_file_status_style(FileStatus::Renamed);
+        assert_eq!(ren_colliding.fg, Some(Color::Rgb(0x0d, 0x11, 0x17)));
+        assert_eq!(ren_colliding.bg, Some(Color::Rgb(0x58, 0xa6, 0xff)));
+        assert_ne!(ren_colliding.fg, ren_colliding.bg);
+
+        // ANSI with explicit selection_bg override preserves semantic fg unless colliding.
+        let ansi_custom_cfg = Config::from_toml_str(
+            "[theme]\npreset = \"ansi\"\nselection_bg = \"#1f3a5f\"\nselection_fg = \"#ffffff\"\n",
+            Path::new("ansi-custom-sel.toml"),
+        )
+        .unwrap();
+        let ansi_custom = ResolvedTheme::from_config(&ansi_custom_cfg.theme);
+        assert_eq!(
+            ansi_custom.selected_file_status_style(FileStatus::Added).fg,
+            Some(Color::Green)
+        );
+        assert_eq!(
+            ansi_custom.selected_file_status_style(FileStatus::Added).bg,
+            Some(Color::Rgb(0x1f, 0x3a, 0x5f))
         );
     }
 }

@@ -197,11 +197,11 @@ fn grow_and_shrink_sidebar_with_counts_clamping_and_terminal_resize_recovery() {
     let initial_text = buffer_to_text(&render_to_buffer(&mut state, 120, 24));
     assert_eq!(state.effective_sidebar_width(120), 36);
     assert!(
-        initial_text.contains("○ err_swallowed_catch.rs tier2"),
-        "default 36-col sidebar should show filename first + compact dir hint:\n{initial_text}"
+        initial_text.contains("○ M err_swallowed_catch.rs ti…"),
+        "default 36-col sidebar should show status, filename first, and compact dir hint:\n{initial_text}"
     );
     assert!(
-        !initial_text.contains("○ err_swallowed_catch.rs  crates/diffvet-core/src/rules/tier2"),
+        !initial_text.contains("○ M err_swallowed_catch.rs  crates/diffvet-core/src/rules/tier2"),
         "sidebar should not yet fit full parent dir inline at 36 cols:\n{initial_text}"
     );
     // Even without widening, the full path wraps cleanly in the sidebar footer.
@@ -220,8 +220,9 @@ fn grow_and_shrink_sidebar_with_counts_clamping_and_terminal_resize_recovery() {
 
     let wide_sidebar_text = buffer_to_text(&render_to_buffer(&mut state, 120, 24));
     assert!(
-        wide_sidebar_text.contains("○ err_swallowed_catch.rs  crates/diffvet-core/src/rules/tier2"),
-        "widened 68-col sidebar should render filename + full parent directory:\n{wide_sidebar_text}"
+        wide_sidebar_text
+            .contains("○ M err_swallowed_catch.rs crates/diffvet-core/src/rules/tier2"),
+        "widened 68-col sidebar should render status + filename + full parent directory:\n{wide_sidebar_text}"
     );
 
     // Temporarily shrinking terminal to 60x24 clamps rendered width safely to 35 cols;
@@ -548,7 +549,7 @@ fn sidebar_filename_first_disambiguates_duplicates_and_preserves_theme_hierarchy
         let screen = buffer_to_text(&initial_buf);
 
         assert!(
-            screen.contains("○ README.md "),
+            screen.contains("○ M README.md "),
             "preset={preset:?} missing clean root file:\n{screen}"
         );
         assert!(
@@ -556,9 +557,7 @@ fn sidebar_filename_first_disambiguates_duplicates_and_preserves_theme_hierarchy
             "preset={preset:?} missing disambiguated mod.rs hints:\n{screen}"
         );
         assert!(
-            screen.contains("index.ts")
-                && screen.contains("payments")
-                && screen.contains("billing"),
+            screen.contains("index.ts") && screen.contains("payment") && screen.contains("billing"),
             "preset={preset:?} missing disambiguated index.ts hints:\n{screen}"
         );
 

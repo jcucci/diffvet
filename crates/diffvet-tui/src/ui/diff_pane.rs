@@ -8,7 +8,7 @@
 use std::fmt::Write as _;
 
 use diffvet_core::{
-    DiffLineKind, FileAnalysis, FileStatus, Finding, HunkMoveProvenance, KeyAction, LineNumberMode,
+    DiffLineKind, FileAnalysis, Finding, HunkMoveProvenance, KeyAction, LineNumberMode,
     MechanicalReason, MoveDirection, MoveKind, RuleSeverity, ThemeToken,
 };
 use ratatui::Frame;
@@ -30,7 +30,9 @@ use crate::theme::ResolvedTheme;
 use crate::ui::side_by_side::{
     SplitLayoutMetrics, render_split_dimmed_context_line, render_split_line,
 };
-use crate::ui::{border_type, display_width, sanitize_display_text, truncate_right};
+use crate::ui::{
+    border_type, display_width, file_status_title_tag, sanitize_display_text, truncate_right,
+};
 
 /// Precomputed column widths for the line-number gutter of the active file.
 #[derive(Debug, Clone, Copy)]
@@ -730,13 +732,7 @@ fn build_diff_title(
         ));
     };
 
-    let status_tag = match file.status {
-        FileStatus::Added => "A",
-        FileStatus::Deleted => "D",
-        FileStatus::Renamed => "R",
-        FileStatus::Binary => "BIN",
-        FileStatus::Modified | _ => "M",
-    };
+    let status_tag = file_status_title_tag(file.status);
 
     let path_display = match &file.old_path {
         Some(old) => {
@@ -747,7 +743,11 @@ fn build_diff_title(
 
     let mut spans = vec![
         Span::raw(" "),
-        Span::styled(format!("[{status_tag}] "), theme.accent_bold_style()),
+        Span::styled(
+            format!("[{status_tag}]"),
+            theme.file_status_style(file.status),
+        ),
+        Span::raw(" "),
         Span::styled(
             path_display,
             if focused {
