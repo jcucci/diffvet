@@ -119,7 +119,7 @@ def test_compute():
 
     #[test]
     fn sniffs_extensionless_python_scripts_including_versioned_shebangs() {
-        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let registry = LanguageRegistry::shared_defaults().expect("default registry");
         let scripts = [
             "#!/usr/bin/env python3\ndef run():\n    return 1\n",
             "#!/usr/bin/python3.12\ndef run():\n    return 1\n",
@@ -206,7 +206,7 @@ test("computes value", () => {
 
     #[test]
     fn sniffs_extensionless_node_and_deno_scripts() {
-        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let registry = LanguageRegistry::shared_defaults().expect("default registry");
         for shebang in [
             "#!/usr/bin/env node",
             "#!/usr/bin/env -S NODE_ENV=test deno",
@@ -493,7 +493,7 @@ fn tests_compute() {
     #[cfg(feature = "lang-python")]
     #[test]
     fn extension_match_takes_precedence_over_shebang_sniffing() {
-        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let registry = LanguageRegistry::shared_defaults().expect("default registry");
         // A `.rs` file with a python shebang in a comment/header must still resolve to Rust.
         let src = "#!/usr/bin/env python3\nfn main() {}\n";
         let pack = registry
@@ -662,7 +662,7 @@ test_deploy_service() {
 
     #[test]
     fn sniffs_extensionless_shell_scripts_for_sh_bash_and_zsh() {
-        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let registry = LanguageRegistry::shared_defaults().expect("default registry");
         let path = Path::new("bin/release-tool");
         for shebang in [
             "#!/bin/sh",
@@ -694,7 +694,7 @@ mod json_conformance {
 
     structured_data_pack_conformance_test!(
         json_pack_meets_conformance,
-        LanguageRegistry::with_defaults().expect("default registry"),
+        LanguageRegistry::shared_defaults().expect("default registry"),
         StructuredDataPackConformance {
             id: "json",
             sample_path: "config/settings.jsonc",
@@ -730,7 +730,7 @@ mod yaml_conformance {
 
     structured_data_pack_conformance_test!(
         yaml_pack_meets_conformance,
-        LanguageRegistry::with_defaults().expect("default registry"),
+        LanguageRegistry::shared_defaults().expect("default registry"),
         StructuredDataPackConformance {
             id: "yaml",
             sample_path: ".github/workflows/ci.yml",
@@ -767,7 +767,7 @@ mod toml_conformance {
 
     structured_data_pack_conformance_test!(
         toml_pack_meets_conformance,
-        LanguageRegistry::with_defaults().expect("default registry"),
+        LanguageRegistry::shared_defaults().expect("default registry"),
         StructuredDataPackConformance {
             id: "toml",
             sample_path: "Cargo.toml",
@@ -802,7 +802,7 @@ mod hcl_conformance {
 
     structured_data_pack_conformance_test!(
         hcl_pack_meets_conformance,
-        LanguageRegistry::with_defaults().expect("default registry"),
+        LanguageRegistry::shared_defaults().expect("default registry"),
         StructuredDataPackConformance {
             id: "hcl",
             sample_path: "infra/main.tf",
@@ -838,7 +838,7 @@ mod sql_conformance {
 
     structured_data_pack_conformance_test!(
         sql_pack_meets_conformance,
-        LanguageRegistry::with_defaults().expect("default registry"),
+        LanguageRegistry::shared_defaults().expect("default registry"),
         StructuredDataPackConformance {
             id: "sql",
             sample_path: "migrations/001_init.sql",
@@ -878,7 +878,7 @@ mod html_conformance {
 
     structured_data_pack_conformance_test!(
         html_pack_meets_conformance,
-        LanguageRegistry::with_defaults().expect("default registry"),
+        LanguageRegistry::shared_defaults().expect("default registry"),
         StructuredDataPackConformance {
             id: "html",
             sample_path: "web/index.html",
@@ -907,7 +907,7 @@ mod html_conformance {
 
     #[test]
     fn sniffs_extensionless_html_by_doctype() {
-        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let registry = LanguageRegistry::shared_defaults().expect("default registry");
         let src = "<!DOCTYPE html>\n<html><body>Hi</body></html>\n";
         let pack = registry
             .for_path_and_content(Path::new("templates/landing"), src)
@@ -932,7 +932,7 @@ mod css_conformance {
 
     structured_data_pack_conformance_test!(
         css_pack_meets_conformance,
-        LanguageRegistry::with_defaults().expect("default registry"),
+        LanguageRegistry::shared_defaults().expect("default registry"),
         StructuredDataPackConformance {
             id: "css",
             sample_path: "web/styles.css",
@@ -1137,7 +1137,7 @@ TEST(ServiceTest, ComputesValue) {
 
     #[test]
     fn c_dialect_parses_captures_symbols_and_highlights_cleanly() {
-        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let registry = LanguageRegistry::shared_defaults().expect("default registry");
         let src = r#"#include <stdio.h>
 #include <assert.h>
 
@@ -1247,7 +1247,7 @@ end
 
     #[test]
     fn sniffs_extensionless_ruby_scripts_and_exact_filenames() {
-        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let registry = LanguageRegistry::shared_defaults().expect("default registry");
         let src = "#!/usr/bin/env ruby\ndef greet(name)\n  puts \"hi #{name}\"\nend\n";
         let parsed = registry
             .parse_for_path(Path::new("bin/release"), src)
@@ -1330,7 +1330,7 @@ class Service {
 
     #[test]
     fn sniffs_extensionless_php_scripts() {
-        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let registry = LanguageRegistry::shared_defaults().expect("default registry");
         let src = "#!/usr/bin/env php\n<?php\nfunction run(): int { return 1; }\n";
         let parsed = registry
             .parse_for_path(Path::new("bin/worker"), src)
@@ -1464,7 +1464,7 @@ let computesValue () =
 
     #[test]
     fn fsi_signature_dialect_parses_symbols_visibility_and_highlights_cleanly() {
-        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let registry = LanguageRegistry::shared_defaults().expect("default registry");
         let src = r#"module App.Service
 
 open System
@@ -1804,7 +1804,7 @@ return M
 
     #[test]
     fn sniffs_extensionless_lua_and_luajit_scripts() {
-        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let registry = LanguageRegistry::shared_defaults().expect("default registry");
         let path = Path::new("bin/script");
         for shebang in [
             "#!/usr/bin/env lua",

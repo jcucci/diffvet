@@ -627,8 +627,8 @@ macro_rules! programming_pack_conformance_test {
         #[test]
         fn $test_name() {
             let registry =
-                diffvet_langs::LanguageRegistry::with_defaults().expect("default registry");
-            $crate::common::assert_programming_pack_conformance(&registry, &$spec);
+                diffvet_langs::LanguageRegistry::shared_defaults().expect("default registry");
+            $crate::common::assert_programming_pack_conformance(registry, &$spec);
         }
     };
 }
