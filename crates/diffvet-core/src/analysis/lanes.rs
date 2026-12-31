@@ -799,28 +799,21 @@ fn hunk_is_inline_test_only(
         saw_non_blank_change = true;
         let in_test = match line.kind {
             DiffLineKind::Added => {
-                if line
-                    .new_line_no
+                line.new_line_no
                     .is_some_and(|ln| line_in_ranges(ln, &ranges.after))
-                {
-                    true
-                } else if !ranges.has_after_source {
-                    is_rust_test_line(profile, hunk, None, line.new_line_no, saw_after_cfg_test)
-                } else {
-                    false
-                }
+                    || (!ranges.has_after_source
+                        && is_rust_test_line(
+                            profile,
+                            hunk,
+                            None,
+                            line.new_line_no,
+                            saw_after_cfg_test,
+                        ))
             }
             DiffLineKind::Removed => {
-                if line
-                    .old_line_no
+                line.old_line_no
                     .is_some_and(|ln| line_in_ranges(ln, &ranges.before))
-                {
-                    true
-                } else if !ranges.has_before_source {
-                    header_is_rust_tests || saw_before_cfg_test
-                } else {
-                    false
-                }
+                    || (!ranges.has_before_source && (header_is_rust_tests || saw_before_cfg_test))
             }
             DiffLineKind::Context => true,
         };
