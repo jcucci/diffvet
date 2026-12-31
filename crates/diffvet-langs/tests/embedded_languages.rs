@@ -111,7 +111,7 @@ mod html_host_tests {
     #[test]
     fn default_registry_with_current_features_parses_all_embedded_hosts_without_panicking() {
         // Runs under both `--all-features` and minimal `--no-default-features --features lang-html`.
-        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let registry = LanguageRegistry::shared_defaults().expect("default registry");
         let html = "<!DOCTYPE html>\n<html><script type=\"text/plain\">not js {{{</script><script>const x = 1;</script></html>\n";
         let parsed = registry
             .parse_for_path(Path::new("page.html"), html)
@@ -131,7 +131,7 @@ mod html_host_tests {
 
     #[test]
     fn guards_against_pathological_region_counts_and_multibyte_utf8() {
-        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let registry = LanguageRegistry::shared_defaults().expect("default registry");
 
         // Build > MAX_EMBEDDED_REGIONS tiny Markdown fenced blocks with multi-byte UTF-8 prose.
         let mut md = String::from("# 日本語 🚀\n\n");
@@ -159,7 +159,7 @@ mod html_host_tests {
 
     #[test]
     fn markdown_prose_edits_never_misclassify_as_formatting_only() {
-        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let registry = LanguageRegistry::shared_defaults().expect("default registry");
         let before = "# Overview\n\nDeploy to staging.\n";
         let after = "# Overview\n\nDeploy to production.\n";
         let p_before = registry
@@ -271,7 +271,7 @@ mod html_vue_svelte_tests {
 
     #[test]
     fn html_highlights_script_js_ts_module_json_and_style_css() {
-        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let registry = LanguageRegistry::shared_defaults().expect("default registry");
         let html = concat!(
             "<!DOCTYPE html>\n",
             "<html>\n",
@@ -394,7 +394,7 @@ mod html_vue_svelte_tests {
 
     #[test]
     fn vue_sfc_supports_highlighting_symbols_tier2_smells_and_ast_diff() {
-        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let registry = LanguageRegistry::shared_defaults().expect("default registry");
         let vue_before = VUE_BEFORE_FIXTURE;
         let vue_reformatted = VUE_REFORMATTED_FIXTURE;
 
@@ -474,7 +474,7 @@ mod html_vue_svelte_tests {
 
     #[test]
     fn svelte_sfc_supports_module_script_instance_script_and_style() {
-        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let registry = LanguageRegistry::shared_defaults().expect("default registry");
         // Svelte SFC with `context="module" lang="ts"`, reactive block, and `<style>`.
         let svelte = concat!(
             "<script context=\"module\" lang=\"ts\">\n",
@@ -509,7 +509,7 @@ mod html_vue_svelte_tests {
 
     #[test]
     fn vue_unknown_style_preprocessor_degrades_gracefully_without_breaking_script() {
-        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let registry = LanguageRegistry::shared_defaults().expect("default registry");
         let vue = concat!(
             "<template><p>Hi</p></template>\n",
             "<script lang=\"ts\">const ok: boolean = true;</script>\n",
@@ -527,7 +527,7 @@ mod html_vue_svelte_tests {
 
     #[test]
     fn broken_embedded_script_degrades_gracefully_without_impacting_valid_siblings() {
-        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let registry = LanguageRegistry::shared_defaults().expect("default registry");
         let html = concat!(
             "<html>\n",
             "  <script>function broken( {{{</script>\n",
@@ -572,7 +572,7 @@ fn html_script_importmap_and_json_ld_dispatch_to_json_pack() {
         DiffEquivalenceOptions, HighlightKind, HunkAstKind, HunkLineSpan, LanguageRegistry,
     };
 
-    let registry = LanguageRegistry::with_defaults().expect("default registry");
+    let registry = LanguageRegistry::shared_defaults().expect("default registry");
     let before = "<html><script type=\"importmap\">{\"imports\": {\"a\": \"/a.js\", \"b\": \"/b.js\"}}</script></html>\n";
     let reordered = "<html><script type=\"importmap\">{\"imports\": {\"b\": \"/b.js\", \"a\": \"/a.js\"}}</script></html>\n";
 
@@ -620,7 +620,7 @@ fn cshtml_combines_razor_statement_blocks_code_blocks_script_and_style() {
 
     use diffvet_langs::{HighlightKind, LanguageRegistry};
 
-    let registry = LanguageRegistry::with_defaults().expect("default registry");
+    let registry = LanguageRegistry::shared_defaults().expect("default registry");
     let cshtml = concat!(
         "@{\n",
         "    var title = \"Dashboard\";\n",
@@ -799,7 +799,7 @@ mod razor_csharp_tests {
 
     #[test]
     fn razor_and_cshtml_parse_code_functions_directives_and_run_tier2_csharp_analysis() {
-        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let registry = LanguageRegistry::shared_defaults().expect("default registry");
         let razor = RAZOR_COUNTER_FIXTURE;
 
         for path in ["Pages/Counter.razor", "Views/Counter.cshtml"] {
@@ -875,7 +875,7 @@ mod razor_csharp_tests {
 
     #[test]
     fn razor_ast_equivalence_distinguishes_csharp_formatting_from_semantic_edits() {
-        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let registry = LanguageRegistry::shared_defaults().expect("default registry");
         let razor = RAZOR_COUNTER_FIXTURE;
         let razor_formatted = razor.replace(
             "            if (currentCount < 100)\n            {\n                currentCount++;\n            }",
@@ -908,7 +908,7 @@ mod razor_csharp_tests {
 
     #[test]
     fn razor_interpolated_strings_with_nested_quotes_and_braces_balance_accurately() {
-        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let registry = LanguageRegistry::shared_defaults().expect("default registry");
         let razor = concat!(
             "<p>Top</p>\n",
             "@code {\n",
@@ -952,7 +952,7 @@ mod razor_csharp_tests {
     fn razor_member_block_consistent_wrapping_tracks_visibility_and_multi_hunk_isolation() {
         use diffvet_langs::VisibilityLevel;
 
-        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let registry = LanguageRegistry::shared_defaults().expect("default registry");
         let before = concat!(
             "<div>Header</div>\n",
             "@code {\n",
@@ -1066,7 +1066,7 @@ mod markdown_fenced_tests {
 
     #[test]
     fn markdown_dispatches_fenced_blocks_and_highlights_without_doc_smell_noise() {
-        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let registry = LanguageRegistry::shared_defaults().expect("default registry");
         let md = MARKDOWN_SAMPLE;
 
         for path in ["docs/README.md", "docs/guide.markdown"] {
@@ -1110,7 +1110,7 @@ mod markdown_fenced_tests {
 
     #[test]
     fn markdown_fenced_blocks_distinguish_formatting_from_semantic_and_unknown_edits() {
-        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let registry = LanguageRegistry::shared_defaults().expect("default registry");
         let md = MARKDOWN_SAMPLE;
         let md_fmt = md.replace(
             "pub fn add(a: i32, b: i32) -> i32 {\n    a + b\n}",
@@ -1152,7 +1152,7 @@ mod markdown_fenced_tests {
 
     #[test]
     fn markdown_with_nested_html_and_script_respects_bounded_depth() {
-        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let registry = LanguageRegistry::shared_defaults().expect("default registry");
         let md = "```html\n<script>const nestedVal = 99;</script>\n```\n";
         let parsed = registry
             .parse_for_path(Path::new("demo.md"), md)
