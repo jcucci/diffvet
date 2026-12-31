@@ -5,13 +5,13 @@
 //! per-token overrides (`ANSI` names, 256-color indices, and `#RRGGBB` hex colors).
 
 use diffvet_core::{
-    AnsiColor, ColorSpec, DiffLineKind, ReviewLane, RuleSeverity, ThemeConfig, ThemePreset,
-    ThemeToken,
+    AnsiColor, ColorSpec, DiffLineKind, ReviewGroup, ReviewLane, RuleSeverity, ThemeConfig,
+    ThemePreset, ThemeToken,
 };
 use diffvet_langs::{HighlightKind, SymbolKind};
 use ratatui::style::{Color, Modifier, Style};
 
-const TOKEN_COUNT: usize = 32;
+const TOKEN_COUNT: usize = 33;
 
 const fn token_index(token: ThemeToken) -> usize {
     match token {
@@ -28,25 +28,26 @@ const fn token_index(token: ThemeToken) -> usize {
         ThemeToken::SmellInfo => 10,
         ThemeToken::LaneFlagged => 11,
         ThemeToken::LaneCore => 12,
-        ThemeToken::LaneMechanical => 13,
-        ThemeToken::Accent => 14,
-        ThemeToken::Border => 15,
-        ThemeToken::BorderFocused => 16,
-        ThemeToken::SelectionFg => 17,
-        ThemeToken::SelectionBg => 18,
-        ThemeToken::TextMuted => 20,
-        ThemeToken::Background => 21,
-        ThemeToken::LineNumberFg => 22,
-        ThemeToken::LineNumberActive => 23,
-        ThemeToken::Approved => 24,
-        ThemeToken::SyntaxKeyword => 25,
-        ThemeToken::SyntaxString => 26,
-        ThemeToken::SyntaxComment => 27,
-        ThemeToken::SyntaxFunction => 28,
-        ThemeToken::SyntaxType => 29,
-        ThemeToken::SyntaxNumber => 30,
-        ThemeToken::SyntaxOperator => 31,
-        ThemeToken::TextFg | _ => 19,
+        ThemeToken::LaneTests => 13,
+        ThemeToken::LaneMechanical => 14,
+        ThemeToken::Accent => 15,
+        ThemeToken::Border => 16,
+        ThemeToken::BorderFocused => 17,
+        ThemeToken::SelectionFg => 18,
+        ThemeToken::SelectionBg => 19,
+        ThemeToken::TextMuted => 21,
+        ThemeToken::Background => 22,
+        ThemeToken::LineNumberFg => 23,
+        ThemeToken::LineNumberActive => 24,
+        ThemeToken::Approved => 25,
+        ThemeToken::SyntaxKeyword => 26,
+        ThemeToken::SyntaxString => 27,
+        ThemeToken::SyntaxComment => 28,
+        ThemeToken::SyntaxFunction => 29,
+        ThemeToken::SyntaxType => 30,
+        ThemeToken::SyntaxNumber => 31,
+        ThemeToken::SyntaxOperator => 32,
+        ThemeToken::TextFg | _ => 20,
     }
 }
 
@@ -211,6 +212,20 @@ impl ResolvedTheme {
             ReviewLane::Flagged => ThemeToken::LaneFlagged,
             ReviewLane::CoreLogic => ThemeToken::LaneCore,
             ReviewLane::Mechanical => ThemeToken::LaneMechanical,
+        };
+        Style::default()
+            .fg(self.color(token))
+            .add_modifier(Modifier::BOLD)
+    }
+
+    /// Color style for a [`ReviewGroup`] badge or sidebar section header.
+    #[must_use]
+    pub fn group_style(&self, group: ReviewGroup) -> Style {
+        let token = match group {
+            ReviewGroup::Flagged => ThemeToken::LaneFlagged,
+            ReviewGroup::Tests => ThemeToken::LaneTests,
+            ReviewGroup::Mechanical => ThemeToken::LaneMechanical,
+            ReviewGroup::CoreLogic | _ => ThemeToken::LaneCore,
         };
         Style::default()
             .fg(self.color(token))
@@ -583,6 +598,7 @@ const fn ansi_palette() -> [Color; TOKEN_COUNT] {
         (ThemeToken::SmellInfo, Color::Cyan),
         (ThemeToken::LaneFlagged, Color::LightRed),
         (ThemeToken::LaneCore, Color::Cyan),
+        (ThemeToken::LaneTests, Color::Magenta),
         (ThemeToken::LaneMechanical, Color::DarkGray),
         (ThemeToken::Accent, Color::Cyan),
         (ThemeToken::Border, Color::DarkGray),
@@ -621,6 +637,7 @@ const fn dark_palette() -> [Color; TOKEN_COUNT] {
         (ThemeToken::SmellInfo, Color::Rgb(0x58, 0xa6, 0xff)),
         (ThemeToken::LaneFlagged, Color::Rgb(0xf8, 0x51, 0x49)),
         (ThemeToken::LaneCore, Color::Rgb(0x58, 0xa6, 0xff)),
+        (ThemeToken::LaneTests, Color::Rgb(0xbc, 0x8c, 0xff)),
         (ThemeToken::LaneMechanical, Color::Rgb(0x8b, 0x94, 0x9e)),
         (ThemeToken::Accent, Color::Rgb(0x58, 0xa6, 0xff)),
         (ThemeToken::Border, Color::Rgb(0x30, 0x36, 0x3d)),
@@ -659,6 +676,7 @@ const fn light_palette() -> [Color; TOKEN_COUNT] {
         (ThemeToken::SmellInfo, Color::Rgb(0x09, 0x69, 0xda)),
         (ThemeToken::LaneFlagged, Color::Rgb(0xcf, 0x22, 0x2e)),
         (ThemeToken::LaneCore, Color::Rgb(0x09, 0x69, 0xda)),
+        (ThemeToken::LaneTests, Color::Rgb(0x82, 0x50, 0xdf)),
         (ThemeToken::LaneMechanical, Color::Rgb(0x65, 0x6d, 0x76)),
         (ThemeToken::Accent, Color::Rgb(0x09, 0x69, 0xda)),
         (ThemeToken::Border, Color::Rgb(0xd0, 0xd7, 0xde)),
@@ -697,6 +715,7 @@ const fn catppuccin_palette() -> [Color; TOKEN_COUNT] {
         (ThemeToken::SmellInfo, Color::Rgb(0x74, 0xc7, 0xec)),
         (ThemeToken::LaneFlagged, Color::Rgb(0xf3, 0x8b, 0xa8)),
         (ThemeToken::LaneCore, Color::Rgb(0x89, 0xb4, 0xfa)),
+        (ThemeToken::LaneTests, Color::Rgb(0xcb, 0xa6, 0xf7)),
         (ThemeToken::LaneMechanical, Color::Rgb(0x93, 0x99, 0xb2)),
         (ThemeToken::Accent, Color::Rgb(0xcb, 0xa6, 0xf7)),
         (ThemeToken::Border, Color::Rgb(0x45, 0x47, 0x5a)),
@@ -735,6 +754,7 @@ const fn tokyo_night_palette() -> [Color; TOKEN_COUNT] {
         (ThemeToken::SmellInfo, Color::Rgb(0x7d, 0xcf, 0xff)),
         (ThemeToken::LaneFlagged, Color::Rgb(0xf7, 0x76, 0x8e)),
         (ThemeToken::LaneCore, Color::Rgb(0x7a, 0xa2, 0xf7)),
+        (ThemeToken::LaneTests, Color::Rgb(0xbb, 0x9a, 0xf7)),
         (ThemeToken::LaneMechanical, Color::Rgb(0x56, 0x5f, 0x89)),
         (ThemeToken::Accent, Color::Rgb(0x7a, 0xa2, 0xf7)),
         (ThemeToken::Border, Color::Rgb(0x3b, 0x42, 0x61)),
@@ -1033,5 +1053,38 @@ border_focused = "208"
             assert_eq!(sep.bg, Some(bg));
             assert_ne!(sep.fg, Some(bg));
         }
+    }
+
+    #[test]
+    fn lane_tests_token_is_distinct_and_legible_across_all_five_presets_and_overrides() {
+        use diffvet_core::ReviewGroup;
+
+        for preset in [
+            ThemePreset::Ansi,
+            ThemePreset::Dark,
+            ThemePreset::Light,
+            ThemePreset::Catppuccin,
+            ThemePreset::TokyoNight,
+        ] {
+            let theme = ResolvedTheme::from_preset(preset);
+            let tests_color = theme.color(ThemeToken::LaneTests);
+            assert_ne!(tests_color, Color::Reset, "preset {preset:?}");
+            assert_ne!(tests_color, theme.color(ThemeToken::Background));
+            assert_ne!(tests_color, theme.color(ThemeToken::LaneFlagged));
+            assert_ne!(tests_color, theme.color(ThemeToken::LaneCore));
+            assert_ne!(tests_color, theme.color(ThemeToken::LaneMechanical));
+            assert_eq!(theme.group_style(ReviewGroup::Tests).fg, Some(tests_color));
+        }
+
+        let cfg = Config::from_toml_str(
+            "[theme]\npreset = \"dark\"\nlane_tests = \"#39c5cf\"\n",
+            Path::new("tests-theme.toml"),
+        )
+        .unwrap();
+        let custom = ResolvedTheme::from_config(&cfg.theme);
+        assert_eq!(
+            custom.group_style(ReviewGroup::Tests).fg,
+            Some(Color::Rgb(0x39, 0xc5, 0xcf))
+        );
     }
 }

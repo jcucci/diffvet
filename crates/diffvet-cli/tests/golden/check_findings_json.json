@@ -27,6 +27,28 @@
     "warn_findings": 2,
     "info_findings": 0
   },
+  "groups": {
+    "flagged": {
+      "files": 2,
+      "hunks": 2,
+      "loc": 10
+    },
+    "core_logic": {
+      "files": 1,
+      "hunks": 1,
+      "loc": 4
+    },
+    "tests": {
+      "files": 0,
+      "hunks": 0,
+      "loc": 0
+    },
+    "mechanical": {
+      "files": 1,
+      "hunks": 1,
+      "loc": 2
+    }
+  },
   "files": [
     {
       "file_index": 2,
@@ -34,6 +56,7 @@
       "old_path": null,
       "status": "modified",
       "lane": "flagged",
+      "group": "flagged",
       "flag_reasons": [
         "smell_finding",
         "security_touch"
@@ -51,6 +74,7 @@
           "hunk_index": 0,
           "hunk_id": "cc0ca4fed5f7de8562ee1ca1322496ec",
           "lane": "flagged",
+          "group": "flagged",
           "flag_reasons": [
             "smell_finding",
             "security_touch"
@@ -72,6 +96,7 @@
       "old_path": null,
       "status": "modified",
       "lane": "flagged",
+      "group": "flagged",
       "flag_reasons": [
         "smell_finding"
       ],
@@ -87,6 +112,7 @@
           "hunk_index": 0,
           "hunk_id": "9edd62b33961d03346d613e127016690",
           "lane": "flagged",
+          "group": "flagged",
           "flag_reasons": [
             "smell_finding"
           ],
@@ -106,6 +132,7 @@
       "old_path": null,
       "status": "modified",
       "lane": "core_logic",
+      "group": "core_logic",
       "flag_reasons": [],
       "mechanical_reason": null,
       "finding_indices": [],
@@ -117,6 +144,7 @@
           "hunk_index": 0,
           "hunk_id": "d4edab9087745a32454cdef0b10c8287",
           "lane": "core_logic",
+          "group": "core_logic",
           "flag_reasons": [],
           "mechanical_reason": null,
           "finding_indices": [],
@@ -132,6 +160,7 @@
       "old_path": null,
       "status": "modified",
       "lane": "mechanical",
+      "group": "mechanical",
       "flag_reasons": [],
       "mechanical_reason": "version_bump",
       "finding_indices": [],
@@ -143,6 +172,7 @@
           "hunk_index": 0,
           "hunk_id": "e787371645043934376b4eed480b161b",
           "lane": "mechanical",
+          "group": "mechanical",
           "flag_reasons": [],
           "mechanical_reason": "version_bump",
           "finding_indices": [],

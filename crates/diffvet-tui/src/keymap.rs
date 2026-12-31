@@ -279,6 +279,7 @@ impl Keymap {
         ];
 
         let session_actions = [
+            (KeyAction::ToggleTests, "Toggle Tests group visibility"),
             (
                 KeyAction::ToggleMechanical,
                 "Toggle Mechanical lane visibility",
@@ -460,6 +461,7 @@ impl Keymap {
             self.pair_hint(KeyAction::LineDown, KeyAction::LineUp, "move"),
             self.pair_hint(KeyAction::NextHunk, KeyAction::PrevHunk, "hunk"),
             self.single_hint(KeyAction::NextUnreviewed, "next"),
+            self.single_hint(KeyAction::ToggleTests, "tests"),
             self.single_hint(KeyAction::ToggleMechanical, "mech"),
             FooterHint {
                 keys: self.footer_pane_hint_key(),

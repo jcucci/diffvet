@@ -15,7 +15,7 @@ use diffvet_core::{
     AnalysisReport, CheckpointResolution, CommentAnchor, CompiledLanguageOverrides, Config,
     DiffLayout, DiffLine, DiffLineKind, DiffScopeSummary, DiffSet, FileAnalysis, FileDiff,
     FileStatus, Finding, GateVerdict, Hunk, HunkId, KeyAction, KeyCode, KeyStroke, LineNumberMode,
-    MechanicalReason, ReindentedBlock, ReviewComment, ReviewLane, apply_slider_shifts,
+    MechanicalReason, ReindentedBlock, ReviewComment, ReviewGroup, ReviewLane, apply_slider_shifts,
 };
 
 use diffvet_langs::StructuralFallbackReason;
@@ -232,6 +232,15 @@ pub enum SidebarRow {
         /// Number of files belonging to this lane.
         file_count: usize,
         /// Whether files in this lane are currently hidden (e.g., Mechanical toggled off).
+        collapsed: bool,
+    },
+    /// Section header for a [`ReviewGroup`] (`Flagged`, `Core Logic`, `Tests`, or `Mechanical`).
+    GroupHeader {
+        /// Review group represented by this section.
+        group: ReviewGroup,
+        /// Number of files belonging to this group.
+        file_count: usize,
+        /// Whether files in this group are currently hidden (e.g., Tests or Mechanical toggled off).
         collapsed: bool,
     },
     /// Selectable file entry pointing to an index in [`AnalysisReport::files`].
@@ -979,6 +988,21 @@ enum StructuralDiffMode {
     On,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SidebarVisibility {
+    tests: bool,
+    mechanical: bool,
+}
+
+impl Default for SidebarVisibility {
+    fn default() -> Self {
+        Self {
+            tests: true,
+            mechanical: true,
+        }
+    }
+}
+
 /// Complete interactive TUI state machine for `diffvet review`.
 #[derive(Debug)]
 pub struct AppState {
@@ -996,7 +1020,7 @@ pub struct AppState {
     layout_body_width: u16,
     diff_pane_inner_width: Option<usize>,
     diff_layout: DiffLayout,
-    show_mechanical: bool,
+    sidebar_visibility: SidebarVisibility,
     presentation_mode: DiffPresentationMode,
     structural_mode: StructuralDiffMode,
     line_number_mode: LineNumberMode,
@@ -1064,7 +1088,8 @@ impl AppState {
         }
 
         let smell_states = vec![SmellTriageState::Pending; input.report.findings.len()];
-        let sidebar_rows = build_sidebar_rows(&input.report, true);
+        let sidebar_visibility = SidebarVisibility::default();
+        let sidebar_rows = build_sidebar_rows(&input.report, sidebar_visibility);
         let sidebar_label_specs = crate::ui::sidebar::build_file_label_specs(&input.report.files);
         let line_number_mode = input.config.ui.line_numbers;
         let compiled_language_overrides = input.config.languages.compile_overrides();
@@ -1087,7 +1112,7 @@ impl AppState {
             layout_body_width: 80,
             diff_pane_inner_width: None,
             diff_layout,
-            show_mechanical: true,
+            sidebar_visibility,
             presentation_mode: DiffPresentationMode::Structured,
             structural_mode: if input.structural_mode {
                 StructuralDiffMode::On
@@ -1304,10 +1329,16 @@ impl AppState {
         });
     }
 
+    /// Returns whether files in the `Tests` review group are currently expanded/visible.
+    #[must_use]
+    pub const fn show_tests(&self) -> bool {
+        self.sidebar_visibility.tests
+    }
+
     /// Returns whether files in the `Mechanical` lane are currently expanded/visible.
     #[must_use]
     pub const fn show_mechanical(&self) -> bool {
-        self.show_mechanical
+        self.sidebar_visibility.mechanical
     }
 
     /// Returns `true` when raw uncollapsed unified diff mode is active (bypassing AST
@@ -1882,19 +1913,19 @@ impl AppState {
     }
 
     /// Returns the ordered list of visible file indices into [`AnalysisReport::files`] in
-    /// sidebar display order (`Flagged` -> `Core Logic` -> `Mechanical`).
+    /// sidebar display order (`Flagged` -> `Core Logic` -> `Tests` -> `Mechanical`).
     #[must_use]
     pub fn visible_file_indices(&self) -> Vec<usize> {
         self.sidebar_rows
             .iter()
             .filter_map(|row| match row {
                 SidebarRow::File { analysis_index } => Some(*analysis_index),
-                SidebarRow::LaneHeader { .. } => None,
+                SidebarRow::LaneHeader { .. } | SidebarRow::GroupHeader { .. } => None,
             })
             .collect()
     }
 
-    /// Returns the cached risk-grouped sidebar rows (`Flagged`, `Core Logic`, `Mechanical`).
+    /// Returns the cached risk-grouped sidebar rows (`Flagged`, `Core Logic`, `Tests`, `Mechanical`).
     #[must_use]
     pub fn sidebar_rows(&self) -> &[SidebarRow] {
         &self.sidebar_rows
@@ -2441,10 +2472,7 @@ impl AppState {
             return;
         };
 
-        if self.report.files[analysis_idx].lane == ReviewLane::Mechanical && !self.show_mechanical {
-            self.show_mechanical = true;
-            self.sidebar_rows = build_sidebar_rows(&self.report, true);
-        }
+        self.ensure_group_visible_for_file(analysis_idx);
 
         // Unfold the hunk containing `target_line` if previously collapsed so we can land on it.
         if let Some(line_no) = target_line {
@@ -2845,6 +2873,7 @@ impl AppState {
             KeyAction::KeepSmell => self.toggle_keep_smell(),
             KeyAction::DismissSmell => self.toggle_dismiss_smell_or_delete_comment(),
             KeyAction::Comment => self.open_comment_composer(),
+            KeyAction::ToggleTests => self.toggle_tests_group(),
             KeyAction::ToggleMechanical => self.toggle_mechanical_lane(),
             KeyAction::ToggleSidebar => self.toggle_sidebar(),
             KeyAction::SidebarGrow => self.grow_sidebar(repeat),
@@ -3274,8 +3303,8 @@ impl AppState {
         if has_commented_mechanical_file {
             self.rebuild_current_diff_view_preserving_cursor();
         } else {
-            self.show_mechanical = false;
-            self.sidebar_rows = build_sidebar_rows(&self.report, false);
+            self.sidebar_visibility.mechanical = false;
+            self.sidebar_rows = build_sidebar_rows(&self.report, self.sidebar_visibility);
 
             let visible = self.visible_file_indices();
             if let Some(sel) = self.selected_file_idx {
@@ -3820,6 +3849,16 @@ impl AppState {
         })
     }
 
+    fn has_unreviewed_test_hunks(&self) -> bool {
+        self.report.files.iter().any(|file| {
+            self.report.file_group(file) == ReviewGroup::Tests
+                && file
+                    .hunks
+                    .iter()
+                    .any(|hunk| self.hunk_state(&hunk.hunk_id) == HunkReviewState::Unreviewed)
+        })
+    }
+
     fn set_all_reviewed_status_message(&mut self) {
         let remaining = self.remaining_unreviewed_hunks();
         if remaining == 0 {
@@ -3828,11 +3867,23 @@ impl AppState {
                 "All hunks reviewed — press `{gate_key}` for Gate Verdict"
             ));
         } else {
+            let hidden_tests = !self.sidebar_visibility.tests && self.has_unreviewed_test_hunks();
+            let hidden_mech =
+                !self.sidebar_visibility.mechanical && self.has_unreviewed_mechanical_hunks();
+            let tests_key = self.keymap.binding_label(KeyAction::ToggleTests);
             let mech_key = self.keymap.binding_label(KeyAction::ToggleMechanical);
             let group_key = self.keymap.binding_label(KeyAction::ApproveGroup);
-            self.status_message = Some(format!(
-                "All visible hunks reviewed ({remaining} mechanical hidden — `{mech_key}` show, `{group_key}` approve)"
-            ));
+            self.status_message = Some(match (hidden_tests, hidden_mech) {
+                (true, true) => format!(
+                    "All visible hunks reviewed ({remaining} hidden — `{tests_key}` tests, `{mech_key}` mech)"
+                ),
+                (true, false) => format!(
+                    "All visible hunks reviewed ({remaining} tests hidden — `{tests_key}` show)"
+                ),
+                _ => format!(
+                    "All visible hunks reviewed ({remaining} mechanical hidden — `{mech_key}` show, `{group_key}` approve)"
+                ),
+            });
         }
     }
 
@@ -4287,15 +4338,50 @@ impl AppState {
         }
     }
 
+    /// Toggles visibility of the `Tests` review group in the sidebar (`t` /
+    /// [`KeyAction::ToggleTests`]).
+    pub fn toggle_tests_group(&mut self) {
+        self.sidebar_visibility.tests = !self.sidebar_visibility.tests;
+        self.sidebar_rows = build_sidebar_rows(&self.report, self.sidebar_visibility);
+        self.status_message = Some(if self.sidebar_visibility.tests {
+            "Tests group shown".to_owned()
+        } else {
+            "Tests group hidden".to_owned()
+        });
+        self.reconcile_selection_after_sidebar_toggle();
+    }
+
     fn toggle_mechanical_lane(&mut self) {
-        self.show_mechanical = !self.show_mechanical;
-        self.sidebar_rows = build_sidebar_rows(&self.report, self.show_mechanical);
-        self.status_message = Some(if self.show_mechanical {
+        self.sidebar_visibility.mechanical = !self.sidebar_visibility.mechanical;
+        self.sidebar_rows = build_sidebar_rows(&self.report, self.sidebar_visibility);
+        self.status_message = Some(if self.sidebar_visibility.mechanical {
             "Mechanical lane shown".to_owned()
         } else {
             "Mechanical lane hidden".to_owned()
         });
+        self.reconcile_selection_after_sidebar_toggle();
+    }
 
+    fn ensure_group_visible_for_file(&mut self, analysis_idx: usize) {
+        let Some(file) = self.report.files.get(analysis_idx) else {
+            return;
+        };
+        let target_group = self.report.file_group(file);
+        let mut expanded = false;
+        if target_group == ReviewGroup::Tests && !self.sidebar_visibility.tests {
+            self.sidebar_visibility.tests = true;
+            expanded = true;
+        }
+        if target_group == ReviewGroup::Mechanical && !self.sidebar_visibility.mechanical {
+            self.sidebar_visibility.mechanical = true;
+            expanded = true;
+        }
+        if expanded {
+            self.sidebar_rows = build_sidebar_rows(&self.report, self.sidebar_visibility);
+        }
+    }
+
+    fn reconcile_selection_after_sidebar_toggle(&mut self) {
         let visible = self.visible_file_indices();
         if let Some(sel) = self.selected_file_idx {
             if !visible.contains(&sel) {
@@ -4335,11 +4421,11 @@ impl AppState {
         let vh = self.sidebar_viewport_height.max(1);
         let max_scroll = self.sidebar_rows.len().saturating_sub(vh);
 
-        // Prefer showing the enclosing lane header when selecting the first file in a lane.
+        // Prefer showing the enclosing section header when selecting the first file in a group.
         let desired_top = if row_pos > 0
             && matches!(
                 self.sidebar_rows[row_pos - 1],
-                SidebarRow::LaneHeader { .. }
+                SidebarRow::LaneHeader { .. } | SidebarRow::GroupHeader { .. }
             ) {
             row_pos - 1
         } else {
@@ -4395,6 +4481,7 @@ const fn action_allows_repeat(action: KeyAction) -> bool {
         | KeyAction::Comment
         | KeyAction::KeepSmell
         | KeyAction::DismissSmell
+        | KeyAction::ToggleTests
         | KeyAction::ToggleMechanical
         | KeyAction::ToggleSidebar
         | KeyAction::ToggleLineNumbers
@@ -5988,18 +6075,19 @@ fn sanitized_display_width(text: &str) -> usize {
     width
 }
 
-fn build_sidebar_rows(report: &AnalysisReport, show_mechanical: bool) -> Vec<SidebarRow> {
+fn build_sidebar_rows(report: &AnalysisReport, visibility: SidebarVisibility) -> Vec<SidebarRow> {
     let mut rows = Vec::new();
-    for lane in [
-        ReviewLane::Flagged,
-        ReviewLane::CoreLogic,
-        ReviewLane::Mechanical,
+    for group in [
+        ReviewGroup::Flagged,
+        ReviewGroup::CoreLogic,
+        ReviewGroup::Tests,
+        ReviewGroup::Mechanical,
     ] {
         let indices: Vec<usize> = report
             .files
             .iter()
             .enumerate()
-            .filter(|(_, file)| file.lane == lane)
+            .filter(|(_, file)| report.file_group(file) == group)
             .map(|(idx, _)| idx)
             .collect();
 
@@ -6007,9 +6095,10 @@ fn build_sidebar_rows(report: &AnalysisReport, show_mechanical: bool) -> Vec<Sid
             continue;
         }
 
-        let collapsed = lane == ReviewLane::Mechanical && !show_mechanical;
-        rows.push(SidebarRow::LaneHeader {
-            lane,
+        let collapsed = (group == ReviewGroup::Tests && !visibility.tests)
+            || (group == ReviewGroup::Mechanical && !visibility.mechanical);
+        rows.push(SidebarRow::GroupHeader {
+            group,
             file_count: indices.len(),
             collapsed,
         });

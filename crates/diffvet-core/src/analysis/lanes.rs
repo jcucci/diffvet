@@ -11,8 +11,8 @@ use crate::config::{Config, RuleId, RuleSeverity};
 use crate::diff::{DiffLineKind, DiffSet, FileDiff, Hunk, HunkId};
 use crate::rules::helpers::{
     contains_word, hunk_header_looks_like_rust_tests, hunk_line_starts_cfg_test_mod,
-    is_rust_test_line, is_test_file, rust_cfg_test_start_line, single_quote_mode,
-    split_line_code_and_comments,
+    hunk_removed_line_starts_cfg_test_mod, is_rust_test_line, is_test_file, rust_cfg_test_ranges,
+    single_quote_mode, split_line_code_and_comments,
 };
 use crate::rules::tier1::is_sensitive_env_file;
 use crate::rules::tier2::match_symbols;
@@ -22,7 +22,7 @@ use super::mechanical::{FileMechanicalState, MechanicalClassifier};
 use super::moved::{MovedCodeAnalysis, detect_moved_code};
 use super::{
     AnalysisReport, FileAnalysis, FlagReason, HunkAnalysis, HunkSliderShift, ReindentedBlock,
-    ReindentedLinePair, ReviewBudget, ReviewLane,
+    ReindentedLinePair, ReviewBudget, ReviewGroup, ReviewLane,
 };
 
 /// Classifies every [`FileDiff`] and [`Hunk`] in `diff` into [`ReviewLane`] buckets,
@@ -167,10 +167,10 @@ fn classify_file(
     let file_is_security = is_security_sensitive_file(&file.path);
     let file_mechanical_state = mechanical.prepare_file(file, all_files, heuristics);
     let file_mechanical = file_mechanical_state.file_level();
-    let cfg_test_start = if file_is_test {
-        None
+    let inline_test_ranges = if file_is_test {
+        InlineTestRanges::default()
     } else {
-        rust_cfg_test_start_line(file, profile)
+        collect_inline_test_ranges(file, profile, ast_file)
     };
 
     let mut public_api_hunks = if file_is_test {
@@ -204,7 +204,7 @@ fn classify_file(
         file_mechanical_state: &file_mechanical_state,
         mechanical_config,
         unanchored_flag_reasons: &unanchored_file_flag_reasons,
-        cfg_test_start,
+        inline_test_ranges: &inline_test_ranges,
         ast_file,
         moved,
         public_api_hunks: &public_api_hunks,
@@ -216,23 +216,78 @@ fn classify_file(
         hunks.push(classify_hunk(hunk_index, hunk, finding_indices, &hunk_ctx));
     }
 
-    // Aggregate file-level lane, flag reasons, and primary mechanical reason.
-    let mut file_flag_reasons = unanchored_file_flag_reasons;
-    for hunk in &hunks {
+    let (lane, file_flag_reasons, mechanical_reason) = aggregate_file_classification(
+        unanchored_file_flag_reasons,
+        &hunks,
+        file_mechanical,
+        file_is_test,
+    );
+
+    let max_severity = max_severity_for_indices(findings, &file_finding_indices);
+
+    FileAnalysis {
+        file_index,
+        path: file.path.clone(),
+        old_path: file.old_path.clone(),
+        status: file.status,
+        lane,
+        flag_reasons: file_flag_reasons,
+        mechanical_reason,
+        finding_indices: file_finding_indices,
+        max_severity,
+        additions: file.additions(),
+        deletions: file.deletions(),
+        hunks,
+    }
+}
+
+fn aggregate_file_classification(
+    mut file_flag_reasons: Vec<FlagReason>,
+    hunks: &[HunkAnalysis],
+    file_mechanical: Option<crate::analysis::MechanicalReason>,
+    file_is_test: bool,
+) -> (
+    ReviewLane,
+    Vec<FlagReason>,
+    Option<crate::analysis::MechanicalReason>,
+) {
+    // Aggregate file-level flagging signals. `FlagReason::TestModification` is recorded on
+    // test-only files (and test files with substantive/flagged hunks) but does not promote
+    // clean tests into `ReviewLane::Flagged`.
+    for hunk in hunks {
         for &reason in &hunk.flag_reasons {
-            push_unique(&mut file_flag_reasons, reason);
+            if reason.promotes_to_flagged() {
+                push_unique(&mut file_flag_reasons, reason);
+            }
         }
     }
 
-    // Handle 0-hunk files (e.g., binary files, pure renames, newly added empty files).
-    if hunks.is_empty() && file_flag_reasons.is_empty() && file_mechanical.is_none() && file_is_test
-    {
+    let has_flagged_reason = file_flag_reasons.iter().any(|&r| r.promotes_to_flagged());
+
+    let is_test_only_file = if hunks.is_empty() {
+        file_mechanical.is_none() && file_is_test
+    } else {
+        let mut saw_substantive = false;
+        let mut all_substantive_are_tests = true;
+        for hunk in hunks {
+            if hunk.lane != ReviewLane::Mechanical {
+                saw_substantive = true;
+                if !hunk.flag_reasons.contains(&FlagReason::TestModification) {
+                    all_substantive_are_tests = false;
+                    break;
+                }
+            }
+        }
+        saw_substantive && all_substantive_are_tests
+    };
+
+    if is_test_only_file {
         push_unique(&mut file_flag_reasons, FlagReason::TestModification);
     }
 
     file_flag_reasons.sort_unstable();
 
-    let lane = if !file_flag_reasons.is_empty() {
+    let lane = if has_flagged_reason {
         ReviewLane::Flagged
     } else if !hunks.is_empty() {
         // Highest-priority lane among hunks (`Flagged < CoreLogic < Mechanical`).
@@ -255,22 +310,7 @@ fn classify_file(
         }
     });
 
-    let max_severity = max_severity_for_indices(findings, &file_finding_indices);
-
-    FileAnalysis {
-        file_index,
-        path: file.path.clone(),
-        old_path: file.old_path.clone(),
-        status: file.status,
-        lane,
-        flag_reasons: file_flag_reasons,
-        mechanical_reason,
-        finding_indices: file_finding_indices,
-        max_severity,
-        additions: file.additions(),
-        deletions: file.deletions(),
-        hunks,
-    }
+    (lane, file_flag_reasons, mechanical_reason)
 }
 
 fn collect_unanchored_file_flag_reasons(
@@ -311,7 +351,7 @@ struct HunkClassificationContext<'a> {
     file_mechanical_state: &'a FileMechanicalState,
     mechanical_config: &'a crate::config::MechanicalConfig,
     unanchored_flag_reasons: &'a [FlagReason],
-    cfg_test_start: Option<u32>,
+    inline_test_ranges: &'a InlineTestRanges,
     ast_file: Option<&'a AstFileDiff>,
     moved: &'a MovedCodeAnalysis,
     public_api_hunks: &'a HashSet<HunkId>,
@@ -349,13 +389,13 @@ fn classify_hunk(
         }
     }
 
-    // Substantive (non-mechanical) test modifications and public API changes promote to Flagged.
+    // Substantive (non-mechanical) public API changes promote to Flagged; substantive clean test
+    // changes record `FlagReason::TestModification` so they route into `ReviewGroup::Tests`
+    // (with `ReviewLane::CoreLogic`) without auto-promoting into `Flagged`.
     // Purely mechanical hunks (e.g., formatting-only, import-only, or generated snapshots) stay
     // Mechanical unless overridden by an active smell finding or security touch.
     if mechanical_reason.is_none() {
-        if ctx.file_is_test
-            || hunk_touches_inline_test(hunk, ctx.profile, ctx.cfg_test_start, ctx.ast_file)
-        {
+        if ctx.file_is_test || hunk_is_inline_test_only(hunk, ctx.profile, ctx.inline_test_ranges) {
             push_unique(&mut flag_reasons, FlagReason::TestModification);
         }
         if ctx.public_api_hunks.contains(&hunk.id) {
@@ -364,7 +404,8 @@ fn classify_hunk(
     }
 
     flag_reasons.sort_unstable();
-    let lane = if !flag_reasons.is_empty() {
+    let has_flagged_reason = flag_reasons.iter().any(|&r| r.promotes_to_flagged());
+    let lane = if has_flagged_reason {
         ReviewLane::Flagged
     } else if mechanical_reason.is_some() {
         ReviewLane::Mechanical
@@ -640,62 +681,156 @@ fn mark_hunks_exporting_symbol(
     false
 }
 
-fn hunk_touches_inline_test(
+#[derive(Default)]
+struct InlineTestRanges {
+    before: Vec<(u32, u32)>,
+    after: Vec<(u32, u32)>,
+    has_before_source: bool,
+    has_after_source: bool,
+}
+
+fn collect_inline_test_ranges(
+    file: &FileDiff,
+    profile: Option<&crate::rules::LanguageHeuristics>,
+    ast_file: Option<&AstFileDiff>,
+) -> InlineTestRanges {
+    let before_src = file.before_content_utf8();
+    let after_src = file.after_content_utf8();
+
+    let mut before = before_src
+        .map(|src| rust_cfg_test_ranges(src, profile))
+        .unwrap_or_default();
+    let mut after = after_src
+        .map(|src| rust_cfg_test_ranges(src, profile))
+        .unwrap_or_default();
+
+    if let Some(af) = ast_file {
+        if let Some(before_ast) = &af.before {
+            let before_lines: Option<Vec<&str>> = before_src.map(|s| s.lines().collect());
+            for tf in &before_ast.test_functions {
+                before.push(expand_test_fn_span_with_attributes(
+                    tf.span.start_line,
+                    tf.span.end_line,
+                    before_lines.as_deref(),
+                ));
+            }
+        }
+        let after_lines: Option<Vec<&str>> = after_src.map(|s| s.lines().collect());
+        for tf in &af.after.test_functions {
+            after.push(expand_test_fn_span_with_attributes(
+                tf.span.start_line,
+                tf.span.end_line,
+                after_lines.as_deref(),
+            ));
+        }
+    }
+
+    InlineTestRanges {
+        before,
+        after,
+        has_before_source: before_src.is_some(),
+        has_after_source: after_src.is_some(),
+    }
+}
+
+/// Extends an AST `@test_fn` line span upward across directly attached test attributes or
+/// decorators (such as Rust `#[test]`, Python `@pytest.mark...`, Java/Kotlin `@Test`, or
+/// C# `[Fact]`) so adding or editing a standalone inline test function covers its attribute lines.
+fn expand_test_fn_span_with_attributes(
+    start_line: u32,
+    end_line: u32,
+    lines: Option<&[&str]>,
+) -> (u32, u32) {
+    let Some(lines) = lines else {
+        return (start_line, end_line);
+    };
+    let mut start = start_line;
+    while start > 1 {
+        let Some(prev) = lines.get(usize::try_from(start - 2).unwrap_or(usize::MAX)) else {
+            break;
+        };
+        let trimmed = prev.trim();
+        let is_attr_or_decorator = trimmed.starts_with("#[")
+            || trimmed.starts_with('@')
+            || (trimmed.starts_with('[') && trimmed.ends_with(']'));
+        if is_attr_or_decorator {
+            start -= 1;
+        } else {
+            break;
+        }
+    }
+    (start, end_line)
+}
+
+fn line_in_ranges(line_no: u32, ranges: &[(u32, u32)]) -> bool {
+    ranges
+        .iter()
+        .any(|&(start, end)| line_no >= start && line_no <= end)
+}
+
+/// Returns `true` when `hunk` contains at least one non-blank changed line and every non-blank
+/// changed line lies inside an inline test scope (such as a Rust `#[cfg(test)] mod ...` block or
+/// an AST `@test_fn` function). Mixed hunks that touch both production code and inline tests
+/// return `false` so production edits never route into `ReviewGroup::Tests`.
+fn hunk_is_inline_test_only(
     hunk: &Hunk,
     profile: Option<&crate::rules::LanguageHeuristics>,
-    cfg_test_start: Option<u32>,
-    ast_file: Option<&AstFileDiff>,
+    ranges: &InlineTestRanges,
 ) -> bool {
-    if let Some(af) = ast_file {
-        let touches_after_test = af.after.test_functions.iter().any(|tf| {
-            hunk.lines.iter().any(|line| {
-                line.kind == DiffLineKind::Added
-                    && line
-                        .new_line_no
-                        .is_some_and(|ln| ln >= tf.span.start_line && ln <= tf.span.end_line)
-            })
-        });
-        if touches_after_test {
-            return true;
-        }
-        let touches_before_test = af.before.as_ref().is_some_and(|before| {
-            before.test_functions.iter().any(|tf| {
-                hunk.lines.iter().any(|line| {
-                    line.kind == DiffLineKind::Removed
-                        && line
-                            .old_line_no
-                            .is_some_and(|ln| ln >= tf.span.start_line && ln <= tf.span.end_line)
-                })
-            })
-        });
-        if touches_before_test {
-            return true;
-        }
-    }
+    let mut saw_non_blank_change = false;
+    let mut saw_after_cfg_test = false;
+    let mut saw_before_cfg_test = false;
+    let header_is_rust_tests = hunk_header_looks_like_rust_tests(profile, hunk);
 
-    if hunk_header_looks_like_rust_tests(profile, hunk) {
-        return true;
-    }
-
-    let mut saw_cfg_test = false;
     for (idx, line) in hunk.lines.iter().enumerate() {
         if line.kind != DiffLineKind::Removed && hunk_line_starts_cfg_test_mod(profile, hunk, idx) {
-            saw_cfg_test = true;
+            saw_after_cfg_test = true;
         }
-        if line.kind != DiffLineKind::Context
-            && is_rust_test_line(
-                profile,
-                hunk,
-                cfg_test_start,
-                line.new_line_no,
-                saw_cfg_test,
-            )
+        if line.kind != DiffLineKind::Added
+            && hunk_removed_line_starts_cfg_test_mod(profile, hunk, idx)
         {
-            return true;
+            saw_before_cfg_test = true;
+        }
+
+        if line.kind == DiffLineKind::Context || line.content.trim().is_empty() {
+            continue;
+        }
+
+        saw_non_blank_change = true;
+        let in_test = match line.kind {
+            DiffLineKind::Added => {
+                if line
+                    .new_line_no
+                    .is_some_and(|ln| line_in_ranges(ln, &ranges.after))
+                {
+                    true
+                } else if !ranges.has_after_source {
+                    is_rust_test_line(profile, hunk, None, line.new_line_no, saw_after_cfg_test)
+                } else {
+                    false
+                }
+            }
+            DiffLineKind::Removed => {
+                if line
+                    .old_line_no
+                    .is_some_and(|ln| line_in_ranges(ln, &ranges.before))
+                {
+                    true
+                } else if !ranges.has_before_source {
+                    header_is_rust_tests || saw_before_cfg_test
+                } else {
+                    false
+                }
+            }
+            DiffLineKind::Context => true,
+        };
+
+        if !in_test {
+            return false;
         }
     }
 
-    false
+    saw_non_blank_change
 }
 
 /// Returns `true` when `path` is a sensitive environment, private key, or credential file.
@@ -750,37 +885,43 @@ fn push_unique<T: PartialEq>(vec: &mut Vec<T>, item: T) {
     }
 }
 
-/// Orders files across lanes (`Flagged` -> `CoreLogic` -> `Mechanical`), and within each lane:
-/// - `Flagged`: highest finding severity desc -> highest-priority flag reason -> finding count desc -> module proximity
-/// - `CoreLogic`: module/directory proximity (directory segments, module entrypoints first, stem, filename)
+/// Orders files across groups (`Flagged` -> `CoreLogic` -> `Tests` -> `Mechanical`), and within
+/// each group:
+/// - `Flagged`: highest finding severity desc -> highest-priority flagging reason -> finding count desc -> module proximity
+/// - `CoreLogic` & `Tests`: module/directory proximity (directory segments, module entrypoints first, stem, filename)
 /// - `Mechanical`: grouped by [`MechanicalReason`], then module/directory proximity
 fn sort_files_by_review_priority(files: &mut Vec<FileAnalysis>) {
-    let mut keyed: Vec<(FileAnalysis, ModuleProximityKey)> = files
+    let mut keyed: Vec<(FileAnalysis, ReviewGroup, ModuleProximityKey)> = files
         .drain(..)
         .map(|file| {
+            let group = file.review_group();
             let key = module_proximity_key(&file.path);
-            (file, key)
+            (file, group, key)
         })
         .collect();
 
-    keyed.sort_by(|(a, a_key), (b, b_key)| {
-        a.lane.cmp(&b.lane).then_with(|| match a.lane {
-            ReviewLane::Flagged => Reverse(a.max_severity)
-                .cmp(&Reverse(b.max_severity))
-                .then_with(|| a.flag_reasons.first().cmp(&b.flag_reasons.first()))
-                .then_with(|| {
-                    Reverse(a.finding_indices.len()).cmp(&Reverse(b.finding_indices.len()))
-                })
-                .then_with(|| a_key.cmp(b_key)),
-            ReviewLane::CoreLogic => a_key.cmp(b_key),
-            ReviewLane::Mechanical => a
+    keyed.sort_by(|(a, a_group, a_key), (b, b_group, b_key)| {
+        a_group.cmp(b_group).then_with(|| match a_group {
+            ReviewGroup::Flagged => {
+                let a_reason = a.flag_reasons.iter().find(|r| r.promotes_to_flagged());
+                let b_reason = b.flag_reasons.iter().find(|r| r.promotes_to_flagged());
+                Reverse(a.max_severity)
+                    .cmp(&Reverse(b.max_severity))
+                    .then_with(|| a_reason.cmp(&b_reason))
+                    .then_with(|| {
+                        Reverse(a.finding_indices.len()).cmp(&Reverse(b.finding_indices.len()))
+                    })
+                    .then_with(|| a_key.cmp(b_key))
+            }
+            ReviewGroup::CoreLogic | ReviewGroup::Tests => a_key.cmp(b_key),
+            ReviewGroup::Mechanical => a
                 .mechanical_reason
                 .cmp(&b.mechanical_reason)
                 .then_with(|| a_key.cmp(b_key)),
         })
     });
 
-    files.extend(keyed.into_iter().map(|(file, _)| file));
+    files.extend(keyed.into_iter().map(|(file, _, _)| file));
 }
 
 /// Deterministic sort key grouping files cleanly by module/directory proximity, placing

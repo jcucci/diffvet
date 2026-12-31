@@ -1,4 +1,4 @@
-//! Risk-grouped file sidebar widget (`Flagged`, `Core Logic`, and `Mechanical` lanes).
+//! Risk-grouped file sidebar widget (`Flagged`, `Core Logic`, `Tests`, and `Mechanical` groups).
 //!
 //! Layout design (Issue #51):
 //! - Keeps 1 line per file without a nested tree: `<progress> <filename>  <dir-hint>  <badge>`.
@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
-use diffvet_core::{FileAnalysis, ReviewLane, RuleSeverity};
+use diffvet_core::{FileAnalysis, ReviewGroup, RuleSeverity};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
@@ -145,7 +145,19 @@ fn build_rendered_sidebar_lines(
                 file_count,
                 collapsed,
             } => {
-                rendered_lines.push(render_lane_header(lane, file_count, collapsed, theme));
+                rendered_lines.push(render_group_header(
+                    ReviewGroup::from(lane),
+                    file_count,
+                    collapsed,
+                    theme,
+                ));
+            }
+            SidebarRow::GroupHeader {
+                group,
+                file_count,
+                collapsed,
+            } => {
+                rendered_lines.push(render_group_header(group, file_count, collapsed, theme));
             }
             SidebarRow::File { analysis_index } => {
                 if let Some(file) = state.report().files.get(analysis_index) {
@@ -181,8 +193,8 @@ fn build_rendered_sidebar_lines(
     rendered_lines
 }
 
-fn render_lane_header(
-    lane: ReviewLane,
+fn render_group_header(
+    group: ReviewGroup,
     file_count: usize,
     collapsed: bool,
     theme: &ResolvedTheme,
@@ -195,7 +207,10 @@ fn render_lane_header(
     };
 
     Line::from(vec![
-        Span::styled(format!("{icon} {}", lane.as_str()), theme.lane_style(lane)),
+        Span::styled(
+            format!("{icon} {}", group.as_str()),
+            theme.group_style(group),
+        ),
         Span::styled(suffix, theme.muted_style()),
     ])
 }
@@ -772,7 +787,7 @@ fn tokenize_path_for_wrapping(path: &str) -> Vec<&str> {
 mod tests {
     use std::path::PathBuf;
 
-    use diffvet_core::{FileStatus, ThemeConfig, ThemePreset};
+    use diffvet_core::{FileStatus, ReviewLane, ThemeConfig, ThemePreset};
 
     use super::*;
 

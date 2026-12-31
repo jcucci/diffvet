@@ -27,7 +27,7 @@ use common::{buffer_to_text, render_to_buffer};
 use input::type_text as type_keys;
 use patch::state_from_patch;
 
-const DEEP_PATH: &str = "crates/diffvet-core/src/rules/tier2/test_assertion_drop.rs";
+const DEEP_PATH: &str = "crates/diffvet-core/src/rules/tier2/err_swallowed_catch.rs";
 const WIDE_MARKER: &str = "WIDE_DIFF_TAIL_TOKEN";
 
 fn wide_and_deep_patch() -> String {
@@ -197,17 +197,17 @@ fn grow_and_shrink_sidebar_with_counts_clamping_and_terminal_resize_recovery() {
     let initial_text = buffer_to_text(&render_to_buffer(&mut state, 120, 24));
     assert_eq!(state.effective_sidebar_width(120), 36);
     assert!(
-        initial_text.contains("○ test_assertion_drop.rs tier2"),
+        initial_text.contains("○ err_swallowed_catch.rs tier2"),
         "default 36-col sidebar should show filename first + compact dir hint:\n{initial_text}"
     );
     assert!(
-        !initial_text.contains("○ test_assertion_drop.rs  crates/diffvet-core/src/rules/tier2"),
+        !initial_text.contains("○ err_swallowed_catch.rs  crates/diffvet-core/src/rules/tier2"),
         "sidebar should not yet fit full parent dir inline at 36 cols:\n{initial_text}"
     );
     // Even without widening, the full path wraps cleanly in the sidebar footer.
     assert!(
         initial_text.contains("crates/diffvet-core/src/rules/")
-            && initial_text.contains("tier2/test_assertion_drop.rs"),
+            && initial_text.contains("tier2/err_swallowed_catch.rs"),
         "pinned sidebar footer should show full selected path without widening:\n{initial_text}"
     );
 
@@ -220,7 +220,7 @@ fn grow_and_shrink_sidebar_with_counts_clamping_and_terminal_resize_recovery() {
 
     let wide_sidebar_text = buffer_to_text(&render_to_buffer(&mut state, 120, 24));
     assert!(
-        wide_sidebar_text.contains("○ test_assertion_drop.rs  crates/diffvet-core/src/rules/tier2"),
+        wide_sidebar_text.contains("○ err_swallowed_catch.rs  crates/diffvet-core/src/rules/tier2"),
         "widened 68-col sidebar should render filename + full parent directory:\n{wide_sidebar_text}"
     );
 

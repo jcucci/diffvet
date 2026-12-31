@@ -27,13 +27,17 @@ pub use moved::{HunkMoveProvenance, MoveDirection, MoveKind, MovedBlockKind, Mov
 /// Risk-ordered review lane assigned to every file and hunk in a diff.
 ///
 /// Variants are ordered from highest review priority to lowest (`Flagged < CoreLogic < Mechanical`).
+///
+/// For the four-way review grouping that separates clean test changes into a dedicated `Tests`
+/// section between `Core Logic` and `Mechanical`, see [`ReviewGroup`] and
+/// [`AnalysisReport::file_group`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ReviewLane {
-    /// High-risk hunks/files with active smell findings, security/secret touches, test
-    /// modifications, or public API changes.
+    /// High-risk hunks/files with active smell findings, security/secret touches, or public API
+    /// changes.
     Flagged,
-    /// Substantive source edits ordered cleanly by module/directory proximity.
+    /// Substantive source and test edits ordered cleanly by module/directory proximity.
     CoreLogic,
     /// Low-signal churn auto-collapsible unless overridden by a higher-priority signal.
     Mechanical,
@@ -54,6 +58,116 @@ impl ReviewLane {
 impl fmt::Display for ReviewLane {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
+    }
+}
+
+/// Risk-ordered review group separating clean test changes from production logic and flagged risk.
+///
+/// Variants are ordered from highest review priority to lowest
+/// (`Flagged < CoreLogic < Tests < Mechanical`).
+///
+/// Introduced in `v1.1.0` as a SemVer-compatible refinement of [`ReviewLane`]: clean test files
+/// and inline-test-only edits remain [`ReviewLane::CoreLogic`] while classifying into
+/// [`ReviewGroup::Tests`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReviewGroup {
+    /// High-risk hunks/files with active smell findings, security/secret touches, or public API
+    /// changes (including test files/hunks with active findings or security touches).
+    Flagged,
+    /// Substantive production code edits ordered cleanly by module/directory proximity.
+    CoreLogic,
+    /// Substantive, clean test file edits and production files whose only non-mechanical changes
+    /// are inside inline test blocks (e.g., Rust `#[cfg(test)]` or AST `@test_fn`).
+    Tests,
+    /// Low-signal churn auto-collapsible unless overridden by a higher-priority signal.
+    Mechanical,
+}
+
+impl ReviewGroup {
+    /// Complete review-priority ordering of all review groups.
+    pub const ALL: &[Self] = &[
+        Self::Flagged,
+        Self::CoreLogic,
+        Self::Tests,
+        Self::Mechanical,
+    ];
+
+    /// Human-readable display label for CLI reports and TUI headers.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Flagged => "Flagged",
+            Self::CoreLogic => "Core Logic",
+            Self::Tests => "Tests",
+            Self::Mechanical => "Mechanical",
+        }
+    }
+
+    /// Underlying coarse [`ReviewLane`] corresponding to this group.
+    #[must_use]
+    pub const fn lane(self) -> ReviewLane {
+        match self {
+            Self::Flagged => ReviewLane::Flagged,
+            Self::CoreLogic | Self::Tests => ReviewLane::CoreLogic,
+            Self::Mechanical => ReviewLane::Mechanical,
+        }
+    }
+}
+
+impl From<ReviewLane> for ReviewGroup {
+    fn from(lane: ReviewLane) -> Self {
+        match lane {
+            ReviewLane::Flagged => Self::Flagged,
+            ReviewLane::CoreLogic => Self::CoreLogic,
+            ReviewLane::Mechanical => Self::Mechanical,
+        }
+    }
+}
+
+impl fmt::Display for ReviewGroup {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// File, hunk, and changed-line counts for a single [`ReviewGroup`].
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+pub struct ReviewGroupCounts {
+    /// Number of files classified into this group.
+    pub files: usize,
+    /// Number of hunks classified into this group.
+    pub hunks: usize,
+    /// Total changed lines (`+` and `-`) belonging to hunks in this group.
+    pub loc: usize,
+}
+
+/// Aggregated file, hunk, and changed-line counts across all four [`ReviewGroup`] buckets.
+#[non_exhaustive]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+pub struct ReviewGroupSummary {
+    /// Counts for [`ReviewGroup::Flagged`].
+    pub flagged: ReviewGroupCounts,
+    /// Counts for [`ReviewGroup::CoreLogic`] (excluding [`ReviewGroup::Tests`]).
+    pub core_logic: ReviewGroupCounts,
+    /// Counts for [`ReviewGroup::Tests`].
+    pub tests: ReviewGroupCounts,
+    /// Counts for [`ReviewGroup::Mechanical`].
+    pub mechanical: ReviewGroupCounts,
+}
+
+impl ReviewGroupSummary {
+    /// Returns the [`ReviewGroupCounts`] for `group`.
+    #[must_use]
+    pub const fn counts(&self, group: ReviewGroup) -> ReviewGroupCounts {
+        match group {
+            ReviewGroup::Flagged => self.flagged,
+            ReviewGroup::CoreLogic => self.core_logic,
+            ReviewGroup::Tests => self.tests,
+            ReviewGroup::Mechanical => self.mechanical,
+        }
     }
 }
 
@@ -101,7 +215,8 @@ impl fmt::Display for MechanicalReason {
     }
 }
 
-/// Reason a hunk or file was promoted into the [`ReviewLane::Flagged`] lane.
+/// Classification signal explaining why a hunk or file was promoted into [`ReviewLane::Flagged`]
+/// or classified into [`ReviewGroup::Tests`].
 #[non_exhaustive]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -111,6 +226,9 @@ pub enum FlagReason {
     /// Touches a sensitive environment, private key, credential, or security-flagged target.
     SecurityTouch,
     /// Modifies a test file or inline test function/module.
+    ///
+    /// Clean test modifications route into [`ReviewGroup::Tests`] (with
+    /// [`ReviewLane::CoreLogic`]) rather than auto-promoting into [`ReviewLane::Flagged`].
     TestModification,
     /// Adds, removes, changes visibility of, or alters the signature of a public API symbol.
     PublicApiChange,
@@ -126,6 +244,12 @@ impl FlagReason {
             Self::TestModification => "test modification",
             Self::PublicApiChange => "public API change",
         }
+    }
+
+    /// Returns `true` when this signal promotes a hunk or file into [`ReviewLane::Flagged`].
+    #[must_use]
+    pub const fn promotes_to_flagged(self) -> bool {
+        !matches!(self, Self::TestModification)
     }
 }
 
@@ -227,8 +351,11 @@ pub struct HunkAnalysis {
     pub hunk_id: HunkId,
     /// Assigned review lane (`Flagged`, `CoreLogic`, or `Mechanical`).
     pub lane: ReviewLane,
-    /// Deduplicated, priority-ordered reasons this hunk was promoted to `Flagged`
-    /// (empty unless `lane == ReviewLane::Flagged`).
+    /// Deduplicated, priority-ordered classification reasons for this hunk.
+    ///
+    /// Includes flagging signals (`SmellFinding`, `SecurityTouch`, `PublicApiChange`) when
+    /// `lane == ReviewLane::Flagged`, and [`FlagReason::TestModification`] on substantive test
+    /// hunks (which classify into [`ReviewGroup::Tests`] unless also flagged).
     pub flag_reasons: Vec<FlagReason>,
     /// Mechanical classifier matched by this hunk, if any.
     ///
@@ -265,6 +392,25 @@ pub struct HunkAnalysis {
     pub move_provenance: Vec<HunkMoveProvenance>,
 }
 
+impl HunkAnalysis {
+    /// Returns the four-way [`ReviewGroup`] (`Flagged`, `CoreLogic`, `Tests`, or `Mechanical`)
+    /// assigned to this hunk.
+    #[must_use]
+    pub fn review_group(&self) -> ReviewGroup {
+        match self.lane {
+            ReviewLane::Flagged => ReviewGroup::Flagged,
+            ReviewLane::Mechanical => ReviewGroup::Mechanical,
+            ReviewLane::CoreLogic => {
+                if self.flag_reasons.contains(&FlagReason::TestModification) {
+                    ReviewGroup::Tests
+                } else {
+                    ReviewGroup::CoreLogic
+                }
+            }
+        }
+    }
+}
+
 /// Risk-lane classification and metadata for a single [`crate::FileDiff`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FileAnalysis {
@@ -278,8 +424,11 @@ pub struct FileAnalysis {
     pub status: FileStatus,
     /// Assigned review lane (`Flagged` > `CoreLogic` > `Mechanical`).
     pub lane: ReviewLane,
-    /// Deduplicated, priority-ordered reasons this file was promoted to `Flagged`
-    /// (empty unless `lane == ReviewLane::Flagged`).
+    /// Deduplicated, priority-ordered classification reasons for this file.
+    ///
+    /// Includes flagging signals (`SmellFinding`, `SecurityTouch`, `PublicApiChange`) when
+    /// `lane == ReviewLane::Flagged`, and [`FlagReason::TestModification`] when the file is
+    /// classified as a test-only change.
     pub flag_reasons: Vec<FlagReason>,
     /// Primary mechanical reason when this file matched a file-level mechanical classifier
     /// or all of its hunks were classified as mechanical.
@@ -295,6 +444,49 @@ pub struct FileAnalysis {
     pub deletions: usize,
     /// Per-hunk classifications in original source order within the file.
     pub hunks: Vec<HunkAnalysis>,
+}
+
+impl FileAnalysis {
+    /// Returns the four-way [`ReviewGroup`] (`Flagged`, `CoreLogic`, `Tests`, or `Mechanical`)
+    /// assigned to this file.
+    ///
+    /// - Files in [`ReviewLane::Flagged`] always classify as [`ReviewGroup::Flagged`].
+    /// - Files in [`ReviewLane::Mechanical`] always classify as [`ReviewGroup::Mechanical`].
+    /// - Files in [`ReviewLane::CoreLogic`] classify as [`ReviewGroup::Tests`] when every
+    ///   non-mechanical hunk is a test modification (or, for 0-hunk files, when the file carries
+    ///   [`FlagReason::TestModification`]); mixed production + inline-test files stay in
+    ///   [`ReviewGroup::CoreLogic`].
+    #[must_use]
+    pub fn review_group(&self) -> ReviewGroup {
+        match self.lane {
+            ReviewLane::Flagged => ReviewGroup::Flagged,
+            ReviewLane::Mechanical => ReviewGroup::Mechanical,
+            ReviewLane::CoreLogic => {
+                let mut saw_substantive_hunk = false;
+                let mut all_substantive_are_tests = true;
+                for hunk in &self.hunks {
+                    if hunk.lane != ReviewLane::Mechanical {
+                        saw_substantive_hunk = true;
+                        if !hunk.flag_reasons.contains(&FlagReason::TestModification) {
+                            all_substantive_are_tests = false;
+                            break;
+                        }
+                    }
+                }
+                if saw_substantive_hunk {
+                    if all_substantive_are_tests {
+                        ReviewGroup::Tests
+                    } else {
+                        ReviewGroup::CoreLogic
+                    }
+                } else if self.flag_reasons.contains(&FlagReason::TestModification) {
+                    ReviewGroup::Tests
+                } else {
+                    ReviewGroup::CoreLogic
+                }
+            }
+        }
+    }
 }
 
 /// Review Budget summary metrics framing the size and signal-to-noise ratio of a diff.
@@ -364,7 +556,7 @@ pub struct AnalysisReport {
     /// All active smell findings sorted deterministically.
     pub findings: Vec<Finding>,
     /// Per-file lane and hunk classifications ordered by review priority:
-    /// `Flagged` -> `CoreLogic` (module/directory proximity) -> `Mechanical`.
+    /// `Flagged` -> `CoreLogic` -> `Tests` -> `Mechanical`.
     pub files: Vec<FileAnalysis>,
     /// Review Budget summary metrics for CLI reports and TUI headers/recaps.
     pub budget: ReviewBudget,
@@ -383,6 +575,61 @@ impl AnalysisReport {
     /// Iterates over all analyzed files assigned to `lane` in prioritized review order.
     pub fn files_in_lane(&self, lane: ReviewLane) -> impl Iterator<Item = &FileAnalysis> {
         self.files.iter().filter(move |file| file.lane == lane)
+    }
+
+    /// Returns the four-way [`ReviewGroup`] assigned to `file`.
+    #[must_use]
+    pub fn file_group(&self, file: &FileAnalysis) -> ReviewGroup {
+        file.review_group()
+    }
+
+    /// Returns the four-way [`ReviewGroup`] assigned to `hunk`.
+    #[must_use]
+    pub fn hunk_group(&self, hunk: &HunkAnalysis) -> ReviewGroup {
+        hunk.review_group()
+    }
+
+    /// Iterates over all analyzed files assigned to `group` in prioritized review order.
+    pub fn files_in_group(&self, group: ReviewGroup) -> impl Iterator<Item = &FileAnalysis> {
+        self.files
+            .iter()
+            .filter(move |file| self.file_group(file) == group)
+    }
+
+    /// Computes file, hunk, and changed-line summary counts across all four [`ReviewGroup`]s.
+    #[must_use]
+    pub fn group_summary(&self) -> ReviewGroupSummary {
+        let mut summary = ReviewGroupSummary::default();
+        for file in &self.files {
+            match self.file_group(file) {
+                ReviewGroup::Flagged => summary.flagged.files += 1,
+                ReviewGroup::CoreLogic => summary.core_logic.files += 1,
+                ReviewGroup::Tests => summary.tests.files += 1,
+                ReviewGroup::Mechanical => summary.mechanical.files += 1,
+            }
+            for hunk in &file.hunks {
+                let loc = hunk.additions + hunk.deletions;
+                match self.hunk_group(hunk) {
+                    ReviewGroup::Flagged => {
+                        summary.flagged.hunks += 1;
+                        summary.flagged.loc += loc;
+                    }
+                    ReviewGroup::CoreLogic => {
+                        summary.core_logic.hunks += 1;
+                        summary.core_logic.loc += loc;
+                    }
+                    ReviewGroup::Tests => {
+                        summary.tests.hunks += 1;
+                        summary.tests.loc += loc;
+                    }
+                    ReviewGroup::Mechanical => {
+                        summary.mechanical.hunks += 1;
+                        summary.mechanical.loc += loc;
+                    }
+                }
+            }
+        }
+        summary
     }
 
     /// Looks up the [`FileAnalysis`] for repository-relative `path`, if present.
@@ -423,8 +670,8 @@ impl AnalysisReport {
     }
 
     /// Returns all hunks across the diff ordered as a risk-prioritized review queue:
-    /// `Flagged` hunks first, then `CoreLogic` hunks, then `Mechanical` hunks, preserving
-    /// file priority order and top-to-bottom source order within each file.
+    /// `Flagged` hunks first, then `CoreLogic` hunks, then `Tests` hunks, then `Mechanical`
+    /// hunks, preserving file priority order and top-to-bottom source order within each file.
     #[must_use]
     pub fn review_queue(&self) -> Vec<(&FileAnalysis, &HunkAnalysis)> {
         let mut queue: Vec<(&FileAnalysis, &HunkAnalysis)> = self
@@ -432,7 +679,7 @@ impl AnalysisReport {
             .iter()
             .flat_map(|file| file.hunks.iter().map(move |hunk| (file, hunk)))
             .collect();
-        queue.sort_by_key(|&(_, hunk)| hunk.lane);
+        queue.sort_by_key(|&(_, hunk)| self.hunk_group(hunk));
         queue
     }
 }
