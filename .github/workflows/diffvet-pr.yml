@@ -82,7 +82,7 @@ jobs:
     timeout-minutes: 10
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
 
@@ -314,7 +314,7 @@ jobs:
 
       - name: Upload SARIF report to GitHub Code Scanning
         if: inputs.upload-sarif && steps.check.outputs.sarif-file != ''
-        uses: github/codeql-action/upload-sarif@6c5e0c29fc5fd9142d11e4ec66d615dd8aeeb0fc # v3
+        uses: github/codeql-action/upload-sarif@107d1bed955603d0450c957e04541fd3660ec063 # v3
         with:
           sarif_file: ${{ steps.check.outputs.sarif-file }}
           category: ${{ inputs.sarif-category }}
