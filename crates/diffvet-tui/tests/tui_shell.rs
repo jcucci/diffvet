@@ -907,3 +907,277 @@ fn dedicated_tests_group_styles_all_five_presets_and_supports_theme_and_keymap_o
     });
     assert!(!custom_state.show_tests());
 }
+
+#[cfg(test)]
+mod status_indicator_helpers {
+    use std::path::PathBuf;
+
+    use diffvet_core::{
+        Config, DiffLayout, DiffSet, FileDiff, FileStatus, KeyStroke, RuleEngine, ThemePreset,
+        parse_unified_diff,
+    };
+    use diffvet_tui::{AppState, ResolvedTheme, ReviewSessionInput};
+    use ratatui::buffer::Buffer;
+    use ratatui::style::{Modifier, Style};
+
+    use super::{buffer_to_text, find_substring_cell_pos, render_to_buffer};
+
+    pub fn build_all_statuses_state(config: Config) -> AppState {
+        let patch = concat!(
+            "diff --git a/src/new_module.rs b/src/new_module.rs\n",
+            "new file mode 100644\n",
+            "index 0000000..1111111\n",
+            "--- /dev/null\n",
+            "+++ b/src/new_module.rs\n",
+            "@@ -0,0 +1,3 @@\n",
+            "+pub fn greet(name: &str) -> String {\n",
+            "+    format!(\"hi {name}\")\n",
+            "+}\n",
+            "diff --git a/src/existing.rs b/src/existing.rs\n",
+            "index 2222222..3333333 100644\n",
+            "--- a/src/existing.rs\n",
+            "+++ b/src/existing.rs\n",
+            "@@ -1,3 +1,3 @@\n",
+            " pub fn calc(x: i32) -> i32 {\n",
+            "-    x + 1\n",
+            "+    x * 2\n",
+            " }\n",
+            "diff --git a/src/obsolete.rs b/src/obsolete.rs\n",
+            "deleted file mode 100644\n",
+            "index 4444444..0000000\n",
+            "--- a/src/obsolete.rs\n",
+            "+++ /dev/null\n",
+            "@@ -1,3 +0,0 @@\n",
+            "-pub fn legacy() -> i32 {\n",
+            "-    42\n",
+            "-}\n",
+            "diff --git a/src/old_name.rs b/src/renamed.rs\n",
+            "similarity index 80%\n",
+            "rename from src/old_name.rs\n",
+            "rename to src/renamed.rs\n",
+            "--- a/src/old_name.rs\n",
+            "+++ b/src/renamed.rs\n",
+            "@@ -1,3 +1,3 @@\n",
+            " pub fn helper() -> i32 {\n",
+            "-    1\n",
+            "+    2\n",
+            " }\n",
+        );
+
+        let mut files = parse_unified_diff(patch.as_bytes()).unwrap();
+        for file in &mut files {
+            match file.path.to_str() {
+                Some("src/new_module.rs") => file.set_contents(
+                    None,
+                    Some(
+                        b"pub fn greet(name: &str) -> String {\n    format!(\"hi {name}\")\n}\n"
+                            .to_vec(),
+                    ),
+                ),
+                Some("src/existing.rs") => file.set_contents(
+                    Some(b"pub fn calc(x: i32) -> i32 {\n    x + 1\n}\n".to_vec()),
+                    Some(b"pub fn calc(x: i32) -> i32 {\n    x * 2\n}\n".to_vec()),
+                ),
+                Some("src/obsolete.rs") => file.set_contents(
+                    Some(b"pub fn legacy() -> i32 {\n    42\n}\n".to_vec()),
+                    None,
+                ),
+                Some("src/renamed.rs") => file.set_contents(
+                    Some(b"pub fn helper() -> i32 {\n    1\n}\n".to_vec()),
+                    Some(b"pub fn helper() -> i32 {\n    2\n}\n".to_vec()),
+                ),
+                _ => {}
+            }
+        }
+        files.push(FileDiff::new(
+            PathBuf::from("assets/icon.png"),
+            None,
+            FileStatus::Binary,
+            Vec::new(),
+        ));
+
+        let diff = DiffSet::new("working tree", None, files);
+        let report = RuleEngine::with_all_defaults().analyze_report(&diff, &config);
+        AppState::new(ReviewSessionInput::new(diff, report, config))
+    }
+
+    fn assert_title_tag_style(buf: &Buffer, title_needle: &str, expected: Style, context: &str) {
+        let (tx, ty) = find_substring_cell_pos(buf, title_needle)
+            .unwrap_or_else(|| panic!("{context}: missing title tag `{title_needle}`"));
+        let cell = &buf[(tx + 1, ty)];
+        assert_eq!(Some(cell.fg), expected.fg, "{context}: title fg mismatch");
+        assert_eq!(
+            cell.modifier.contains(Modifier::BOLD),
+            expected.add_modifier.contains(Modifier::BOLD),
+            "{context}: title bold mismatch"
+        );
+    }
+
+    fn assert_sidebar_status_cells(
+        buf: &Buffer,
+        sidebar_needle: &str,
+        status: FileStatus,
+        theme: &ResolvedTheme,
+        preset: ThemePreset,
+    ) {
+        let expected_sel = theme.selected_file_status_style(status);
+        let (sx, sy) = find_substring_cell_pos(buf, sidebar_needle).expect("selected sidebar row");
+        let sel_cell = &buf[(sx + 2, sy)];
+        assert_eq!(
+            Some(sel_cell.fg),
+            expected_sel.fg,
+            "preset={preset:?} status={status:?} selected sidebar fg"
+        );
+        assert_eq!(
+            Some(sel_cell.bg),
+            expected_sel.bg,
+            "preset={preset:?} status={status:?} selected sidebar bg"
+        );
+        assert_ne!(
+            sel_cell.fg, sel_cell.bg,
+            "preset={preset:?} status={status:?} selected sidebar contrast"
+        );
+
+        let (unsel_needle, unsel_status) = if status == FileStatus::Added {
+            ("○ D obsolete.rs", FileStatus::Deleted)
+        } else {
+            ("○ A new_module.rs", FileStatus::Added)
+        };
+        let (ux, uy) = find_substring_cell_pos(buf, unsel_needle).expect("unselected sidebar row");
+        let unsel_cell = &buf[(ux + 2, uy)];
+        let expected_unsel = theme.file_status_style(unsel_status);
+        assert_eq!(
+            Some(unsel_cell.fg),
+            expected_unsel.fg,
+            "preset={preset:?} unselected {unsel_status:?} sidebar fg"
+        );
+        assert!(
+            unsel_cell.modifier.contains(Modifier::BOLD),
+            "preset={preset:?} unselected {unsel_status:?} should be bold"
+        );
+    }
+
+    pub fn assert_selected_file_status_across_modes(
+        state: &mut AppState,
+        theme: &ResolvedTheme,
+        preset: ThemePreset,
+    ) {
+        let status = state
+            .selected_file_analysis()
+            .expect("selected file")
+            .status;
+        let (sidebar_needle, title_needle) = match status {
+            FileStatus::Added => ("○ A new_module.rs", "[A]"),
+            FileStatus::Modified => ("○ M existing.rs", "[M]"),
+            FileStatus::Deleted => ("○ D obsolete.rs", "[D]"),
+            FileStatus::Renamed => ("○ R renamed.rs", "[R]"),
+            FileStatus::Binary => ("· B icon.png", "[BIN]"),
+            _ => unreachable!("unexpected FileStatus variant"),
+        };
+        let expected_title = theme.file_status_style(status);
+
+        // 1. Unified mode + sidebar selected/unselected cell verification.
+        let unified_buf = render_to_buffer(state, 140, 28);
+        assert_sidebar_status_cells(&unified_buf, sidebar_needle, status, theme, preset);
+        assert_title_tag_style(
+            &unified_buf,
+            title_needle,
+            expected_title,
+            &format!("preset={preset:?} status={status:?} unified"),
+        );
+
+        // 2. Side-by-side split mode (`S`).
+        state.handle_key_stroke(KeyStroke::char('S'));
+        assert_eq!(state.diff_layout(), DiffLayout::SideBySide);
+        let split_buf = render_to_buffer(state, 140, 28);
+        let split_text = buffer_to_text(&split_buf);
+        assert!(
+            split_text.contains("[SPLIT]"),
+            "preset={preset:?} status={status:?} missing [SPLIT] badge:\n{split_text}"
+        );
+        assert_title_tag_style(
+            &split_buf,
+            title_needle,
+            expected_title,
+            &format!("preset={preset:?} status={status:?} split"),
+        );
+
+        // 3. Structural tree-diff mode (`T`).
+        state.handle_key_stroke(KeyStroke::char('T'));
+        assert!(state.is_structural_diff_mode());
+        let tree_buf = render_to_buffer(state, 140, 28);
+        let tree_text = buffer_to_text(&tree_buf);
+        assert!(
+            tree_text.contains("[TREE"),
+            "preset={preset:?} status={status:?} missing [TREE] badge:\n{tree_text}"
+        );
+        assert_title_tag_style(
+            &tree_buf,
+            title_needle,
+            expected_title,
+            &format!("preset={preset:?} status={status:?} structural"),
+        );
+
+        // Restore unified non-structural mode before advancing to the next file.
+        state.handle_key_stroke(KeyStroke::char('T'));
+        state.handle_key_stroke(KeyStroke::char('S'));
+        assert!(!state.is_structural_diff_mode());
+        assert_eq!(state.diff_layout(), DiffLayout::Unified);
+    }
+}
+
+#[test]
+fn renders_compact_color_coded_file_status_indicators_across_modes_and_presets() {
+    use diffvet_core::ThemePreset;
+    use diffvet_tui::ResolvedTheme;
+    use status_indicator_helpers::{
+        assert_selected_file_status_across_modes, build_all_statuses_state,
+    };
+
+    for preset in [
+        ThemePreset::Ansi,
+        ThemePreset::Dark,
+        ThemePreset::Light,
+        ThemePreset::Catppuccin,
+        ThemePreset::TokyoNight,
+    ] {
+        let mut cfg = Config::default();
+        cfg.theme.preset = preset;
+        let theme = ResolvedTheme::from_config(&cfg.theme);
+        let mut state = build_all_statuses_state(cfg);
+
+        // Focus sidebar so we can step through every file and verify both selected and unselected
+        // sidebar rows alongside the diff pane title.
+        state.handle_key_stroke(KeyStroke {
+            modifiers: KeyModifiers::NONE,
+            code: KeyCode::Tab,
+        });
+        assert_eq!(state.focus(), FocusPane::Sidebar);
+
+        let file_count = state.report().files.len();
+        assert_eq!(file_count, 5);
+
+        // Verify all 5 status indicators appear in the sidebar on the initial frame.
+        let initial_buf = render_to_buffer(&mut state, 140, 28);
+        let initial_text = buffer_to_text(&initial_buf);
+        for needle in [
+            "○ A new_module.rs",
+            "○ M existing.rs",
+            "○ D obsolete.rs",
+            "○ R renamed.rs",
+            "· B icon.png",
+        ] {
+            assert!(
+                initial_text.contains(needle),
+                "preset={preset:?} missing sidebar row `{needle}`:\n{initial_text}"
+            );
+        }
+
+        for step in 0..file_count {
+            if step > 0 {
+                state.handle_key_stroke(KeyStroke::char('j'));
+            }
+            assert_selected_file_status_across_modes(&mut state, &theme, preset);
+        }
+    }
+}

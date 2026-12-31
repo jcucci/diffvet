@@ -1,7 +1,7 @@
 //! Risk-grouped file sidebar widget (`Flagged`, `Core Logic`, `Tests`, and `Mechanical` groups).
 //!
 //! Layout design (Issue #51):
-//! - Keeps 1 line per file without a nested tree: `<progress> <filename>  <dir-hint>  <badge>`.
+//! - Keeps 1 line per file without a nested tree: `<progress> <status> <filename>  <dir-hint>  <badge>`.
 //! - Displays the filename prominently first in primary text style and allocates remaining width
 //!   to a dimmed/muted parent directory hint that expands smoothly when the sidebar is widened
 //!   and compacts/hides before truncating the filename.
@@ -23,7 +23,8 @@ use ratatui::widgets::{Block, Borders, Paragraph};
 use crate::state::{AppState, FocusPane, SidebarRow};
 use crate::theme::ResolvedTheme;
 use crate::ui::{
-    border_type, char_display_width, display_width, sanitize_display_text, truncate_right,
+    border_type, char_display_width, display_width, file_status_sidebar_glyph,
+    sanitize_display_text, truncate_right,
 };
 
 /// Normalized filename and parent directory segments for a sidebar file entry.
@@ -235,10 +236,13 @@ fn render_file_row(
         ("○", theme.muted_style())
     };
 
+    // Per-file status indicator (`A`, `M`, `D`, `R`, `B`) right next to the review progress glyph.
+    let status_glyph = file_status_sidebar_glyph(file.status);
+
     // Per-file smell / comment / hunk indicator badge shown on the right.
     let (badge_text, badge_style) = build_file_badge(file, comment_count, theme);
 
-    let prefix_width = 3usize; // " ✓ "
+    let prefix_width = 5usize; // " ✓ A "
     let badge_width = if badge_text.is_empty() {
         0
     } else {
@@ -255,8 +259,11 @@ fn render_file_row(
     if is_selected {
         let sel = theme.selection_style();
         let sel_muted = theme.selection_muted_style();
+        let status_style = theme.selected_file_status_style(file.status);
         let mut spans = vec![
             Span::styled(format!(" {progress_glyph} "), sel),
+            Span::styled(status_glyph, status_style),
+            Span::styled(" ", sel),
             Span::styled(formatted.filename, sel),
         ];
         if let Some(dir_hint) = formatted.dir_hint {
@@ -273,9 +280,12 @@ fn render_file_row(
         }
         Line::from(spans)
     } else {
+        let status_style = theme.file_status_style(file.status);
         let mut spans = vec![
             Span::raw(" "),
             Span::styled(progress_glyph, progress_style),
+            Span::raw(" "),
+            Span::styled(status_glyph, status_style),
             Span::raw(" "),
             Span::styled(formatted.filename, theme.text_style()),
         ];
@@ -1035,6 +1045,87 @@ mod tests {
             assert!(!dir_span.style.add_modifier.contains(Modifier::BOLD));
             assert_eq!(fname_span.style.bg, dir_span.style.bg);
             assert_ne!(fname_span.style, dir_span.style);
+        }
+    }
+
+    #[test]
+    fn file_rows_render_fixed_width_color_coded_status_indicators_for_all_statuses() {
+        let cases = [
+            (FileStatus::Added, "A", "src/added.rs"),
+            (FileStatus::Modified, "M", "src/modified.rs"),
+            (FileStatus::Deleted, "D", "src/deleted.rs"),
+            (FileStatus::Renamed, "R", "src/renamed.rs"),
+            (FileStatus::Binary, "B", "assets/logo.png"),
+        ];
+
+        for preset in [
+            ThemePreset::Ansi,
+            ThemePreset::Dark,
+            ThemePreset::Light,
+            ThemePreset::Catppuccin,
+            ThemePreset::TokyoNight,
+        ] {
+            let cfg = ThemeConfig {
+                preset,
+                ..ThemeConfig::default()
+            };
+            let theme = ResolvedTheme::from_config(&cfg);
+
+            for (status, expected_glyph, path) in cases {
+                let mut file = fake_file(path);
+                file.status = status;
+                let specs = build_file_label_specs(std::slice::from_ref(&file));
+
+                // Unselected row: `" ○ X filename..."` with semantic `file_status_style`.
+                let unselected = render_file_row(&file, &specs[0], (0, 1), 0, false, 40, &theme);
+                let plain_unsel: String = unselected
+                    .spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect();
+                let expected_prefix = format!(" ○ {expected_glyph} {}", specs[0].filename);
+                assert!(
+                    plain_unsel.starts_with(&expected_prefix),
+                    "preset={preset:?} status={status:?} line={plain_unsel:?}"
+                );
+                let status_span = unselected
+                    .spans
+                    .iter()
+                    .find(|s| s.content == expected_glyph)
+                    .expect("unselected status span");
+                assert_eq!(
+                    status_span.style,
+                    theme.file_status_style(status),
+                    "preset={preset:?} status={status:?}"
+                );
+
+                // Selected row: keeps fixed alignment, continuous SelectionBg, and contrast-safe style.
+                let selected = render_file_row(&file, &specs[0], (0, 1), 0, true, 40, &theme);
+                let plain_sel: String = selected.spans.iter().map(|s| s.content.as_ref()).collect();
+                assert!(
+                    plain_sel.starts_with(&expected_prefix),
+                    "preset={preset:?} status={status:?} selected line={plain_sel:?}"
+                );
+                let sel_status_span = selected
+                    .spans
+                    .iter()
+                    .find(|s| s.content == expected_glyph)
+                    .expect("selected status span");
+                assert_eq!(
+                    sel_status_span.style,
+                    theme.selected_file_status_style(status),
+                    "preset={preset:?} status={status:?}"
+                );
+                assert_ne!(
+                    sel_status_span.style.fg, sel_status_span.style.bg,
+                    "preset={preset:?} status={status:?}"
+                );
+                assert_eq!(
+                    sel_status_span.style.bg,
+                    theme.selection_style().bg,
+                    "preset={preset:?} status={status:?}"
+                );
+            }
         }
     }
 }
