@@ -1,31 +1,61 @@
-//! Risk-grouped file sidebar widget (`Flagged`, `Core Logic`, `Tests`, and `Mechanical` groups).
+//! Risk-grouped file sidebar widget (`Flagged`, `Core Logic`, `Tests`, and `Mechanical` groups)
+//! rendered as a compact directory tree per review group (VS Code `compactFolders` style).
 //!
-//! Layout design (Issue #51):
-//! - Keeps 1 line per file without a nested tree: `<progress> <status> <filename>  <dir-hint>  <badge>`.
-//! - Displays the filename prominently first in primary text style and allocates remaining width
-//!   to a dimmed/muted parent directory hint that expands smoothly when the sidebar is widened
-//!   and compacts/hides before truncating the filename.
-//! - Disambiguates duplicate filenames (`mod.rs`, `lib.rs`, `Cargo.toml`, `index.ts`, etc.) by
-//!   prioritizing their distinguishing parent directory segment(s).
-//! - Pins a compact full-path strip at the bottom of the sidebar for the currently selected file
-//!   so deep paths stay readable without manually widening the sidebar.
+//! Layout design (Issue #106):
+//! - Collapses single-child directory chains onto a single muted header row (e.g.,
+//!   `diffvet-core/src/analysis/`) and indents only where paths actually diverge.
+//! - Renders root-level files (`Cargo.toml`, `README.md`) directly under their group header with
+//!   no redundant directory row.
+//! - Preserves severity/priority ordering inside `Flagged` by emitting compact directory headers
+//!   for contiguous same-directory runs rather than re-sorting alphabetically.
+//! - Dedicates the full file row width to `<indent><progress> <status> <filename> <badge>` with
+//!   color-coded status indicators (Issue #105).
+//! - Adapts indentation cleanly to narrow sidebars (`< 28` outer cols / `< 26` inner cols) and
+//!   deeply nested hierarchies, applies middle-elision (`crates/…/analysis/`) to overlong
+//!   directory headers before right-truncating, and keeps the pinned full-path footer at the
+//!   bottom of the sidebar as a lossless fallback for the selected file.
 
-use std::collections::HashMap;
 use std::path::Path;
 
-use diffvet_core::{FileAnalysis, ReviewGroup, RuleSeverity};
+use diffvet_core::{AnalysisReport, FileAnalysis, ReviewGroup, RuleSeverity};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Borders, Paragraph};
 
-use crate::state::{AppState, FocusPane, SidebarRow};
+use crate::state::{AppState, FocusPane, SidebarRow, SidebarVisibility};
 use crate::theme::ResolvedTheme;
 use crate::ui::{
     border_type, char_display_width, display_width, file_status_sidebar_glyph,
     sanitize_display_text, truncate_right,
 };
+
+/// Inner sidebar width threshold below which indentation drops from 2 spaces to 1 space
+/// (`26` inner cells corresponds to `28` outer columns including the 2 border columns).
+const NARROW_SIDEBAR_INNER_THRESHOLD: usize = 26;
+
+/// Minimum display width reserved for a filename alongside a right-hand badge before omitting
+/// the badge on ultra-narrow viewports.
+const MIN_FILENAME_WITH_BADGE: usize = 3;
+
+/// Precomputed compact-tree sidebar rows and auxiliary metadata synchronized with
+/// [`AnalysisReport::files`].
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SidebarTreeLayout {
+    pub(crate) rows: Vec<SidebarRow>,
+    pub(crate) directories: Vec<Vec<String>>,
+    pub(crate) file_depths: Vec<usize>,
+    pub(crate) filenames: Vec<String>,
+}
+
+impl SidebarTreeLayout {
+    fn set_file_depth(&mut self, analysis_index: usize, depth: usize) {
+        if let Some(slot) = self.file_depths.get_mut(analysis_index) {
+            *slot = depth;
+        }
+    }
+}
 
 /// Normalized filename and parent directory segments for a sidebar file entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -34,25 +64,200 @@ struct SplitPath {
     parent_segments: Vec<String>,
 }
 
-/// Precomputed path metadata for rendering a single file row in the sidebar.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct FileLabelSpec {
-    filename: String,
-    parent_segments: Vec<String>,
-    /// Minimum trailing parent-segment depth needed to disambiguate this file from peers sharing
-    /// the same filename (`0` for repo-root files with no parent directory).
-    min_distinguishing_depth: usize,
+/// Intermediate trie node used to build and compact a directory tree for one review group.
+#[derive(Debug, Default)]
+struct DirNode {
+    segments: Vec<String>,
+    files: Vec<usize>,
+    children: Vec<DirNode>,
 }
 
-/// Result of laying out a file's filename and optional inline directory hint within a cell budget.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct FormattedFileLabel {
-    filename: String,
-    separator: &'static str,
-    dir_hint: Option<String>,
+/// Builds the complete compact-directory-tree sidebar layout across all four review groups
+/// (`Flagged`, `Core Logic`, `Tests`, `Mechanical`).
+#[must_use]
+pub(crate) fn build_sidebar_tree_layout(
+    report: &AnalysisReport,
+    visibility: SidebarVisibility,
+) -> SidebarTreeLayout {
+    let split_paths: Vec<SplitPath> = report
+        .files
+        .iter()
+        .map(|file| split_display_path(&file.path))
+        .collect();
+
+    let mut layout = SidebarTreeLayout {
+        rows: Vec::new(),
+        directories: Vec::new(),
+        file_depths: vec![0; report.files.len()],
+        filenames: split_paths.iter().map(|s| s.filename.clone()).collect(),
+    };
+
+    for &group in ReviewGroup::ALL {
+        let indices: Vec<usize> = report
+            .files
+            .iter()
+            .enumerate()
+            .filter(|(_, file)| report.file_group(file) == group)
+            .map(|(idx, _)| idx)
+            .collect();
+
+        if indices.is_empty() {
+            continue;
+        }
+
+        let collapsed = (group == ReviewGroup::Tests && !visibility.tests)
+            || (group == ReviewGroup::Mechanical && !visibility.mechanical);
+        layout.rows.push(SidebarRow::GroupHeader {
+            group,
+            file_count: indices.len(),
+            collapsed,
+        });
+
+        if collapsed {
+            continue;
+        }
+
+        if group == ReviewGroup::Flagged {
+            append_flagged_group_rows(&indices, &split_paths, &mut layout);
+        } else {
+            append_tree_group_rows(&indices, &split_paths, &mut layout);
+        }
+    }
+
+    layout
 }
 
-/// Renders the risk-grouped sidebar into `area`.
+/// Appends `Flagged` group rows in strict severity/priority order, emitting compact directory
+/// headers for contiguous same-directory runs.
+fn append_flagged_group_rows(
+    indices: &[usize],
+    split_paths: &[SplitPath],
+    layout: &mut SidebarTreeLayout,
+) {
+    let mut active_dir: Option<&[String]> = None;
+
+    for &analysis_index in indices {
+        let parents = split_paths
+            .get(analysis_index)
+            .map_or(&[][..], |s| s.parent_segments.as_slice());
+
+        if parents.is_empty() {
+            active_dir = None;
+            layout.set_file_depth(analysis_index, 0);
+            layout.rows.push(SidebarRow::File { analysis_index });
+            continue;
+        }
+
+        if active_dir != Some(parents) {
+            let directory_index = layout.directories.len();
+            layout.directories.push(parents.to_vec());
+            layout.rows.push(SidebarRow::DirectoryHeader {
+                directory_index,
+                depth: 0,
+            });
+            active_dir = Some(parents);
+        }
+
+        layout.set_file_depth(analysis_index, 1);
+        layout.rows.push(SidebarRow::File { analysis_index });
+    }
+}
+
+/// Appends compact-directory-tree rows for `Core Logic`, `Tests`, or `Mechanical` groups.
+fn append_tree_group_rows(
+    indices: &[usize],
+    split_paths: &[SplitPath],
+    layout: &mut SidebarTreeLayout,
+) {
+    let mut root = DirNode::default();
+    for &analysis_index in indices {
+        let parents = split_paths
+            .get(analysis_index)
+            .map_or(&[][..], |s| s.parent_segments.as_slice());
+        insert_into_dir_tree(&mut root, parents, analysis_index);
+    }
+
+    sort_dir_children(&mut root.children);
+    for child in &mut root.children {
+        compact_dir_node(child);
+    }
+
+    for &analysis_index in &root.files {
+        layout.set_file_depth(analysis_index, 0);
+        layout.rows.push(SidebarRow::File { analysis_index });
+    }
+    for child in &root.children {
+        emit_dir_node(child, 0, layout);
+    }
+}
+
+fn insert_into_dir_tree(root: &mut DirNode, parent_segments: &[String], analysis_index: usize) {
+    let mut current = root;
+    for segment in parent_segments {
+        let next_pos = current
+            .children
+            .iter()
+            .position(|child| child.segments.first().map(String::as_str) == Some(segment.as_str()));
+        let idx = if let Some(existing) = next_pos {
+            existing
+        } else {
+            current.children.push(DirNode {
+                segments: vec![segment.clone()],
+                files: Vec::new(),
+                children: Vec::new(),
+            });
+            current.children.len() - 1
+        };
+        current = &mut current.children[idx];
+    }
+    current.files.push(analysis_index);
+}
+
+fn compact_dir_node(node: &mut DirNode) {
+    while node.files.is_empty() && node.children.len() == 1 {
+        if let Some(child) = node.children.pop() {
+            node.segments.extend(child.segments);
+            node.files = child.files;
+            node.children = child.children;
+        }
+    }
+
+    sort_dir_children(&mut node.children);
+    for child in &mut node.children {
+        compact_dir_node(child);
+    }
+}
+
+fn sort_dir_children(children: &mut [DirNode]) {
+    children.sort_by(|a, b| {
+        let a_seg = a.segments.first().map_or("", String::as_str);
+        let b_seg = b.segments.first().map_or("", String::as_str);
+        a_seg
+            .to_ascii_lowercase()
+            .cmp(&b_seg.to_ascii_lowercase())
+            .then_with(|| a_seg.cmp(b_seg))
+    });
+}
+
+fn emit_dir_node(node: &DirNode, depth: usize, layout: &mut SidebarTreeLayout) {
+    let directory_index = layout.directories.len();
+    layout.directories.push(node.segments.clone());
+    layout.rows.push(SidebarRow::DirectoryHeader {
+        directory_index,
+        depth,
+    });
+
+    let child_depth = depth.saturating_add(1);
+    for &analysis_index in &node.files {
+        layout.set_file_depth(analysis_index, child_depth);
+        layout.rows.push(SidebarRow::File { analysis_index });
+    }
+    for child in &node.children {
+        emit_dir_node(child, child_depth, layout);
+    }
+}
+
+/// Renders the risk-grouped compact directory tree sidebar into `area`.
 pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     let focused = state.focus() == FocusPane::Sidebar;
     let theme = state.theme();
@@ -133,7 +338,6 @@ fn build_rendered_sidebar_lines(
     width: usize,
     theme: &ResolvedTheme,
 ) -> Vec<Line<'static>> {
-    let label_specs = state.sidebar_label_specs();
     let scroll = state.sidebar_scroll();
     let selected_idx = state.selected_file_index();
     let rows = state.sidebar_rows();
@@ -160,27 +364,32 @@ fn build_rendered_sidebar_lines(
             } => {
                 rendered_lines.push(render_group_header(group, file_count, collapsed, theme));
             }
+            SidebarRow::DirectoryHeader {
+                directory_index,
+                depth,
+            } => {
+                let segments = state
+                    .sidebar_directory_segments(directory_index)
+                    .unwrap_or(&[]);
+                rendered_lines.push(render_directory_row(segments, depth, width, theme));
+            }
             SidebarRow::File { analysis_index } => {
                 if let Some(file) = state.report().files.get(analysis_index) {
                     let is_selected = selected_idx == Some(analysis_index);
                     let progress = state.file_progress(file);
                     let comment_count = state.comment_count_for_file(&file.path);
-                    let fallback_spec;
-                    let spec = if let Some(existing) = label_specs.get(analysis_index) {
-                        existing
+                    let depth = state.sidebar_file_depth(analysis_index);
+                    let fallback_name;
+                    let filename = if let Some(cached) = state.sidebar_filename(analysis_index) {
+                        cached
                     } else {
-                        let split = split_display_path(&file.path);
-                        let depth = usize::from(!split.parent_segments.is_empty());
-                        fallback_spec = FileLabelSpec {
-                            filename: split.filename,
-                            parent_segments: split.parent_segments,
-                            min_distinguishing_depth: depth,
-                        };
-                        &fallback_spec
+                        fallback_name = split_display_path(&file.path).filename;
+                        &fallback_name
                     };
                     rendered_lines.push(render_file_row(
                         file,
-                        spec,
+                        filename,
+                        depth,
                         progress,
                         comment_count,
                         is_selected,
@@ -216,17 +425,156 @@ fn render_group_header(
     ])
 }
 
+/// Computes visual leading indentation (in terminal columns) for a sidebar tree row at `depth`.
+///
+/// Uses 2-space indentation normally, drops to 1-space indentation when sidebar inner width is
+/// below `26` cols (outer sidebar `< 28` cols, such as `80x24`), and caps maximum indentation so
+/// deeply nested trees never crush filenames or badges.
+#[must_use]
+fn compute_indent_cols(depth: usize, inner_width: usize) -> usize {
+    if inner_width <= 8 {
+        return 0;
+    }
+    let (step, max_indent) = if inner_width < NARROW_SIDEBAR_INNER_THRESHOLD {
+        (1usize, inner_width.saturating_sub(16).clamp(2, 5))
+    } else {
+        (2usize, inner_width.saturating_sub(18).clamp(4, 12))
+    };
+    depth.saturating_add(1).saturating_mul(step).min(max_indent)
+}
+
+/// Formats a collapsed directory header (`segments` joined by `/` with trailing `/`) within
+/// `budget` terminal cells, applying clean segment middle-elision (`crates/…/analysis/`) before
+/// falling back to right-truncation.
+#[must_use]
+fn format_directory_header(segments: &[String], budget: usize) -> String {
+    if segments.is_empty() || budget == 0 {
+        return String::new();
+    }
+
+    let full = format!("{}/", segments.join("/"));
+    if display_width(&full) <= budget {
+        return full;
+    }
+
+    if segments.len() >= 3 {
+        let first = &segments[0];
+        for tail_count in (1..=(segments.len() - 2)).rev() {
+            let tail = segments[segments.len() - tail_count..].join("/");
+            let candidate = format!("{first}/…/{tail}/");
+            if display_width(&candidate) <= budget {
+                return candidate;
+            }
+        }
+    }
+
+    truncate_right(&full, budget)
+}
+
+fn render_directory_row(
+    segments: &[String],
+    depth: usize,
+    inner_width: usize,
+    theme: &ResolvedTheme,
+) -> Line<'static> {
+    let indent_cols = compute_indent_cols(depth, inner_width);
+    let budget = inner_width.saturating_sub(indent_cols);
+    let label = format_directory_header(segments, budget);
+
+    if indent_cols == 0 {
+        Line::from(Span::styled(label, theme.muted_style()))
+    } else {
+        Line::from(vec![
+            Span::raw(" ".repeat(indent_cols)),
+            Span::styled(label, theme.muted_style()),
+        ])
+    }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Pure file-row renderer takes immutable file metadata, tree depth, review progress, and viewport width"
+)]
 fn render_file_row(
     file: &FileAnalysis,
-    spec: &FileLabelSpec,
+    filename: &str,
+    depth: usize,
     (reviewed, total): (usize, usize),
     comment_count: usize,
     is_selected: bool,
     inner_width: usize,
     theme: &ResolvedTheme,
 ) -> Line<'static> {
-    // Progress icon: ✓ all reviewed, ◐ partially reviewed, ○ unreviewed (or · for 0-hunk file).
-    let (progress_glyph, progress_style) = if total == 0 {
+    let (progress_glyph, progress_style) = progress_indicator(reviewed, total, theme);
+    let status_glyph = file_status_sidebar_glyph(file.status);
+    let (badge_text, badge_style) = build_file_badge(file, comment_count, theme);
+
+    let indent_cols = compute_indent_cols(depth, inner_width);
+    let prefix_width = indent_cols.saturating_add(4); // "<indent><progress> <status> "
+
+    if inner_width < prefix_width {
+        let compact = truncate_right(
+            &format!("{progress_glyph} {status_glyph} {filename}"),
+            inner_width,
+        );
+        let style = if is_selected {
+            theme.selection_style()
+        } else {
+            theme.text_style()
+        };
+        return Line::from(Span::styled(compact, style));
+    }
+
+    let raw_badge_width = if badge_text.is_empty() {
+        0
+    } else {
+        display_width(&badge_text).saturating_add(1)
+    };
+    let remaining_after_prefix = inner_width.saturating_sub(prefix_width);
+    let show_badge = raw_badge_width > 0
+        && remaining_after_prefix >= raw_badge_width.saturating_add(MIN_FILENAME_WITH_BADGE);
+    let badge_width = if show_badge { raw_badge_width } else { 0 };
+    let filename_budget = remaining_after_prefix.saturating_sub(badge_width);
+    let rendered_filename = truncate_right(filename, filename_budget);
+    let filename_width = display_width(&rendered_filename);
+    let used = prefix_width
+        .saturating_add(filename_width)
+        .saturating_add(badge_width);
+    let pad = inner_width.saturating_sub(used);
+    let indent = " ".repeat(indent_cols);
+
+    if is_selected {
+        render_selected_file_spans(
+            file,
+            &indent,
+            progress_glyph,
+            status_glyph,
+            rendered_filename,
+            pad,
+            show_badge.then_some(badge_text.as_str()),
+            theme,
+        )
+    } else {
+        render_unselected_file_spans(
+            file,
+            indent,
+            progress_glyph,
+            progress_style,
+            status_glyph,
+            rendered_filename,
+            pad,
+            show_badge.then_some((badge_text, badge_style)),
+            theme,
+        )
+    }
+}
+
+fn progress_indicator(
+    reviewed: usize,
+    total: usize,
+    theme: &ResolvedTheme,
+) -> (&'static str, Style) {
+    if total == 0 {
         ("·", theme.muted_style())
     } else if reviewed >= total {
         ("✓", theme.approved_style().add_modifier(Modifier::BOLD))
@@ -234,76 +582,73 @@ fn render_file_row(
         ("◐", theme.accent_style())
     } else {
         ("○", theme.muted_style())
-    };
-
-    // Per-file status indicator (`A`, `M`, `D`, `R`, `B`) right next to the review progress glyph.
-    let status_glyph = file_status_sidebar_glyph(file.status);
-
-    // Per-file smell / comment / hunk indicator badge shown on the right.
-    let (badge_text, badge_style) = build_file_badge(file, comment_count, theme);
-
-    let prefix_width = 5usize; // " ✓ A "
-    let badge_width = if badge_text.is_empty() {
-        0
-    } else {
-        display_width(&badge_text) + 1
-    };
-    let label_budget = inner_width.saturating_sub(prefix_width + badge_width);
-    let formatted = format_file_label(spec, label_budget);
-    let label_width = display_width(&formatted.filename)
-        + display_width(formatted.separator)
-        + formatted.dir_hint.as_deref().map_or(0, display_width);
-    let used = prefix_width + label_width + badge_width;
-    let pad = inner_width.saturating_sub(used);
-
-    if is_selected {
-        let sel = theme.selection_style();
-        let sel_muted = theme.selection_muted_style();
-        let status_style = theme.selected_file_status_style(file.status);
-        let mut spans = vec![
-            Span::styled(format!(" {progress_glyph} "), sel),
-            Span::styled(status_glyph, status_style),
-            Span::styled(" ", sel),
-            Span::styled(formatted.filename, sel),
-        ];
-        if let Some(dir_hint) = formatted.dir_hint {
-            if !formatted.separator.is_empty() {
-                spans.push(Span::styled(formatted.separator, sel_muted));
-            }
-            spans.push(Span::styled(dir_hint, sel_muted));
-        }
-        if pad > 0 {
-            spans.push(Span::styled(" ".repeat(pad), sel));
-        }
-        if !badge_text.is_empty() {
-            spans.push(Span::styled(format!(" {badge_text}"), sel));
-        }
-        Line::from(spans)
-    } else {
-        let status_style = theme.file_status_style(file.status);
-        let mut spans = vec![
-            Span::raw(" "),
-            Span::styled(progress_glyph, progress_style),
-            Span::raw(" "),
-            Span::styled(status_glyph, status_style),
-            Span::raw(" "),
-            Span::styled(formatted.filename, theme.text_style()),
-        ];
-        if let Some(dir_hint) = formatted.dir_hint {
-            if !formatted.separator.is_empty() {
-                spans.push(Span::raw(formatted.separator));
-            }
-            spans.push(Span::styled(dir_hint, theme.muted_style()));
-        }
-        if pad > 0 {
-            spans.push(Span::raw(" ".repeat(pad)));
-        }
-        if !badge_text.is_empty() {
-            spans.push(Span::raw(" "));
-            spans.push(Span::styled(badge_text, badge_style));
-        }
-        Line::from(spans)
     }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Focused selected-row span builder keeps render_file_row flat and readable"
+)]
+fn render_selected_file_spans(
+    file: &FileAnalysis,
+    indent: &str,
+    progress_glyph: &'static str,
+    status_glyph: &'static str,
+    filename: String,
+    pad: usize,
+    badge: Option<&str>,
+    theme: &ResolvedTheme,
+) -> Line<'static> {
+    let sel = theme.selection_style();
+    let status_style = theme.selected_file_status_style(file.status);
+    let mut spans = vec![
+        Span::styled(format!("{indent}{progress_glyph} "), sel),
+        Span::styled(status_glyph, status_style),
+        Span::styled(" ", sel),
+        Span::styled(filename, sel),
+    ];
+    if pad > 0 {
+        spans.push(Span::styled(" ".repeat(pad), sel));
+    }
+    if let Some(badge_text) = badge {
+        spans.push(Span::styled(format!(" {badge_text}"), sel));
+    }
+    Line::from(spans)
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Focused unselected-row span builder keeps render_file_row flat and readable"
+)]
+fn render_unselected_file_spans(
+    file: &FileAnalysis,
+    indent: String,
+    progress_glyph: &'static str,
+    progress_style: Style,
+    status_glyph: &'static str,
+    filename: String,
+    pad: usize,
+    badge: Option<(String, Style)>,
+    theme: &ResolvedTheme,
+) -> Line<'static> {
+    let status_style = theme.file_status_style(file.status);
+    let mut spans = Vec::with_capacity(8);
+    if !indent.is_empty() {
+        spans.push(Span::raw(indent));
+    }
+    spans.push(Span::styled(progress_glyph, progress_style));
+    spans.push(Span::raw(" "));
+    spans.push(Span::styled(status_glyph, status_style));
+    spans.push(Span::raw(" "));
+    spans.push(Span::styled(filename, theme.text_style()));
+    if pad > 0 {
+        spans.push(Span::raw(" ".repeat(pad)));
+    }
+    if let Some((badge_text, badge_style)) = badge {
+        spans.push(Span::raw(" "));
+        spans.push(Span::styled(badge_text, badge_style));
+    }
+    Line::from(spans)
 }
 
 fn build_file_badge(
@@ -374,254 +719,6 @@ fn split_display_path(path: &Path) -> SplitPath {
             parent_segments: Vec::new(),
         }
     }
-}
-
-#[must_use]
-pub(crate) fn build_file_label_specs(files: &[FileAnalysis]) -> Vec<FileLabelSpec> {
-    let split_paths: Vec<SplitPath> = files
-        .iter()
-        .map(|file| split_display_path(&file.path))
-        .collect();
-
-    let mut groups: HashMap<&str, Vec<usize>> = HashMap::new();
-    for (idx, split) in split_paths.iter().enumerate() {
-        groups.entry(split.filename.as_str()).or_default().push(idx);
-    }
-
-    split_paths
-        .iter()
-        .enumerate()
-        .map(|(idx, split)| {
-            let depth = if split.parent_segments.is_empty() {
-                0
-            } else {
-                let peers = groups
-                    .get(split.filename.as_str())
-                    .map_or(&[][..], Vec::as_slice);
-                compute_min_distinguishing_depth(idx, &split.parent_segments, peers, &split_paths)
-            };
-            FileLabelSpec {
-                filename: split.filename.clone(),
-                parent_segments: split.parent_segments.clone(),
-                min_distinguishing_depth: depth,
-            }
-        })
-        .collect()
-}
-
-fn compute_min_distinguishing_depth(
-    self_idx: usize,
-    self_parents: &[String],
-    peers: &[usize],
-    all_splits: &[SplitPath],
-) -> usize {
-    if self_parents.is_empty() {
-        return 0;
-    }
-    if peers.len() <= 1 {
-        return 1;
-    }
-
-    for depth in 1..=self_parents.len() {
-        let suffix = &self_parents[self_parents.len() - depth..];
-        let collides = peers.iter().any(|&peer_idx| {
-            if peer_idx == self_idx {
-                return false;
-            }
-            let Some(peer) = all_splits.get(peer_idx) else {
-                return false;
-            };
-            peer.parent_segments.len() >= depth
-                && &peer.parent_segments[peer.parent_segments.len() - depth..] == suffix
-        });
-        if !collides {
-            return depth;
-        }
-    }
-
-    self_parents.len()
-}
-
-fn format_file_label(spec: &FileLabelSpec, budget: usize) -> FormattedFileLabel {
-    if budget == 0 {
-        return FormattedFileLabel {
-            filename: String::new(),
-            separator: "",
-            dir_hint: None,
-        };
-    }
-
-    let fname_width = display_width(&spec.filename);
-    if fname_width > budget {
-        return FormattedFileLabel {
-            filename: truncate_right(&spec.filename, budget),
-            separator: "",
-            dir_hint: None,
-        };
-    }
-
-    if spec.parent_segments.is_empty() {
-        return FormattedFileLabel {
-            filename: spec.filename.clone(),
-            separator: "",
-            dir_hint: None,
-        };
-    }
-
-    let remaining = budget.saturating_sub(fname_width);
-    let full_parent = spec.parent_segments.join("/");
-    let full_width = display_width(&full_parent);
-
-    // Prefer an airy 2-space gap when full parent fits, falling back to 1 space before compacting.
-    if remaining >= full_width.saturating_add(2) {
-        return FormattedFileLabel {
-            filename: spec.filename.clone(),
-            separator: "  ",
-            dir_hint: Some(full_parent),
-        };
-    }
-    if remaining >= full_width.saturating_add(1) {
-        return FormattedFileLabel {
-            filename: spec.filename.clone(),
-            separator: " ",
-            dir_hint: Some(full_parent),
-        };
-    }
-
-    // Prefer whole-segment hints (with 2-space gap first, then 1-space gap) before ever falling
-    // back to mid-word truncation of a directory name. Allow 2-cell budgets so short directory
-    // names like `ui`, `ci`, `io`, or `db` remain visible intact at tight widths.
-    for (sep, sep_width) in [("  ", 2usize), (" ", 1usize)] {
-        let dir_budget = remaining.saturating_sub(sep_width);
-        if dir_budget >= 2 {
-            if let Some(hint) = format_whole_segment_dir_hint(
-                &spec.parent_segments,
-                spec.min_distinguishing_depth,
-                dir_budget,
-            ) {
-                return FormattedFileLabel {
-                    filename: spec.filename.clone(),
-                    separator: sep,
-                    dir_hint: Some(hint),
-                };
-            }
-        }
-    }
-
-    // Last resort before omitting the hint: truncate the key parent segment cleanly with `…`.
-    for (sep, sep_width) in [("  ", 2usize), (" ", 1usize)] {
-        let dir_budget = remaining.saturating_sub(sep_width);
-        if dir_budget >= 3 {
-            if let Some(hint) = format_truncated_dir_hint(
-                &spec.parent_segments,
-                spec.min_distinguishing_depth,
-                dir_budget,
-            ) {
-                return FormattedFileLabel {
-                    filename: spec.filename.clone(),
-                    separator: sep,
-                    dir_hint: Some(hint),
-                };
-            }
-        }
-    }
-
-    FormattedFileLabel {
-        filename: spec.filename.clone(),
-        separator: "",
-        dir_hint: None,
-    }
-}
-
-fn format_whole_segment_dir_hint(
-    segments: &[String],
-    min_depth: usize,
-    budget: usize,
-) -> Option<String> {
-    if segments.is_empty() || budget < 2 {
-        return None;
-    }
-
-    let required_depth = min_depth.clamp(1, segments.len());
-
-    // Step 1: Greedily keep as many trailing segments as fit cleanly after `…/` (requires >= 3 cells).
-    if budget >= 3 {
-        let mut best_trailing: Option<(usize, String)> = None;
-        for depth in 1..segments.len() {
-            let candidate = format!("…/{}", segments[segments.len() - depth..].join("/"));
-            if display_width(&candidate) <= budget {
-                best_trailing = Some((depth, candidate));
-            } else {
-                break;
-            }
-        }
-
-        if let Some((depth, candidate)) = best_trailing {
-            if depth >= required_depth {
-                return Some(candidate);
-            }
-        }
-    }
-
-    // Step 2: When duplicate filenames differ at an inner segment (`required_depth > 1`) whose
-    // full trailing suffix did not fit, center the compact hint on the distinguishing segment.
-    if required_depth > 1 {
-        let dist_idx = segments.len().saturating_sub(required_depth);
-        let dist_seg = &segments[dist_idx];
-        let has_prefix = dist_idx > 0;
-        let has_suffix = dist_idx + 1 < segments.len();
-
-        let mut candidates = Vec::with_capacity(4);
-        if has_prefix && has_suffix {
-            candidates.push(format!("…/{dist_seg}/…"));
-        }
-        if has_suffix {
-            candidates.push(format!("{dist_seg}/…"));
-        }
-        if has_prefix {
-            candidates.push(format!("…/{dist_seg}"));
-        }
-        candidates.push(dist_seg.clone());
-
-        for candidate in candidates {
-            if display_width(&candidate) <= budget {
-                return Some(candidate);
-            }
-        }
-        return None;
-    }
-
-    // Step 3: Try the nearest parent segment intact (without `…/` when tight).
-    let last = segments.last()?;
-    if display_width(last) <= budget {
-        return Some(last.clone());
-    }
-    None
-}
-
-fn format_truncated_dir_hint(
-    segments: &[String],
-    min_depth: usize,
-    budget: usize,
-) -> Option<String> {
-    if segments.is_empty() || budget < 3 {
-        return None;
-    }
-
-    let required_depth = min_depth.clamp(1, segments.len());
-    if required_depth > 1 {
-        let dist_idx = segments.len().saturating_sub(required_depth);
-        let dist_seg = &segments[dist_idx];
-        let has_suffix = dist_idx + 1 < segments.len();
-        if has_suffix && budget >= 4 {
-            let trimmed = truncate_right(dist_seg, budget - 2);
-            return Some(format!("{trimmed}/…"));
-        }
-        return Some(truncate_right(dist_seg, budget));
-    }
-
-    let last = segments.last()?;
-    Some(truncate_right(last, budget))
 }
 
 fn compute_selected_path_footer(
@@ -797,17 +894,21 @@ fn tokenize_path_for_wrapping(path: &str) -> Vec<&str> {
 mod tests {
     use std::path::PathBuf;
 
-    use diffvet_core::{FileStatus, ReviewLane, ThemeConfig, ThemePreset};
+    use diffvet_core::{FileStatus, ReviewBudget, ReviewLane, ThemeConfig, ThemePreset};
 
     use super::*;
 
     fn fake_file(path: &str) -> FileAnalysis {
+        fake_file_in_lane(path, ReviewLane::CoreLogic)
+    }
+
+    fn fake_file_in_lane(path: &str, lane: ReviewLane) -> FileAnalysis {
         FileAnalysis {
             file_index: 0,
             path: PathBuf::from(path),
             old_path: None,
             status: FileStatus::Modified,
-            lane: ReviewLane::CoreLogic,
+            lane,
             flag_reasons: Vec::new(),
             mechanical_reason: None,
             hunks: Vec::new(),
@@ -818,148 +919,326 @@ mod tests {
         }
     }
 
-    #[test]
-    fn root_files_omit_directory_hint() {
-        let files = vec![fake_file("README.md"), fake_file("Cargo.toml")];
-        let specs = build_file_label_specs(&files);
+    fn fake_report(files: Vec<FileAnalysis>) -> AnalysisReport {
+        AnalysisReport {
+            source_label: "test".to_owned(),
+            files,
+            findings: Vec::new(),
+            budget: ReviewBudget {
+                total_files: 0,
+                flagged_files: 0,
+                core_logic_files: 0,
+                mechanical_files: 0,
+                lines_added: 0,
+                lines_removed: 0,
+                total_loc_delta: 0,
+                flagged_loc: 0,
+                core_logic_loc: 0,
+                mechanical_loc: 0,
+                total_hunks: 0,
+                flagged_hunks: 0,
+                core_logic_hunks: 0,
+                mechanical_hunks: 0,
+                reviewable_hunks: 0,
+                mechanical_pct: 0.0,
+                core_logic_pct: 0.0,
+                flagged_pct: 0.0,
+                total_findings: 0,
+                error_findings: 0,
+                warn_findings: 0,
+                info_findings: 0,
+            },
+            analyzer_metadata: Vec::new(),
+            analyzer_diagnostics: Vec::new(),
+            moved_blocks: Vec::new(),
+        }
+    }
 
-        assert_eq!(specs[0].filename, "README.md");
-        assert_eq!(specs[0].parent_segments, Vec::<String>::new());
-        assert_eq!(specs[0].min_distinguishing_depth, 0);
-
-        let formatted = format_file_label(&specs[0], 30);
-        assert_eq!(formatted.filename, "README.md");
-        assert_eq!(formatted.dir_hint, None);
+    /// Formats a `SidebarTreeLayout` into human-readable indented rows for concise tree assertions.
+    fn format_layout_outline(layout: &SidebarTreeLayout, report: &AnalysisReport) -> Vec<String> {
+        layout
+            .rows
+            .iter()
+            .map(|row| match *row {
+                SidebarRow::GroupHeader {
+                    group,
+                    file_count,
+                    collapsed,
+                } => {
+                    let icon = if collapsed { "▶" } else { "▼" };
+                    format!("{icon} {} ({file_count})", group.as_str())
+                }
+                SidebarRow::DirectoryHeader {
+                    directory_index,
+                    depth,
+                } => {
+                    let indent = "  ".repeat(depth + 1);
+                    let dir = layout.directories[directory_index].join("/");
+                    format!("{indent}{dir}/")
+                }
+                SidebarRow::File { analysis_index } => {
+                    let depth = layout.file_depths[analysis_index];
+                    let indent = "  ".repeat(depth + 1);
+                    let name = &layout.filenames[analysis_index];
+                    format!(
+                        "{indent}{name} [#{analysis_index}:{}]",
+                        report.files[analysis_index].path.display()
+                    )
+                }
+                SidebarRow::LaneHeader { lane, .. } => format!("LANE {}", lane.as_str()),
+            })
+            .collect()
     }
 
     #[test]
-    fn deeply_nested_path_scales_smoothly_and_protects_filename() {
-        let files = vec![fake_file(
-            "crates/diffvet-core/src/rules/tier2/test_assertion_drop.rs",
-        )];
-        let specs = build_file_label_specs(&files);
-        let spec = &specs[0];
+    fn collapses_single_child_chains_and_branches_only_on_divergence() {
+        let report = fake_report(vec![
+            fake_file("crates/diffvet-core/src/analysis/lanes.rs"),
+            fake_file("crates/diffvet-core/src/analysis/tests_group.rs"),
+            fake_file("crates/diffvet-tui/src/state.rs"),
+            fake_file("crates/diffvet-tui/src/ui/sidebar.rs"),
+            fake_file("crates/diffvet-tui/src/ui/diff_pane.rs"),
+            fake_file("crates/diffvet-tui/src/ui/header.rs"),
+        ]);
 
-        // Wide sidebar fits filename + full parent directory cleanly.
-        let wide = format_file_label(spec, 64);
-        assert_eq!(wide.filename, "test_assertion_drop.rs");
-        assert_eq!(wide.separator, "  ");
+        let layout = build_sidebar_tree_layout(&report, SidebarVisibility::default());
+        let outline = format_layout_outline(&layout, &report);
+
         assert_eq!(
-            wide.dir_hint.as_deref(),
-            Some("crates/diffvet-core/src/rules/tier2")
+            outline,
+            vec![
+                "▼ Core Logic (6)",
+                "  crates/",
+                "    diffvet-core/src/analysis/",
+                "      lanes.rs [#0:crates/diffvet-core/src/analysis/lanes.rs]",
+                "      tests_group.rs [#1:crates/diffvet-core/src/analysis/tests_group.rs]",
+                "    diffvet-tui/src/",
+                "      state.rs [#2:crates/diffvet-tui/src/state.rs]",
+                "      ui/",
+                "        sidebar.rs [#3:crates/diffvet-tui/src/ui/sidebar.rs]",
+                "        diff_pane.rs [#4:crates/diffvet-tui/src/ui/diff_pane.rs]",
+                "        header.rs [#5:crates/diffvet-tui/src/ui/header.rs]",
+            ]
         );
-
-        // Medium sidebar keeps full filename and left-compacts outer segments cleanly.
-        let medium = format_file_label(spec, 38);
-        assert_eq!(medium.filename, "test_assertion_drop.rs");
-        assert_eq!(medium.dir_hint.as_deref(), Some("…/rules/tier2"));
-
-        // Tighter sidebar compacts further to nearest segment before dropping hint.
-        let tight = format_file_label(spec, 31);
-        assert_eq!(tight.filename, "test_assertion_drop.rs");
-        assert_eq!(tight.dir_hint.as_deref(), Some("…/tier2"));
-
-        // Narrow sidebar drops the directory hint completely before ever truncating filename.
-        let filename_only = format_file_label(spec, 23);
-        assert_eq!(filename_only.filename, "test_assertion_drop.rs");
-        assert_eq!(filename_only.dir_hint, None);
-
-        // Ultra-narrow sidebar (< filename width) truncates filename cleanly with `…`.
-        let ultra_narrow = format_file_label(spec, 12);
-        assert_eq!(ultra_narrow.filename, "test_assert…");
-        assert_eq!(ultra_narrow.dir_hint, None);
-        assert!(display_width(&ultra_narrow.filename) <= 12);
     }
 
     #[test]
-    fn duplicate_filenames_surface_disambiguating_parent_segments() {
-        let files = vec![
-            fake_file("crates/diffvet-core/src/diff/mod.rs"),
-            fake_file("crates/diffvet-core/src/rules/mod.rs"),
-            fake_file("packages/payments-service/src/handlers/index.ts"),
-            fake_file("packages/billing-service/src/handlers/index.ts"),
+    fn root_level_files_render_directly_under_group_header_without_directory_row() {
+        let report = fake_report(vec![
+            fake_file("Cargo.toml"),
+            fake_file("README.md"),
+            fake_file("src/lib.rs"),
+        ]);
+
+        let layout = build_sidebar_tree_layout(&report, SidebarVisibility::default());
+        let outline = format_layout_outline(&layout, &report);
+
+        assert_eq!(
+            outline,
+            vec![
+                "▼ Core Logic (3)",
+                "  Cargo.toml [#0:Cargo.toml]",
+                "  README.md [#1:README.md]",
+                "  src/",
+                "    lib.rs [#2:src/lib.rs]",
+            ]
+        );
+        assert_eq!(layout.file_depths[0], 0);
+        assert_eq!(layout.file_depths[1], 0);
+        assert_eq!(layout.file_depths[2], 1);
+    }
+
+    #[test]
+    fn single_deep_file_collapses_entire_chain_to_one_header_row() {
+        let report = fake_report(vec![fake_file(
+            "crates/diffvet-core/src/rules/tier2/err_swallowed_catch.rs",
+        )]);
+
+        let layout = build_sidebar_tree_layout(&report, SidebarVisibility::default());
+        let outline = format_layout_outline(&layout, &report);
+
+        assert_eq!(
+            outline,
+            vec![
+                "▼ Core Logic (1)",
+                "  crates/diffvet-core/src/rules/tier2/",
+                "    err_swallowed_catch.rs [#0:crates/diffvet-core/src/rules/tier2/err_swallowed_catch.rs]",
+            ]
+        );
+    }
+
+    #[test]
+    fn flagged_group_preserves_severity_order_with_contiguous_directory_runs() {
+        let mut f0 = fake_file_in_lane("crates/zeta/src/critical.rs", ReviewLane::Flagged);
+        f0.max_severity = Some(RuleSeverity::Error);
+        let mut f1 = fake_file_in_lane("crates/zeta/src/secret.rs", ReviewLane::Flagged);
+        f1.max_severity = Some(RuleSeverity::Error);
+        let mut f2 = fake_file_in_lane("Cargo.toml", ReviewLane::Flagged);
+        f2.max_severity = Some(RuleSeverity::Error);
+        let mut f3 = fake_file_in_lane("crates/alpha/src/warn.rs", ReviewLane::Flagged);
+        f3.max_severity = Some(RuleSeverity::Warn);
+        let mut f4 = fake_file_in_lane("crates/zeta/src/info.rs", ReviewLane::Flagged);
+        f4.max_severity = Some(RuleSeverity::Info);
+
+        let report = fake_report(vec![f0, f1, f2, f3, f4]);
+        let layout = build_sidebar_tree_layout(&report, SidebarVisibility::default());
+        let outline = format_layout_outline(&layout, &report);
+
+        assert_eq!(
+            outline,
+            vec![
+                "▼ Flagged (5)",
+                "  crates/zeta/src/",
+                "    critical.rs [#0:crates/zeta/src/critical.rs]",
+                "    secret.rs [#1:crates/zeta/src/secret.rs]",
+                "  Cargo.toml [#2:Cargo.toml]",
+                "  crates/alpha/src/",
+                "    warn.rs [#3:crates/alpha/src/warn.rs]",
+                "  crates/zeta/src/",
+                "    info.rs [#4:crates/zeta/src/info.rs]",
+            ]
+        );
+    }
+
+    #[test]
+    fn duplicate_filenames_disambiguate_naturally_via_tree_branches() {
+        let report = fake_report(vec![
             fake_file("Cargo.toml"),
             fake_file("crates/diffvet-cli/Cargo.toml"),
-        ];
-        let specs = build_file_label_specs(&files);
+            fake_file("crates/diffvet-core/src/diff/mod.rs"),
+            fake_file("crates/diffvet-core/src/rules/mod.rs"),
+            fake_file("packages/billing-service/src/handlers/index.ts"),
+            fake_file("packages/payments-service/src/handlers/index.ts"),
+        ]);
 
-        // Nearest segment differs (`diff` vs `rules`).
-        assert_eq!(specs[0].min_distinguishing_depth, 1);
-        assert_eq!(specs[1].min_distinguishing_depth, 1);
-        let mod_a = format_file_label(&specs[0], 16);
-        let mod_b = format_file_label(&specs[1], 16);
-        assert_eq!(mod_a.filename, "mod.rs");
-        assert_eq!(mod_b.filename, "mod.rs");
-        assert_ne!(mod_a.dir_hint, mod_b.dir_hint);
-        assert!(
-            mod_a
-                .dir_hint
-                .as_deref()
-                .is_some_and(|h| h.contains("diff"))
-        );
-        assert!(
-            mod_b
-                .dir_hint
-                .as_deref()
-                .is_some_and(|h| h.contains("rules"))
-        );
+        let layout = build_sidebar_tree_layout(&report, SidebarVisibility::default());
+        let outline = format_layout_outline(&layout, &report);
 
-        // Shared trailing tail (`src/handlers`) differs at depth 3 (`payments-service` vs `billing-service`).
-        assert_eq!(specs[2].min_distinguishing_depth, 3);
-        assert_eq!(specs[3].min_distinguishing_depth, 3);
-        let idx_pay = format_file_label(&specs[2], 28);
-        let idx_bill = format_file_label(&specs[3], 28);
-        assert_eq!(idx_pay.filename, "index.ts");
-        assert_eq!(idx_bill.filename, "index.ts");
-        assert_ne!(idx_pay.dir_hint, idx_bill.dir_hint);
-        assert!(
-            idx_pay
-                .dir_hint
-                .as_deref()
-                .is_some_and(|h| h.contains("payments-service")),
-            "expected payments-service in {idx_pay:?}"
-        );
-        assert!(
-            idx_bill
-                .dir_hint
-                .as_deref()
-                .is_some_and(|h| h.contains("billing-service")),
-            "expected billing-service in {idx_bill:?}"
-        );
-
-        // Even at a tight budget (20 cells -> ~10-11 cells for dir hint), hints still distinguish!
-        let tight_pay = format_file_label(&specs[2], 20);
-        let tight_bill = format_file_label(&specs[3], 20);
-        assert_ne!(tight_pay.dir_hint, tight_bill.dir_hint);
-
-        // Root `Cargo.toml` vs nested `crates/diffvet-cli/Cargo.toml`.
-        assert_eq!(specs[4].min_distinguishing_depth, 0);
-        assert_eq!(specs[5].min_distinguishing_depth, 1);
-        assert_eq!(format_file_label(&specs[4], 24).dir_hint, None);
-        assert!(
-            format_file_label(&specs[5], 24)
-                .dir_hint
-                .as_deref()
-                .is_some_and(|h| h.contains("diffvet-cli"))
+        assert_eq!(
+            outline,
+            vec![
+                "▼ Core Logic (6)",
+                "  Cargo.toml [#0:Cargo.toml]",
+                "  crates/",
+                "    diffvet-cli/",
+                "      Cargo.toml [#1:crates/diffvet-cli/Cargo.toml]",
+                "    diffvet-core/src/",
+                "      diff/",
+                "        mod.rs [#2:crates/diffvet-core/src/diff/mod.rs]",
+                "      rules/",
+                "        mod.rs [#3:crates/diffvet-core/src/rules/mod.rs]",
+                "  packages/",
+                "    billing-service/src/handlers/",
+                "      index.ts [#4:packages/billing-service/src/handlers/index.ts]",
+                "    payments-service/src/handlers/",
+                "      index.ts [#5:packages/payments-service/src/handlers/index.ts]",
+            ]
         );
     }
 
     #[test]
-    fn unicode_and_control_characters_respect_display_width_safely() {
-        let files = vec![fake_file("src/\x1b[31mモジュール/テスト\tファイル.rs")];
-        let specs = build_file_label_specs(&files);
+    fn directory_header_applies_middle_elision_before_right_truncation() {
+        let segs: Vec<String> = ["crates", "diffvet-core", "src", "rules", "tier2"]
+            .into_iter()
+            .map(ToOwned::to_owned)
+            .collect();
 
-        for budget in 0..=40 {
-            let formatted = format_file_label(&specs[0], budget);
-            let total_w = display_width(&formatted.filename)
-                + display_width(formatted.separator)
-                + formatted.dir_hint.as_deref().map_or(0, display_width);
-            assert!(
-                total_w <= budget,
-                "budget={budget}, total_w={total_w}, formatted={formatted:?}"
-            );
-            assert!(!formatted.filename.contains('\x1b'));
-            assert!(!formatted.filename.contains('\t'));
+        // Full path fits at 36+ cells.
+        assert_eq!(
+            format_directory_header(&segs, 40),
+            "crates/diffvet-core/src/rules/tier2/"
+        );
+
+        // Middle-elides preserving first segment and as many trailing segments as fit.
+        assert_eq!(
+            format_directory_header(&segs, 26),
+            "crates/…/src/rules/tier2/"
+        );
+        assert_eq!(format_directory_header(&segs, 22), "crates/…/rules/tier2/");
+        assert_eq!(format_directory_header(&segs, 16), "crates/…/tier2/");
+
+        // When even `first/…/last/` cannot fit, right-truncates cleanly within budget.
+        let right_trunc = format_directory_header(&segs, 12);
+        assert_eq!(right_trunc, "crates/diff…");
+        assert!(display_width(&right_trunc) <= 12);
+
+        // Single-segment overlong directory right-truncates cleanly.
+        let single = vec!["very_long_directory_name".to_owned()];
+        assert_eq!(format_directory_header(&single, 12), "very_long_d…");
+
+        // Zero budget produces empty string without panic.
+        assert_eq!(format_directory_header(&segs, 0), "");
+    }
+
+    #[test]
+    fn adaptive_indentation_shrinks_on_narrow_sidebars_and_caps_deep_trees() {
+        // Normal sidebar (>= 26 inner / >= 28 outer): 2-space steps, capped cleanly.
+        assert_eq!(compute_indent_cols(0, 34), 2);
+        assert_eq!(compute_indent_cols(1, 34), 4);
+        assert_eq!(compute_indent_cols(2, 34), 6);
+        assert_eq!(compute_indent_cols(3, 34), 8);
+        assert_eq!(compute_indent_cols(5, 34), 12);
+        assert_eq!(compute_indent_cols(12, 34), 12); // capped!
+
+        // Narrow sidebar (< 26 inner / < 28 outer, e.g. 80x24 -> 22 inner cols): 1-space steps.
+        assert_eq!(compute_indent_cols(0, 22), 1);
+        assert_eq!(compute_indent_cols(1, 22), 2);
+        assert_eq!(compute_indent_cols(2, 22), 3);
+        assert_eq!(compute_indent_cols(4, 22), 5);
+        assert_eq!(compute_indent_cols(10, 22), 5); // capped so filename keeps >= 13 cells!
+
+        // Minimum sidebar (16 outer / 14 inner): caps at 2 spaces.
+        assert_eq!(compute_indent_cols(0, 14), 1);
+        assert_eq!(compute_indent_cols(1, 14), 2);
+        assert_eq!(compute_indent_cols(8, 14), 2);
+
+        // Extreme tiny width drops indentation to 0.
+        assert_eq!(compute_indent_cols(3, 8), 0);
+    }
+
+    #[test]
+    fn unicode_and_control_characters_respect_display_width_across_all_widths() {
+        let file = fake_file("src/\x1b[31mモジュール/サブ/テスト\tファイル.rs");
+        let split = split_display_path(&file.path);
+        let theme = ResolvedTheme::default();
+
+        assert!(!split.filename.contains('\x1b'));
+        assert!(!split.filename.contains('\t'));
+        for seg in &split.parent_segments {
+            assert!(!seg.contains('\x1b'));
+            assert!(!seg.contains('\t'));
+        }
+
+        for width in 1..=45 {
+            let dir_line = render_directory_row(&split.parent_segments, 2, width, &theme);
+            let dir_w: usize = dir_line
+                .spans
+                .iter()
+                .map(|s| display_width(&s.content))
+                .sum();
+            assert!(dir_w <= width, "dir width={width} exceeded: {dir_w}");
+
+            for is_selected in [false, true] {
+                let file_line = render_file_row(
+                    &file,
+                    &split.filename,
+                    3,
+                    (0, 1),
+                    0,
+                    is_selected,
+                    width,
+                    &theme,
+                );
+                let file_w: usize = file_line
+                    .spans
+                    .iter()
+                    .map(|s| display_width(&s.content))
+                    .sum();
+                assert!(
+                    file_w <= width,
+                    "file width={width} selected={is_selected} exceeded: {file_w}"
+                );
+            }
         }
     }
 
@@ -1000,55 +1279,6 @@ mod tests {
     }
 
     #[test]
-    fn two_char_nested_directory_hint_renders_intact_at_tight_width() {
-        let files = vec![fake_file("crates/diffvet-tui/src/ui/sidebar.rs")];
-        let specs = build_file_label_specs(&files);
-        // `sidebar.rs` is 10 cells; budget 13 leaves 1-space separator + 2-cell `"ui"`.
-        let formatted = format_file_label(&specs[0], 13);
-        assert_eq!(formatted.filename, "sidebar.rs");
-        assert_eq!(formatted.separator, " ");
-        assert_eq!(formatted.dir_hint.as_deref(), Some("ui"));
-    }
-
-    #[test]
-    fn selected_row_maintains_distinct_filename_and_dir_hint_styles_across_all_presets() {
-        let files = vec![fake_file("crates/diffvet-tui/src/ui/sidebar.rs")];
-        let specs = build_file_label_specs(&files);
-
-        for preset in [
-            ThemePreset::Ansi,
-            ThemePreset::Dark,
-            ThemePreset::Light,
-            ThemePreset::Catppuccin,
-            ThemePreset::TokyoNight,
-        ] {
-            let cfg = ThemeConfig {
-                preset,
-                ..ThemeConfig::default()
-            };
-            let theme = ResolvedTheme::from_config(&cfg);
-            let line = render_file_row(&files[0], &specs[0], (0, 1), 0, true, 40, &theme);
-
-            let fname_span = line
-                .spans
-                .iter()
-                .find(|s| s.content == "sidebar.rs")
-                .expect("filename span");
-            let dir_span = line
-                .spans
-                .iter()
-                .find(|s| s.content.contains("ui"))
-                .expect("dir hint span");
-
-            assert!(fname_span.style.add_modifier.contains(Modifier::BOLD));
-            assert!(dir_span.style.add_modifier.contains(Modifier::DIM));
-            assert!(!dir_span.style.add_modifier.contains(Modifier::BOLD));
-            assert_eq!(fname_span.style.bg, dir_span.style.bg);
-            assert_ne!(fname_span.style, dir_span.style);
-        }
-    }
-
-    #[test]
     fn file_rows_render_fixed_width_color_coded_status_indicators_for_all_statuses() {
         let cases = [
             (FileStatus::Added, "A", "src/added.rs"),
@@ -1074,16 +1304,16 @@ mod tests {
             for (status, expected_glyph, path) in cases {
                 let mut file = fake_file(path);
                 file.status = status;
-                let specs = build_file_label_specs(std::slice::from_ref(&file));
+                let filename = split_display_path(&file.path).filename;
 
-                // Unselected row: `" ○ X filename..."` with semantic `file_status_style`.
-                let unselected = render_file_row(&file, &specs[0], (0, 1), 0, false, 40, &theme);
+                // Unselected row at depth 1 on 40-col inner width (`    ○ X filename...`).
+                let unselected = render_file_row(&file, &filename, 1, (0, 1), 0, false, 40, &theme);
                 let plain_unsel: String = unselected
                     .spans
                     .iter()
                     .map(|s| s.content.as_ref())
                     .collect();
-                let expected_prefix = format!(" ○ {expected_glyph} {}", specs[0].filename);
+                let expected_prefix = format!("    ○ {expected_glyph} {filename}");
                 assert!(
                     plain_unsel.starts_with(&expected_prefix),
                     "preset={preset:?} status={status:?} line={plain_unsel:?}"
@@ -1100,7 +1330,7 @@ mod tests {
                 );
 
                 // Selected row: keeps fixed alignment, continuous SelectionBg, and contrast-safe style.
-                let selected = render_file_row(&file, &specs[0], (0, 1), 0, true, 40, &theme);
+                let selected = render_file_row(&file, &filename, 1, (0, 1), 0, true, 40, &theme);
                 let plain_sel: String = selected.spans.iter().map(|s| s.content.as_ref()).collect();
                 assert!(
                     plain_sel.starts_with(&expected_prefix),
