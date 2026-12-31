@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- Dedicated `Tests` review group separating clean test changes from `Flagged` risk signals and `Core Logic` across `diffvet-core`, `diffvet-tui`, and `diffvet-cli` (#103): added SemVer-compatible `#[non_exhaustive]` `ReviewGroup` (`Flagged` -> `CoreLogic` -> `Tests` -> `Mechanical`), `ReviewGroupCounts`, `ReviewGroupSummary`, and `AnalysisReport` accessors (`file_group`, `hunk_group`, `files_in_group`, `group_summary`) alongside `FileAnalysis::review_group` and `HunkAnalysis::review_group`; routed clean test files and production files whose only non-mechanical hunks are inside inline test scopes (e.g., Rust `#[cfg(test)] mod` blocks or AST `@test_fn` functions) into `Tests` while keeping mixed production + inline-test files in `Core Logic` (preserving hunk-level `Tests` classification), promoting test files with active smell findings or security touches to `Flagged`, and keeping mechanical-only test diffs in `Mechanical`; rendered `Tests` as a collapsible sidebar section expanded by default in `diffvet review` with remappable `KeyAction::ToggleTests` (`t` / `[keybindings].toggle_tests`), `Flagged -> Core Logic -> Tests -> Mechanical` auto-advance (`a`, `n`, `p`), and `[theme].lane_tests` (`ThemeToken::LaneTests`) across all five presets (`ansi`, `dark`, `light`, `catppuccin`, `tokyo-night`); surfaced `Tests` counts cleanly in `diffvet check` `human`, `markdown`, and backwards-compatible `schema_version = 1` `json` outputs.
+
+### Changed
+- Clean test modifications no longer auto-promote into `ReviewLane::Flagged` (retaining `FlagReason::TestModification` for backwards compatibility and `ReviewGroup::Tests` classification).
+
 ## [1.0.0] - 2026-12-26
 
 First stable release of `diffvet` (`diffvet-langs`, `diffvet-core`, `diffvet-tui`, and `diffvet`) with stabilized `1.x` public library APIs, full Phase 1 & Phase 2 capabilities, and OIDC-backed cross-platform distribution. Optional out-of-process Deep Analyzer sidecars under `analyzers/` continue to follow an independent release lifecycle.

@@ -11,8 +11,8 @@ use diffvet_core::{
     AnalysisReport, AnalyzerDiagnostic, AnalyzerDiagnosticLevel, AnalyzerMetadata,
     CheckpointResolution, CommentAnchor, FileStatus, Finding, FindingRuleId, FlagReason, HunkId,
     HunkMoveProvenance, MechanicalReason, MoveDirection, MoveKind, MovedBlockKind,
-    MovedBlockRecord, ResolutionStatus, ResolutionSummary, ReviewBudget, ReviewLane, RuleSeverity,
-    format_line_anchor, normalize_display_path,
+    MovedBlockRecord, ResolutionStatus, ResolutionSummary, ReviewBudget, ReviewGroup,
+    ReviewGroupSummary, ReviewLane, RuleSeverity, format_line_anchor, normalize_display_path,
 };
 use serde::Serialize;
 
@@ -60,16 +60,18 @@ pub fn format_check_report(
 #[must_use]
 pub fn format_human(report: &AnalysisReport, resolution: Option<&CheckpointResolution>) -> String {
     let budget = &report.budget;
+    let groups = report.group_summary();
     let mut out = String::new();
 
     let _ = writeln!(out, "diffvet check ({})", report.source_label);
     let _ = writeln!(
         out,
-        "Files: {} ({} Flagged, {} Core Logic, {} Mechanical) | LOC: +{} / -{} ({:.1}% mechanical)",
+        "Files: {} ({} Flagged, {} Core Logic, {} Tests, {} Mechanical) | LOC: +{} / -{} ({:.1}% mechanical)",
         budget.total_files,
-        budget.flagged_files,
-        budget.core_logic_files,
-        budget.mechanical_files,
+        groups.flagged.files,
+        groups.core_logic.files,
+        groups.tests.files,
+        groups.mechanical.files,
         budget.lines_added,
         budget.lines_removed,
         budget.mechanical_pct
@@ -144,6 +146,7 @@ pub fn format_json(
     resolution: Option<&CheckpointResolution>,
 ) -> diffvet_core::Result<String> {
     let passed = !exceeds_threshold(report, fail_on);
+    let groups = report.group_summary();
 
     let files: Vec<JsonFileAnalysis<'_>> = report
         .files
@@ -154,6 +157,7 @@ pub fn format_json(
             old_path: file.old_path.as_deref().map(normalize_display_path),
             status: file.status,
             lane: file.lane,
+            group: report.file_group(file),
             flag_reasons: &file.flag_reasons,
             mechanical_reason: file.mechanical_reason,
             finding_indices: &file.finding_indices,
@@ -167,6 +171,7 @@ pub fn format_json(
                     hunk_index: hunk.hunk_index,
                     hunk_id: &hunk.hunk_id,
                     lane: hunk.lane,
+                    group: report.hunk_group(hunk),
                     flag_reasons: &hunk.flag_reasons,
                     mechanical_reason: hunk.mechanical_reason,
                     finding_indices: &hunk.finding_indices,
@@ -214,6 +219,7 @@ pub fn format_json(
         passed,
         fail_on,
         budget: &report.budget,
+        groups,
         files,
         findings,
         moved_blocks,
@@ -235,17 +241,19 @@ pub fn format_markdown(
     resolution: Option<&CheckpointResolution>,
 ) -> String {
     let budget = &report.budget;
+    let groups = report.group_summary();
     let mut out = String::new();
 
     out.push_str("# diffvet Check Report\n\n");
     let _ = writeln!(out, "- **Scope:** `{}`", report.source_label);
     let _ = writeln!(
         out,
-        "- **Files:** {} ({} Flagged, {} Core Logic, {} Mechanical) · **LOC:** +{} / -{} ({:.1}% mechanical)",
+        "- **Files:** {} ({} Flagged, {} Core Logic, {} Tests, {} Mechanical) · **LOC:** +{} / -{} ({:.1}% mechanical)",
         budget.total_files,
-        budget.flagged_files,
-        budget.core_logic_files,
-        budget.mechanical_files,
+        groups.flagged.files,
+        groups.core_logic.files,
+        groups.tests.files,
+        groups.mechanical.files,
         budget.lines_added,
         budget.lines_removed,
         budget.mechanical_pct
@@ -703,6 +711,7 @@ struct CheckJsonReport<'a> {
     passed: bool,
     fail_on: Option<RuleSeverity>,
     budget: &'a ReviewBudget,
+    groups: ReviewGroupSummary,
     files: Vec<JsonFileAnalysis<'a>>,
     findings: Vec<JsonFinding<'a>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -763,6 +772,7 @@ struct JsonFileAnalysis<'a> {
     old_path: Option<String>,
     status: FileStatus,
     lane: ReviewLane,
+    group: ReviewGroup,
     flag_reasons: &'a [FlagReason],
     mechanical_reason: Option<MechanicalReason>,
     finding_indices: &'a [usize],
@@ -777,6 +787,7 @@ struct JsonHunkAnalysis<'a> {
     hunk_index: usize,
     hunk_id: &'a HunkId,
     lane: ReviewLane,
+    group: ReviewGroup,
     flag_reasons: &'a [FlagReason],
     mechanical_reason: Option<MechanicalReason>,
     finding_indices: &'a [usize],

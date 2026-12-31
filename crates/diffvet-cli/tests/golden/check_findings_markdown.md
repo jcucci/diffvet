@@ -1,7 +1,7 @@
 # diffvet Check Report
 
 - **Scope:** `working tree`
-- **Files:** 4 (2 Flagged, 1 Core Logic, 1 Mechanical) · **LOC:** +13 / -3 (12.5% mechanical)
+- **Files:** 4 (2 Flagged, 1 Core Logic, 0 Tests, 1 Mechanical) · **LOC:** +13 / -3 (12.5% mechanical)
 - **Findings:** 3 total (1 error, 2 warn, 0 info)
 
 ## Findings

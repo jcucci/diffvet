@@ -679,17 +679,21 @@ fn render_hunk_header_row(
         return Line::from("");
     };
     let review_state = state.hunk_state(hunk_id);
+    let hunk_analysis = state
+        .selected_file_analysis()
+        .and_then(|file| file.hunks.get(*hunk_index));
+    let group = hunk_analysis.map_or_else(
+        || diffvet_core::ReviewGroup::from(*lane),
+        diffvet_core::HunkAnalysis::review_group,
+    );
     let move_badge = if state.is_raw_diff_mode() {
         None
     } else {
-        state
-            .selected_file_analysis()
-            .and_then(|file| file.hunks.get(*hunk_index))
-            .and_then(|hunk| format_hunk_move_badge(&hunk.move_provenance))
+        hunk_analysis.and_then(|hunk| format_hunk_move_badge(&hunk.move_provenance))
     };
     render_hunk_header(
         header,
-        *lane,
+        group,
         review_state,
         *additions,
         *deletions,
@@ -754,8 +758,8 @@ fn build_diff_title(
         ),
         Span::raw(" "),
         Span::styled(
-            format!("[{}]", file.lane.as_str()),
-            theme.lane_style(file.lane),
+            format!("[{}]", file.review_group().as_str()),
+            theme.group_style(file.review_group()),
         ),
         Span::raw(" "),
         Span::styled(
@@ -789,7 +793,7 @@ fn build_diff_title(
 )]
 fn render_hunk_header(
     header: &str,
-    lane: diffvet_core::ReviewLane,
+    group: diffvet_core::ReviewGroup,
     review_state: HunkReviewState,
     additions: usize,
     deletions: usize,
@@ -886,7 +890,7 @@ fn render_hunk_header(
         spans.push(Span::styled(truncated_header, header_style));
     }
 
-    spans.push(Span::styled(truncated_suffix, theme.lane_style(lane)));
+    spans.push(Span::styled(truncated_suffix, theme.group_style(group)));
     Line::from(spans)
 }
 

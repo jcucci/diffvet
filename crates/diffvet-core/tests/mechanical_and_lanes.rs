@@ -625,7 +625,7 @@ fn flags_security_tests_and_public_api_changes_while_keeping_body_edits_core_log
     let ts_export_before = "function helper(x: number): number {\n  return x + 1;\n}\n\nconst a = 1;\nconst b = 2;\nconst c = 3;\nconst d = 4;\nconst e = 5;\n";
     let ts_export_after = "function helper(x: number): number {\n  return x + 1;\n}\n\nconst a = 1;\nconst b = 2;\nconst c = 3;\nconst d = 4;\nconst e = 5;\nexport { helper };\n";
 
-    // 4. Test file substantive edit -> Flagged(TestModification).
+    // 4. Test file substantive edit -> CoreLogic lane / Tests group (not auto-flagged!).
     let test_before = "fn helper() {}\n#[test]\nfn checks_sum() {\n    assert_eq!(1 + 1, 2);\n}\n";
     let test_after = "fn helper() {}\n#[test]\nfn checks_sum() {\n    assert_eq!(1 + 1, 2);\n    assert_eq!(2 + 2, 4);\n}\n";
 
@@ -689,7 +689,11 @@ fn flags_security_tests_and_public_api_changes_while_keeping_body_edits_core_log
     let test_file = report
         .file_by_path(Path::new("tests/math_test.rs"))
         .expect("math_test");
-    assert_eq!(test_file.lane, ReviewLane::Flagged);
+    assert_eq!(test_file.lane, ReviewLane::CoreLogic);
+    assert_eq!(
+        report.file_group(test_file),
+        diffvet_core::ReviewGroup::Tests
+    );
     assert!(
         test_file
             .flag_reasons
@@ -1352,4 +1356,280 @@ fn expanded_formatting_equivalence_and_opt_in_key_order_work_end_to_end() {
         .expect("order.json");
     assert_eq!(json_arr_opt_in.lane, ReviewLane::CoreLogic);
     assert_eq!(json_arr_opt_in.mechanical_reason, None);
+}
+
+// ===========================================================================
+// 11. Dedicated Tests review group (Issue #103)
+// ===========================================================================
+
+fn build_tests_group_clean_test_files() -> Vec<FileDiff> {
+    vec![
+        file_diff_from_versions(
+            "tests/math_test.rs",
+            Some("#[test]\nfn adds() {\n    assert_eq!(1 + 1, 2);\n}\n"),
+            "#[test]\nfn adds() {\n    assert_eq!(1 + 1, 2);\n    assert_eq!(2 + 3, 5);\n}\n",
+        ),
+        file_diff_from_versions(
+            "src/OrderServiceTests.cs",
+            Some(
+                "public class OrderServiceTests {\n    [Fact]\n    public void Sums() { Assert.Equal(2, 1 + 1); }\n}\n",
+            ),
+            "public class OrderServiceTests {\n    [Fact]\n    public void Sums() { Assert.Equal(2, 1 + 1); Assert.Equal(4, 2 + 2); }\n}\n",
+        ),
+        file_diff_from_versions(
+            "web/App.spec.tsx",
+            Some("test('renders', () => {\n  expect(1).toBe(1);\n});\n"),
+            "test('renders', () => {\n  expect(1).toBe(1);\n  expect(2).toBe(2);\n});\n",
+        ),
+        file_diff_from_versions(
+            "pkg/handler_test.go",
+            Some(
+                "package pkg\nimport \"testing\"\nfunc TestAdd(t *testing.T) {\n\tif 1+1 != 2 { t.Fail() }\n}\n",
+            ),
+            "package pkg\nimport \"testing\"\nfunc TestAdd(t *testing.T) {\n\tif 1+1 != 2 { t.Fail() }\n\tif 2+2 != 4 { t.Fail() }\n}\n",
+        ),
+        file_diff_from_versions(
+            "app/test_billing.py",
+            Some("def test_bill():\n    assert 1 + 1 == 2\n"),
+            "def test_bill():\n    assert 1 + 1 == 2\n    assert 2 + 2 == 4\n",
+        ),
+        FileDiff::new(
+            PathBuf::from("tests/empty_new_test.rs"),
+            None,
+            FileStatus::Added,
+            Vec::new(),
+        ),
+    ]
+}
+
+fn build_tests_group_inline_and_mixed_files() -> Vec<FileDiff> {
+    let mut mech_plus_inline_before = String::from("use std::io;\n\n");
+    let mut mech_plus_inline_after = String::from("use std::fmt;\nuse std::io;\n\n");
+    let mut mixed_sep_before = String::from("fn calc(x: i32) -> i32 {\n    x + 1\n}\n");
+    let mut mixed_sep_after = String::from("fn calc(x: i32) -> i32 {\n    x + 2\n}\n");
+    for i in 0..10 {
+        let _ = writeln!(mech_plus_inline_before, "fn pad_{i}() -> i32 {{ {i} }}");
+        let _ = writeln!(mech_plus_inline_after, "fn pad_{i}() -> i32 {{ {i} }}");
+        let _ = writeln!(mixed_sep_before, "fn spacer_{i}() -> i32 {{ {i} }}");
+        let _ = writeln!(mixed_sep_after, "fn spacer_{i}() -> i32 {{ {i} }}");
+    }
+    mech_plus_inline_before.push_str(
+        "\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn ok() { assert_eq!(1, 1); }\n}\n",
+    );
+    mech_plus_inline_after.push_str(
+        "\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn ok() { assert_eq!(1, 1); assert_eq!(2, 2); }\n}\n",
+    );
+    mixed_sep_before.push_str(
+        "\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() { assert_eq!(super::calc(1), 2); }\n}\n",
+    );
+    mixed_sep_after.push_str(
+        "\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() { assert_eq!(super::calc(1), 3); }\n}\n",
+    );
+
+    vec![
+        file_diff_from_versions(
+            "src/inline_existing.rs",
+            Some(
+                "fn helper(x: i32) -> i32 {\n    x + 1\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn checks_helper() {\n        assert_eq!(super::helper(1), 2);\n    }\n}\n",
+            ),
+            "fn helper(x: i32) -> i32 {\n    x + 1\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn checks_helper() {\n        assert_eq!(super::helper(1), 2);\n        assert_eq!(super::helper(2), 3);\n    }\n}\n",
+        ),
+        file_diff_from_versions(
+            "src/inline_new.rs",
+            Some("fn double(x: i32) -> i32 {\n    x * 2\n}\n"),
+            "fn double(x: i32) -> i32 {\n    x * 2\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn doubles() {\n        assert_eq!(super::double(3), 6);\n    }\n}\n",
+        ),
+        file_diff_from_versions(
+            "src/mech_plus_inline.rs",
+            Some(&mech_plus_inline_before),
+            &mech_plus_inline_after,
+        ),
+        file_diff_from_versions(
+            "src/math.zig",
+            Some(
+                "const std = @import(\"std\");\nfn add(a: i32, b: i32) i32 {\n    return a + b;\n}\n\ntest \"adds\" {\n    try std.testing.expectEqual(@as(i32, 3), add(1, 2));\n}\n",
+            ),
+            "const std = @import(\"std\");\nfn add(a: i32, b: i32) i32 {\n    return a + b;\n}\n\ntest \"adds\" {\n    try std.testing.expectEqual(@as(i32, 3), add(1, 2));\n    try std.testing.expectEqual(@as(i32, 7), add(3, 4));\n}\n",
+        ),
+        file_diff_from_versions(
+            "src/mixed_sep.rs",
+            Some(&mixed_sep_before),
+            &mixed_sep_after,
+        ),
+        file_diff_from_versions(
+            "src/mixed_same_hunk.rs",
+            Some(
+                "fn prod() -> i32 {\n    1\n}\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() { assert_eq!(super::prod(), 1); }\n}\n",
+            ),
+            "fn prod() -> i32 {\n    2\n}\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn t() { assert_eq!(super::prod(), 2); }\n}\n",
+        ),
+    ]
+}
+
+fn build_tests_group_flagged_and_mechanical_files() -> Vec<FileDiff> {
+    let synthetic_skip = concat!(
+        "#[test]\n#[",
+        "ignore]\nfn runs() {\n    assert_eq!(1, 1);\n}\n"
+    );
+    let synthetic_aws_key = concat!(
+        "#[test]\nfn t() {\n    let k = \"",
+        "AKIA",
+        "IOSFODNN7REALKEY\";\n    assert!(!k.is_empty());\n}\n"
+    );
+    vec![
+        file_diff_from_versions("tests/__snapshots__/card.snap", Some("a\n"), "b\n"),
+        file_diff_from_versions(
+            "tests/fmt_only_test.rs",
+            Some("#[test]\nfn fmt_only() { assert_eq!(1, 1); }\n"),
+            "#[test]\nfn fmt_only() {\n    assert_eq!(1, 1);\n}\n",
+        ),
+        file_diff_from_versions(
+            "tests/import_only_test.rs",
+            Some("use std::io;\n#[test]\nfn imp() { assert_eq!(1, 1); }\n"),
+            "use std::fs;\nuse std::io;\n#[test]\nfn imp() { assert_eq!(1, 1); }\n",
+        ),
+        file_diff_from_versions(
+            "tests/dropped_test.rs",
+            Some("#[test]\nfn verifies() {\n    assert_eq!(1, 1);\n    assert_eq!(2, 2);\n}\n"),
+            "#[test]\nfn verifies() {\n    let _ = 1 + 1;\n}\n",
+        ),
+        file_diff_from_versions(
+            "tests/skipped_test.rs",
+            Some("#[test]\nfn runs() {\n    assert_eq!(1, 1);\n}\n"),
+            synthetic_skip,
+        ),
+        file_diff_from_versions(
+            "tests/secret_test.rs",
+            Some("#[test]\nfn t() { assert_eq!(1, 1); }\n"),
+            synthetic_aws_key,
+        ),
+        file_diff_from_versions("tests/fixture.pem", None, "placeholder-key\n"),
+    ]
+}
+
+#[test]
+fn routes_clean_test_files_and_inline_test_only_files_to_tests_group() {
+    use diffvet_core::ReviewGroup;
+
+    let mut files = build_tests_group_clean_test_files();
+    files.extend(build_tests_group_inline_and_mixed_files());
+    let diff = DiffSet::new("issue-103-tests-clean-and-inline", None, files);
+    let report = RuleEngine::with_all_defaults().analyze_report(&diff, &Config::default());
+
+    for path in [
+        "tests/math_test.rs",
+        "src/OrderServiceTests.cs",
+        "web/App.spec.tsx",
+        "pkg/handler_test.go",
+        "app/test_billing.py",
+        "src/inline_existing.rs",
+        "src/inline_new.rs",
+        "src/mech_plus_inline.rs",
+        "src/math.zig",
+        "tests/empty_new_test.rs",
+    ] {
+        let file = report.file_by_path(Path::new(path)).expect(path);
+        assert_eq!(file.lane, ReviewLane::CoreLogic, "{path} 1.x SemVer lane");
+        assert_eq!(report.file_group(file), ReviewGroup::Tests, "{path} group");
+    }
+
+    let mech_inline = report
+        .file_by_path(Path::new("src/mech_plus_inline.rs"))
+        .expect("mech_plus_inline.rs");
+    assert_eq!(
+        report.hunk_group(&mech_inline.hunks[0]),
+        ReviewGroup::Mechanical
+    );
+    assert_eq!(report.hunk_group(&mech_inline.hunks[1]), ReviewGroup::Tests);
+
+    let mixed_sep = report
+        .file_by_path(Path::new("src/mixed_sep.rs"))
+        .expect("mixed_sep.rs");
+    assert_eq!(report.file_group(mixed_sep), ReviewGroup::CoreLogic);
+    assert_eq!(
+        report.hunk_group(&mixed_sep.hunks[0]),
+        ReviewGroup::CoreLogic
+    );
+    assert_eq!(report.hunk_group(&mixed_sep.hunks[1]), ReviewGroup::Tests);
+
+    let mixed_same = report
+        .file_by_path(Path::new("src/mixed_same_hunk.rs"))
+        .expect("mixed_same_hunk.rs");
+    assert_eq!(report.file_group(mixed_same), ReviewGroup::CoreLogic);
+    assert_eq!(
+        report.hunk_group(&mixed_same.hunks[0]),
+        ReviewGroup::CoreLogic
+    );
+}
+
+#[test]
+fn tests_group_preserves_flag_promotion_mechanical_stay_and_ordering_summary() {
+    use diffvet_core::ReviewGroup;
+
+    let config = Config::from_toml_str(
+        "[mechanical]\ngenerated_globs = [\"**/*.snap\"]\n",
+        Path::new(".diffvet.toml"),
+    )
+    .expect("valid config");
+    let mut files = build_tests_group_flagged_and_mechanical_files();
+    files.extend(build_tests_group_clean_test_files());
+    files.extend(build_tests_group_inline_and_mixed_files());
+    let diff = DiffSet::new("issue-103-tests-invariants", None, files);
+    let report = RuleEngine::with_all_defaults().analyze_report(&diff, &config);
+
+    for path in [
+        "tests/dropped_test.rs",
+        "tests/skipped_test.rs",
+        "tests/secret_test.rs",
+        "tests/fixture.pem",
+    ] {
+        let file = report.file_by_path(Path::new(path)).expect(path);
+        assert_eq!(file.lane, ReviewLane::Flagged, "{path} must be Flagged");
+        assert_eq!(report.file_group(file), ReviewGroup::Flagged);
+    }
+    for path in [
+        "tests/fmt_only_test.rs",
+        "tests/import_only_test.rs",
+        "tests/__snapshots__/card.snap",
+    ] {
+        let file = report.file_by_path(Path::new(path)).expect(path);
+        assert_eq!(
+            file.lane,
+            ReviewLane::Mechanical,
+            "{path} must stay Mechanical"
+        );
+        assert_eq!(report.file_group(file), ReviewGroup::Mechanical);
+    }
+
+    let file_groups: Vec<ReviewGroup> = report.files.iter().map(|f| report.file_group(f)).collect();
+    assert!(file_groups.windows(2).all(|w| w[0] <= w[1]));
+    let queue_groups: Vec<ReviewGroup> = report
+        .review_queue()
+        .into_iter()
+        .map(|(_, h)| report.hunk_group(h))
+        .collect();
+    assert!(queue_groups.windows(2).all(|w| w[0] <= w[1]));
+
+    let summary = report.group_summary();
+    assert_eq!(
+        (
+            summary.flagged.files,
+            summary.core_logic.files,
+            summary.tests.files,
+            summary.mechanical.files
+        ),
+        (4, 2, 10, 3)
+    );
+    assert_eq!(report.files_in_group(ReviewGroup::Tests).count(), 10);
+    assert_eq!(
+        summary.core_logic.files + summary.tests.files,
+        report.budget.core_logic_files
+    );
+    assert_eq!(
+        summary.flagged.hunks
+            + summary.core_logic.hunks
+            + summary.tests.hunks
+            + summary.mechanical.hunks,
+        report.budget.total_hunks
+    );
 }

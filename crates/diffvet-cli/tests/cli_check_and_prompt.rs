@@ -981,3 +981,132 @@ fn check_ignore_comments_flag_and_config_enforce_smell_safety_invariant() {
     assert_eq!(clean_cfg["lane"], "mechanical");
     assert_eq!(clean_cfg["mechanical_reason"], "comment_only");
 }
+
+fn setup_tests_group_repo(repo: &std::path::Path) -> std::io::Result<()> {
+    use std::fmt::Write as _;
+
+    fs::create_dir_all(repo.join("src"))?;
+    fs::create_dir_all(repo.join("tests"))?;
+    init_git_repo(repo);
+
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )?;
+    fs::write(
+        repo.join("src/core.rs"),
+        "fn calc(x: i32) -> i32 {\n    x + 1\n}\n",
+    )?;
+    fs::write(
+        repo.join("src/inline_only.rs"),
+        "fn helper(x: i32) -> i32 {\n    x * 2\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn ok() { assert_eq!(super::helper(2), 4); }\n}\n",
+    )?;
+    let mut mixed_before = String::from("fn prod(x: i32) -> i32 {\n    x + 1\n}\n");
+    for i in 0..8 {
+        let _ = writeln!(mixed_before, "fn pad_{i}() -> i32 {{ {i} }}");
+    }
+    mixed_before.push_str(
+        "\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn checks() { assert_eq!(super::prod(1), 2); }\n}\n",
+    );
+    fs::write(repo.join("src/mixed.rs"), &mixed_before)?;
+    fs::write(
+        repo.join("tests/unit_test.rs"),
+        "#[test]\nfn base() {\n    assert_eq!(1, 1);\n}\n",
+    )?;
+    fs::write(
+        repo.join("tests/risky_test.rs"),
+        "#[test]\nfn risky() {\n    assert_eq!(1, 1);\n}\n",
+    )?;
+
+    run_git(repo, &["add", "."]);
+    run_git(repo, &["commit", "-m", "initial"]);
+
+    fs::write(
+        repo.join("Cargo.toml"),
+        "[package]\nname = \"demo\"\nversion = \"0.2.0\"\nedition = \"2024\"\n",
+    )?;
+    fs::write(
+        repo.join("src/core.rs"),
+        "fn calc(x: i32) -> i32 {\n    x + 2\n}\n",
+    )?;
+    fs::write(
+        repo.join("src/inline_only.rs"),
+        "fn helper(x: i32) -> i32 {\n    x * 2\n}\n\n#[cfg(test)]\nmod tests {\n    #[test]\n    fn ok() {\n        assert_eq!(super::helper(2), 4);\n        assert_eq!(super::helper(3), 6);\n    }\n}\n",
+    )?;
+    let mixed_after = mixed_before.replacen("x + 1", "x + 3", 1).replacen(
+        "assert_eq!(super::prod(1), 2);",
+        "assert_eq!(super::prod(1), 4);",
+        1,
+    );
+    fs::write(repo.join("src/mixed.rs"), mixed_after)?;
+    fs::write(
+        repo.join("tests/unit_test.rs"),
+        "#[test]\nfn base() {\n    assert_eq!(1, 1);\n    assert_eq!(2, 2);\n}\n",
+    )?;
+    fs::write(
+        repo.join("tests/risky_test.rs"),
+        concat!(
+            "#[test]\n#[",
+            "ignore]\nfn risky() {\n    assert_eq!(1, 1);\n}\n"
+        ),
+    )
+}
+
+#[test]
+fn check_surfaces_tests_group_counts_across_human_markdown_and_json_formats() {
+    let dir = TempDir::new("tests-group-cli");
+    let repo = dir.path().join("repo");
+    let xdg = dir.path().join("xdg");
+    fs::create_dir_all(&xdg).unwrap();
+    setup_tests_group_repo(&repo).unwrap();
+
+    // Human output includes `Tests` count cleanly.
+    let human = run_diffvet(&repo, &xdg, &["check", "--format", "human"]);
+    assert_eq!(human.status.code(), Some(0));
+    let human_str = String::from_utf8(human.stdout).unwrap();
+    assert!(
+        human_str.contains("Files: 6 (1 Flagged, 2 Core Logic, 2 Tests, 1 Mechanical)"),
+        "human:\n{human_str}"
+    );
+
+    // Markdown output includes `Tests` count cleanly.
+    let md = run_diffvet(&repo, &xdg, &["check", "--format", "markdown"]);
+    assert_eq!(md.status.code(), Some(0));
+    let md_str = String::from_utf8(md.stdout).unwrap();
+    assert!(
+        md_str.contains("- **Files:** 6 (1 Flagged, 2 Core Logic, 2 Tests, 1 Mechanical)"),
+        "markdown:\n{md_str}"
+    );
+
+    // JSON output stays schema_version = 1 with additive `groups` and per-file/hunk `group`.
+    let json_out = run_diffvet(&repo, &xdg, &["check", "--format", "json"]);
+    assert_eq!(json_out.status.code(), Some(0));
+    let doc: Value = serde_json::from_slice(&json_out.stdout).unwrap();
+    assert_eq!(doc["schema_version"], 1);
+    assert_eq!(doc["budget"]["total_files"], 6);
+    assert_eq!(doc["budget"]["flagged_files"], 1);
+    assert_eq!(doc["budget"]["core_logic_files"], 4);
+    assert_eq!(doc["budget"]["mechanical_files"], 1);
+    assert_eq!(doc["groups"]["flagged"]["files"], 1);
+    assert_eq!(doc["groups"]["core_logic"]["files"], 2);
+    assert_eq!(doc["groups"]["tests"]["files"], 2);
+    assert_eq!(doc["groups"]["mechanical"]["files"], 1);
+
+    let unit_test = find_json_file(&doc, "tests/unit_test.rs").unwrap();
+    assert_eq!(unit_test["lane"], "core_logic");
+    assert_eq!(unit_test["group"], "tests");
+
+    let inline_only = find_json_file(&doc, "src/inline_only.rs").unwrap();
+    assert_eq!(inline_only["lane"], "core_logic");
+    assert_eq!(inline_only["group"], "tests");
+
+    let mixed = find_json_file(&doc, "src/mixed.rs").unwrap();
+    assert_eq!(mixed["lane"], "core_logic");
+    assert_eq!(mixed["group"], "core_logic");
+    assert_eq!(mixed["hunks"][0]["group"], "core_logic");
+    assert_eq!(mixed["hunks"][1]["group"], "tests");
+
+    let risky = find_json_file(&doc, "tests/risky_test.rs").unwrap();
+    assert_eq!(risky["lane"], "flagged");
+    assert_eq!(risky["group"], "flagged");
+}

@@ -17,8 +17,8 @@ pub mod rules;
 pub use analysis::{
     AnalysisReport, FileAnalysis, FlagReason, HunkAnalysis, HunkMoveProvenance, HunkSliderShift,
     MechanicalReason, MoveDirection, MoveKind, MovedBlockKind, MovedBlockRecord, ReindentedBlock,
-    ReindentedLinePair, ReviewBudget, ReviewLane, apply_slider_shifts, build_analysis_report,
-    build_analysis_report_with_analyzers,
+    ReindentedLinePair, ReviewBudget, ReviewGroup, ReviewGroupCounts, ReviewGroupSummary,
+    ReviewLane, apply_slider_shifts, build_analysis_report, build_analysis_report_with_analyzers,
 };
 pub use analyzer::{
     AnalyzeFileRequest, AnalyzeHunkRequest, AnalyzeRequest, AnalyzerDiagnostic,

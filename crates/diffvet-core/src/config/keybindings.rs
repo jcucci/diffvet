@@ -78,6 +78,8 @@ pub enum KeyAction {
     KeepSmell,
     /// Dismiss the smell finding under cursor (`d`).
     DismissSmell,
+    /// Toggle visibility of the Tests review group (`t`).
+    ToggleTests,
     /// Toggle visibility of the Mechanical lane (`m`).
     ToggleMechanical,
     /// Toggle visibility of the file sidebar pane (`s`).
@@ -140,6 +142,7 @@ impl KeyAction {
         Self::Comment,
         Self::KeepSmell,
         Self::DismissSmell,
+        Self::ToggleTests,
         Self::ToggleMechanical,
         Self::ToggleSidebar,
         Self::SidebarGrow,
@@ -191,6 +194,7 @@ impl KeyAction {
             Self::Comment => "comment",
             Self::KeepSmell => "keep_smell",
             Self::DismissSmell => "dismiss_smell",
+            Self::ToggleTests => "toggle_tests",
             Self::ToggleMechanical => "toggle_mechanical",
             Self::ToggleSidebar => "toggle_sidebar",
             Self::SidebarGrow => "sidebar_grow",
@@ -243,6 +247,7 @@ impl KeyAction {
             Self::Comment => "c",
             Self::KeepSmell => "f",
             Self::DismissSmell => "d",
+            Self::ToggleTests => "t",
             Self::ToggleMechanical => "m",
             Self::ToggleSidebar => "s",
             Self::SidebarGrow => ">",
@@ -297,6 +302,7 @@ impl FromStr for KeyAction {
             "comment" => Ok(Self::Comment),
             "keep_smell" => Ok(Self::KeepSmell),
             "dismiss_smell" => Ok(Self::DismissSmell),
+            "toggle_tests" => Ok(Self::ToggleTests),
             "toggle_mechanical" => Ok(Self::ToggleMechanical),
             "toggle_sidebar" => Ok(Self::ToggleSidebar),
             "sidebar_grow" => Ok(Self::SidebarGrow),
@@ -907,7 +913,13 @@ mod tests {
         assert_eq!(config.get(KeyAction::FocusDiff).to_string(), "ctrl+l");
         assert_eq!(config.get(KeyAction::SearchBackward).to_string(), "\\");
         assert_eq!(config.get(KeyAction::NextUnreviewed).to_string(), "space");
+        assert_eq!(config.get(KeyAction::ToggleTests).to_string(), "t");
+        assert_eq!(config.get(KeyAction::ToggleMechanical).to_string(), "m");
         assert_eq!(config.get(KeyAction::ToggleSidebar).to_string(), "s");
+        assert_eq!(
+            "toggle_tests".parse::<KeyAction>(),
+            Ok(KeyAction::ToggleTests)
+        );
         assert_eq!(config.get(KeyAction::SidebarGrow).to_string(), ">");
         assert_eq!(config.get(KeyAction::SidebarShrink).to_string(), "<");
         assert_eq!(config.get(KeyAction::ToggleLineNumbers).to_string(), "#");

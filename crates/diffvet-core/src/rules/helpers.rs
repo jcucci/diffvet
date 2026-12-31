@@ -171,20 +171,106 @@ pub(crate) fn rust_cfg_test_start_line(
     file: &FileDiff,
     profile: Option<&LanguageHeuristics>,
 ) -> Option<u32> {
-    if !supports_rust_cfg_test(profile) {
-        return None;
-    }
     let content = file.after_content_utf8()?;
+    rust_cfg_test_ranges(content, profile)
+        .first()
+        .map(|&(start, _)| start)
+}
+
+/// Returns 1-based inclusive `(start_line, end_line)` spans for every `#[cfg(test)] mod ...`
+/// block (inline `{ ... }` or external `mod tests;`) in `content`, when `profile` enables
+/// [`SyntaxHook::RustCfgTestModules`].
+#[must_use]
+pub(crate) fn rust_cfg_test_ranges(
+    content: &str,
+    profile: Option<&LanguageHeuristics>,
+) -> Vec<(u32, u32)> {
+    if !supports_rust_cfg_test(profile) {
+        return Vec::new();
+    }
     let lines: Vec<&str> = content.lines().collect();
-    for (idx, line) in lines.iter().enumerate() {
-        let trimmed = line.trim();
-        if is_cfg_test_attr_line(trimmed)
-            && cfg_test_annotates_mod(trimmed, lines[idx + 1..].iter().copied())
+    let mut ranges = Vec::new();
+    let mut idx = 0usize;
+
+    while idx < lines.len() {
+        let trimmed = lines[idx].trim();
+        if !is_cfg_test_attr_line(trimmed)
+            || !cfg_test_annotates_mod(trimmed, lines[idx + 1..].iter().copied())
         {
-            return u32::try_from(idx + 1).ok();
+            idx += 1;
+            continue;
+        }
+
+        let start_line = u32::try_from(idx + 1).unwrap_or(u32::MAX);
+        let end_idx = find_cfg_test_mod_end_idx(&lines, idx);
+        let end_line = u32::try_from(end_idx + 1).unwrap_or(u32::MAX);
+        ranges.push((start_line, end_line));
+        idx = end_idx + 1;
+    }
+
+    ranges
+}
+
+fn find_cfg_test_mod_end_idx(lines: &[&str], start_idx: usize) -> usize {
+    let mut end_idx = start_idx;
+    let mut saw_open_brace = false;
+    let mut brace_depth = 0usize;
+
+    for (scan, line) in lines.iter().enumerate().skip(start_idx) {
+        end_idx = scan;
+        let parts = split_line_code_and_comments(line, SingleQuoteMode::CharOrLifetime);
+        let code =
+            strip_string_literal_contents(parts.code.as_ref(), SingleQuoteMode::CharOrLifetime);
+        if advance_mod_brace_depth(code.as_ref(), &mut saw_open_brace, &mut brace_depth) {
+            break;
         }
     }
-    None
+
+    end_idx
+}
+
+fn advance_mod_brace_depth(code: &str, saw_open_brace: &mut bool, brace_depth: &mut usize) -> bool {
+    for ch in code.chars() {
+        match ch {
+            '{' => {
+                *saw_open_brace = true;
+                *brace_depth = brace_depth.saturating_add(1);
+            }
+            '}' if *saw_open_brace => {
+                *brace_depth = brace_depth.saturating_sub(1);
+                if *brace_depth == 0 {
+                    return true;
+                }
+            }
+            ';' if !*saw_open_brace => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Returns `true` if the removed hunk line at `idx` introduces a `#[cfg(test)] mod ...` section
+/// in the before-version of a patch-only hunk.
+#[must_use]
+pub(crate) fn hunk_removed_line_starts_cfg_test_mod(
+    profile: Option<&LanguageHeuristics>,
+    hunk: &Hunk,
+    idx: usize,
+) -> bool {
+    if !supports_rust_cfg_test(profile) {
+        return false;
+    }
+    let trimmed = hunk.lines[idx].content.trim();
+    if !is_cfg_test_attr_line(trimmed) {
+        return false;
+    }
+    cfg_test_annotates_mod(
+        trimmed,
+        hunk.lines[idx + 1..]
+            .iter()
+            .filter(|l| l.kind != DiffLineKind::Added)
+            .map(|l| l.content.as_str()),
+    )
 }
 
 /// Returns `true` if the hunk line at `idx` introduces a `#[cfg(test)] mod ...` section.
@@ -658,8 +744,44 @@ pub(crate) fn first_hunk_anchor(file: &FileDiff) -> (u32, u32, Option<HunkId>) {
 mod tests {
     use std::path::Path;
 
-    use super::{contains_word, is_doc_file, is_test_file, split_line_code_and_comments};
+    use super::{
+        contains_word, is_doc_file, is_test_file, rust_cfg_test_ranges,
+        split_line_code_and_comments,
+    };
     use crate::rules::heuristics::{HeuristicRegistry, SingleQuoteMode};
+
+    #[test]
+    fn rust_cfg_test_ranges_tracks_balanced_braces_external_mods_and_string_braces() {
+        let registry = HeuristicRegistry::with_builtin_defaults();
+        let rust = registry.language_by_id("rust");
+        let src = concat!(
+            "pub fn prod() -> &'static str {\n",
+            "    \"prod\"\n",
+            "}\n",
+            "\n",
+            "#[cfg(test)]\n",
+            "mod external_tests;\n",
+            "\n",
+            "#[cfg(test)]\n",
+            "mod inline_tests {\n",
+            "    #[test]\n",
+            "    fn handles_braces() {\n",
+            "        let s = \"{{{\";\n",
+            "        assert_eq!(s.len(), 3);\n",
+            "    }\n",
+            "}\n",
+            "\n",
+            "fn prod_after_tests() -> i32 {\n",
+            "    42\n",
+            "}\n",
+        );
+
+        assert_eq!(rust_cfg_test_ranges(src, rust), vec![(5, 6), (8, 15)]);
+        assert_eq!(
+            rust_cfg_test_ranges(src, registry.language_by_id("python")),
+            Vec::new()
+        );
+    }
 
     #[test]
     fn classifies_test_and_doc_paths() {

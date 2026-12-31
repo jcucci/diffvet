@@ -453,7 +453,10 @@ fn supports_page_scrolling_next_unreviewed_and_line_number_modes() {
     }
     patch.push_str(" }\n");
 
-    let files = parse_unified_diff(patch.as_bytes()).unwrap();
+    let files = match parse_unified_diff(patch.as_bytes()) {
+        Ok(files) => files,
+        Err(err) => unreachable!("valid static unified diff fixture: {err}"),
+    };
     let diff = DiffSet::new("working tree", None, files);
     let config =
         Config::from_toml_str("[ui]\nline_numbers = \"absolute\"\n", Path::new("u.toml")).unwrap();
@@ -732,4 +735,175 @@ fn supports_rounded_and_configurable_borders_pane_spacing_and_readable_cursor_hu
             cell.fg
         );
     }
+}
+
+fn make_four_group_state(config: Config) -> AppState {
+    let patch = concat!(
+        "diff --git a/Cargo.toml b/Cargo.toml\n",
+        "index 1111111..2222222 100644\n",
+        "--- a/Cargo.toml\n",
+        "+++ b/Cargo.toml\n",
+        "@@ -1,4 +1,4 @@\n",
+        " [package]\n",
+        " name = \"demo\"\n",
+        "-version = \"0.1.0\"\n",
+        "+version = \"0.2.0\"\n",
+        " edition = \"2024\"\n",
+        "diff --git a/tests/math_test.rs b/tests/math_test.rs\n",
+        "index 7777777..8888888 100644\n",
+        "--- a/tests/math_test.rs\n",
+        "+++ b/tests/math_test.rs\n",
+        "@@ -1,3 +1,4 @@\n",
+        " #[test]\n",
+        " fn checks_add() {\n",
+        "     assert_eq!(1 + 1, 2);\n",
+        "+    assert_eq!(2 + 2, 4);\n",
+        " }\n",
+        "diff --git a/src/service.rs b/src/service.rs\n",
+        "index 3333333..4444444 100644\n",
+        "--- a/src/service.rs\n",
+        "+++ b/src/service.rs\n",
+        "@@ -1,3 +1,4 @@ fn compute()\n",
+        " fn compute(x: i32) -> i32 {\n",
+        "-    x + 1\n",
+        "+    let doubled = x * 2;\n",
+        "+    doubled + 1\n",
+        " }\n",
+        "diff --git a/src/auth.rs b/src/auth.rs\n",
+        "index 5555555..6666666 100644\n",
+        "--- a/src/auth.rs\n",
+        "+++ b/src/auth.rs\n",
+        "@@ -1,3 +1,4 @@ fn verify()\n",
+        " fn verify(token: &str) -> bool {\n",
+        "-    !token.is_empty()\n",
+        "+    to",
+        "do!(\"replace with signature check\");\n",
+        "+    !token.is_empty()\n",
+        " }\n",
+    );
+    let files = match parse_unified_diff(patch.as_bytes()) {
+        Ok(files) => files,
+        Err(err) => unreachable!("valid static unified diff fixture: {err}"),
+    };
+    let diff = DiffSet::new("working tree", None, files);
+    let report = RuleEngine::with_all_defaults().analyze_report(&diff, &config);
+    AppState::new(ReviewSessionInput::new(diff, report, config))
+}
+
+#[test]
+fn dedicated_tests_group_renders_expanded_toggles_cleanly_and_advances_in_order() {
+    // 1. Sidebar renders Flagged -> Core Logic -> Tests -> Mechanical, expanded by default.
+    let mut state = make_four_group_state(Config::default());
+    assert!(state.show_tests());
+    assert!(state.show_mechanical());
+    let text = buffer_to_text(&render_to_buffer(&mut state, 100, 28));
+    let flagged_pos = text.find("▼ Flagged (1)").expect("Flagged header");
+    let core_pos = text.find("▼ Core Logic (1)").expect("Core Logic header");
+    let tests_pos = text.find("▼ Tests (1)").expect("Tests header");
+    let mech_pos = text.find("▼ Mechanical (1)").expect("Mechanical header");
+    assert!(flagged_pos < core_pos && core_pos < tests_pos && tests_pos < mech_pos);
+    assert!(text.contains("math_test.rs"), "screen:\n{text}");
+
+    // 2. `n` / `p` traverse Flagged -> Core Logic -> Tests -> Mechanical.
+    assert_eq!(
+        state.selected_file_analysis().unwrap().path,
+        Path::new("src/auth.rs")
+    );
+    state.handle_key_stroke(KeyStroke::char('n'));
+    assert_eq!(
+        state.selected_file_analysis().unwrap().path,
+        Path::new("src/service.rs")
+    );
+    state.handle_key_stroke(KeyStroke::char('n'));
+    assert_eq!(
+        state.selected_file_analysis().unwrap().path,
+        Path::new("tests/math_test.rs")
+    );
+    let tests_pane_text = buffer_to_text(&render_to_buffer(&mut state, 100, 28));
+    assert!(tests_pane_text.contains("[Tests]"), "{tests_pane_text}");
+    state.handle_key_stroke(KeyStroke::char('n'));
+    assert_eq!(
+        state.selected_file_analysis().unwrap().path,
+        Path::new("Cargo.toml")
+    );
+    state.handle_key_stroke(KeyStroke::char('p'));
+    assert_eq!(
+        state.selected_file_analysis().unwrap().path,
+        Path::new("tests/math_test.rs")
+    );
+
+    // 3. `t` collapses/expands Tests cleanly while keeping Mechanical visible.
+    state.handle_key_stroke(KeyStroke::char('t'));
+    assert!(!state.show_tests());
+    assert!(state.show_mechanical());
+    let collapsed_text = buffer_to_text(&render_to_buffer(&mut state, 100, 28));
+    assert!(collapsed_text.contains("▶ Tests (1 hidden)"));
+    assert!(!collapsed_text.contains("math_test.rs"));
+    state.handle_key_stroke(KeyStroke::char('t'));
+    assert!(state.show_tests());
+
+    // 4. `a` approve-and-advance walks Flagged -> Core Logic -> Tests -> Mechanical.
+    let mut advance = make_four_group_state(Config::default());
+    for expected in [
+        "src/auth.rs",
+        "src/service.rs",
+        "tests/math_test.rs",
+        "Cargo.toml",
+    ] {
+        assert_eq!(
+            advance.selected_file_analysis().unwrap().path,
+            Path::new(expected)
+        );
+        advance.handle_key_stroke(KeyStroke::char('a'));
+    }
+}
+
+#[test]
+fn dedicated_tests_group_styles_all_five_presets_and_supports_theme_and_keymap_overrides() {
+    for (preset, expected_fg) in [
+        ("ansi", Color::Magenta),
+        ("dark", Color::Rgb(0xbc, 0x8c, 0xff)),
+        ("light", Color::Rgb(0x82, 0x50, 0xdf)),
+        ("catppuccin", Color::Rgb(0xcb, 0xa6, 0xf7)),
+        ("tokyo-night", Color::Rgb(0xbb, 0x9a, 0xf7)),
+    ] {
+        let cfg = Config::from_toml_str(
+            &format!("[theme]\npreset = \"{preset}\"\n"),
+            Path::new("preset.toml"),
+        )
+        .unwrap();
+        let mut s = make_four_group_state(cfg);
+        let b = render_to_buffer(&mut s, 100, 28);
+        let (tx, ty) = find_substring_cell_pos(&b, "▼ Tests").expect("Tests header in buffer");
+        assert_eq!(b[(tx, ty)].fg, expected_fg, "preset `{preset}`");
+    }
+
+    let custom_cfg = Config::from_toml_str(
+        "[theme]\npreset = \"dark\"\nlane_tests = \"#39c5cf\"\n[keybindings]\ntoggle_tests = \"alt+t\"\n",
+        Path::new("custom-tests.toml"),
+    )
+    .unwrap();
+    let mut custom_state = make_four_group_state(custom_cfg);
+    let custom_buf = render_to_buffer(&mut custom_state, 100, 28);
+    let (cx, cy) = find_substring_cell_pos(&custom_buf, "▼ Tests").expect("Tests header");
+    assert_eq!(custom_buf[(cx, cy)].fg, Color::Rgb(0x39, 0xc5, 0xcf));
+    custom_state.handle_key_stroke(KeyStroke::char('?'));
+    let help_text = buffer_to_text(&render_to_buffer(&mut custom_state, 100, 80));
+    assert!(
+        help_text.contains("alt+t") && help_text.contains("Toggle Tests group"),
+        "help overlay should show remapped toggle_tests:\n{help_text}"
+    );
+    custom_state.handle_key_stroke(KeyStroke {
+        modifiers: KeyModifiers::NONE,
+        code: KeyCode::Esc,
+    });
+    custom_state.handle_key_stroke(KeyStroke {
+        modifiers: KeyModifiers {
+            ctrl: false,
+            alt: true,
+            shift: false,
+        },
+        code: KeyCode::Char('t'),
+    });
+    assert!(!custom_state.show_tests());
 }

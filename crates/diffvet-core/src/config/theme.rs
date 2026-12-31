@@ -295,6 +295,8 @@ pub enum ThemeToken {
     LaneFlagged,
     /// Badge color for the `Core Logic` risk lane.
     LaneCore,
+    /// Badge color for the `Tests` review group.
+    LaneTests,
     /// Badge color for the `Mechanical` risk lane.
     LaneMechanical,
     /// Primary accent color for headers, progress bars, and active markers.
@@ -353,6 +355,7 @@ impl ThemeToken {
             Self::SmellInfo => "smell_info",
             Self::LaneFlagged => "lane_flagged",
             Self::LaneCore => "lane_core",
+            Self::LaneTests => "lane_tests",
             Self::LaneMechanical => "lane_mechanical",
             Self::Accent => "accent",
             Self::Border => "border",
@@ -394,6 +397,7 @@ impl FromStr for ThemeToken {
             "smell_info" => Ok(Self::SmellInfo),
             "lane_flagged" => Ok(Self::LaneFlagged),
             "lane_core" => Ok(Self::LaneCore),
+            "lane_tests" => Ok(Self::LaneTests),
             "lane_mechanical" => Ok(Self::LaneMechanical),
             "accent" => Ok(Self::Accent),
             "border" => Ok(Self::Border),
@@ -570,6 +574,11 @@ mod tests {
             ThemeToken::DiffDelEmphasisBg.as_str(),
             "diff_del_emphasis_bg"
         );
+        assert_eq!(
+            "lane_tests".parse::<ThemeToken>().unwrap(),
+            ThemeToken::LaneTests
+        );
+        assert_eq!(ThemeToken::LaneTests.as_str(), "lane_tests");
     }
 
     #[test]
