@@ -21,7 +21,7 @@ fn default_registry_compiles_all_enabled_language_packs() {
 
 #[test]
 fn unsupported_path_returns_none_and_empty_enclosing_symbols() {
-    let registry = LanguageRegistry::with_defaults().expect("default registry");
+    let registry = LanguageRegistry::shared_defaults().expect("default registry");
     let path = Path::new("README.unknownext");
 
     assert!(registry.for_path(path).is_none());
@@ -315,7 +315,7 @@ public class OrderServiceTests
 
     #[test]
     fn captures_all_semantic_kinds_in_csharp() {
-        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let registry = LanguageRegistry::shared_defaults().expect("default registry");
         assert_eq!(
             registry
                 .for_extension(".CS")
@@ -391,17 +391,23 @@ public class OrderServiceTests
             .iter()
             .filter_map(|c| c.text(SAMPLE_CS))
             .collect();
+        // In `tree-sitter-c-sharp` >= 0.25, `preproc_pragma` starts at `pragma` (after `#`).
+        assert!(
+            suppressions
+                .iter()
+                .any(|c| c.node_kind == "preproc_pragma" && c.span.start_line == 8)
+        );
         assert!(
             suppress_texts
                 .iter()
-                .any(|t| t.contains("#pragma warning disable"))
+                .any(|t| t.contains("pragma warning disable"))
         );
         assert!(suppress_texts.iter().any(|t| t.contains("SuppressMessage")));
     }
 
     #[test]
     fn finds_enclosing_symbols_in_csharp() {
-        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let registry = LanguageRegistry::shared_defaults().expect("default registry");
         let parsed = registry
             .parse_for_path(Path::new("src/OrderService.cs"), SAMPLE_CS)
             .unwrap()
@@ -480,7 +486,7 @@ public class GenericAssertionTests
     }
 }
 "#;
-        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let registry = LanguageRegistry::shared_defaults().expect("default registry");
         let parsed = registry
             .parse_for_path(Path::new("tests/GenericAssertionTests.cs"), src)
             .unwrap()
@@ -537,7 +543,7 @@ public class BareCatchDemo
     }
 }
 ";
-        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let registry = LanguageRegistry::shared_defaults().expect("default registry");
         let parsed = registry.parse_with_id("csharp", src).expect("parse csharp");
 
         assert_eq!(parsed.captures_of(CaptureKind::TestFn), Vec::new());
@@ -624,7 +630,7 @@ it.skip("handles timeout", () => {
 
     #[test]
     fn captures_all_semantic_kinds_in_typescript() {
-        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let registry = LanguageRegistry::shared_defaults().expect("default registry");
         for ext in ["ts", "tsx", "js", "jsx"] {
             assert_eq!(
                 registry.for_extension(ext).expect("ext supported").id(),
@@ -673,7 +679,7 @@ it.skip("handles timeout", () => {
 
     #[test]
     fn parses_tsx_and_js_dialects_cleanly() {
-        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let registry = LanguageRegistry::shared_defaults().expect("default registry");
 
         let parsed_tsx = registry
             .parse_for_path(Path::new("src/OrderBadge.tsx"), SAMPLE_TSX)
@@ -707,7 +713,7 @@ it.skip("handles timeout", () => {
 
     #[test]
     fn finds_enclosing_symbols_in_typescript() {
-        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let registry = LanguageRegistry::shared_defaults().expect("default registry");
         let parsed = registry
             .parse_for_path(Path::new("src/checkout.ts"), SAMPLE_TS)
             .unwrap()
@@ -742,7 +748,7 @@ describe("suite wrapper", () => {
   return <div>{value}</div>;
 });
 "#;
-        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let registry = LanguageRegistry::shared_defaults().expect("default registry");
         let parsed = registry
             .parse_for_path(Path::new("src/Widget.jsx"), jsx_src)
             .unwrap()
@@ -767,7 +773,7 @@ describe("suite wrapper", () => {
   expect(value).toBeGreaterThan(0);
 });
 "#;
-        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let registry = LanguageRegistry::shared_defaults().expect("default registry");
         let parsed = registry
             .parse_for_path(Path::new("tests/param.test.ts"), src)
             .unwrap()
@@ -841,7 +847,7 @@ mod tests {
 
     #[test]
     fn captures_all_semantic_kinds_in_rust() {
-        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let registry = LanguageRegistry::shared_defaults().expect("default registry");
         let parsed = registry
             .parse_for_path(Path::new("src/order.rs"), SAMPLE_RS)
             .unwrap()
@@ -887,7 +893,7 @@ mod tests {
 
     #[test]
     fn finds_enclosing_symbols_in_rust() {
-        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let registry = LanguageRegistry::shared_defaults().expect("default registry");
         let parsed = registry
             .parse_for_path(Path::new("src/order.rs"), SAMPLE_RS)
             .unwrap()
@@ -935,7 +941,7 @@ async fn runs_async_check() {
     debug_assert!(true);
 }
 "#;
-        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let registry = LanguageRegistry::shared_defaults().expect("default registry");
         let parsed = registry
             .parse_for_path(Path::new("src/async_check.rs"), src)
             .unwrap()
@@ -1004,7 +1010,7 @@ func TestProcessOrder(t *testing.T) {
 
     #[test]
     fn captures_all_semantic_kinds_in_go() {
-        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let registry = LanguageRegistry::shared_defaults().expect("default registry");
         let parsed = registry
             .parse_for_path(Path::new("orders/service.go"), SAMPLE_GO)
             .unwrap()
@@ -1042,7 +1048,7 @@ func TestProcessOrder(t *testing.T) {
 
     #[test]
     fn finds_enclosing_symbols_in_go() {
-        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let registry = LanguageRegistry::shared_defaults().expect("default registry");
         let parsed = registry
             .parse_for_path(Path::new("orders/service.go"), SAMPLE_GO)
             .unwrap()
@@ -1075,7 +1081,7 @@ func helper(ptr *int) string {
 	return "ok"
 }
 "#;
-        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let registry = LanguageRegistry::shared_defaults().expect("default registry");
         let parsed = registry
             .parse_for_path(Path::new("orders/helper.go"), src)
             .unwrap()
@@ -1108,7 +1114,7 @@ type (
 	}
 )
 ";
-        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let registry = LanguageRegistry::shared_defaults().expect("default registry");
         let parsed = registry
             .parse_for_path(Path::new("orders/types.go"), src)
             .unwrap()
@@ -1171,7 +1177,7 @@ def _private_helper(value: int) -> int:
 
     #[test]
     fn captures_all_semantic_kinds_in_python() {
-        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let registry = LanguageRegistry::shared_defaults().expect("default registry");
         let parsed = registry
             .parse_for_path(Path::new("orders/service.py"), SAMPLE_PY)
             .unwrap()
@@ -1222,7 +1228,7 @@ def _private_helper(value: int) -> int:
 
     #[test]
     fn finds_enclosing_symbols_in_python() {
-        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let registry = LanguageRegistry::shared_defaults().expect("default registry");
         let parsed = registry
             .parse_for_path(Path::new("orders/service.py"), SAMPLE_PY)
             .unwrap()
@@ -1264,7 +1270,7 @@ class ServiceCase(unittest.TestCase):
     def test_count(self) -> None:
         self.assertEqual(3, 3)
 ";
-        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let registry = LanguageRegistry::shared_defaults().expect("default registry");
         let parsed = registry
             .parse_for_path(Path::new("tests/test_service.py"), src)
             .unwrap()
@@ -1301,7 +1307,7 @@ class ServiceCase(unittest.TestCase):
         self.logger.warning("retrying")
         self._logger.error("failed")
 "#;
-        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let registry = LanguageRegistry::shared_defaults().expect("default registry");
         let parsed = registry
             .parse_for_path(Path::new("worker.py"), src)
             .unwrap()
@@ -2636,7 +2642,7 @@ pub fn compute(count: usize) -> usize {
     total
 }
 ";
-    let registry = LanguageRegistry::with_defaults().expect("default registry");
+    let registry = LanguageRegistry::shared_defaults().expect("default registry");
     let parsed = registry
         .parse_for_path(Path::new("src/calc.rs"), src)
         .unwrap()
@@ -2691,7 +2697,7 @@ fn handles_missing_and_invalid_highlights_queries() {
             self.ext
         }
         fn language(&self) -> Language {
-            LanguageRegistry::with_defaults()
+            LanguageRegistry::shared_defaults()
                 .unwrap()
                 .get("rust")
                 .unwrap()
@@ -2755,7 +2761,7 @@ public class OrderService {
     }
 }
 ";
-    let registry = LanguageRegistry::with_defaults().expect("default registry");
+    let registry = LanguageRegistry::shared_defaults().expect("default registry");
     let spans = registry
         .highlight_for_path(Path::new("OrderService.cs"), src)
         .unwrap();
@@ -2790,7 +2796,7 @@ export const compute = (order: Order): string => {
     return label;
 };
 ";
-    let registry = LanguageRegistry::with_defaults().expect("default registry");
+    let registry = LanguageRegistry::shared_defaults().expect("default registry");
     for (path, is_ts) in [
         ("src/calc.ts", true),
         ("src/calc.tsx", true),
@@ -2842,7 +2848,7 @@ func Add(a int, b int) int {
     return a + b + 1
 }
 ";
-    let registry = LanguageRegistry::with_defaults().expect("default registry");
+    let registry = LanguageRegistry::shared_defaults().expect("default registry");
     let spans = registry
         .highlight_for_path(Path::new("calc/add.go"), src)
         .unwrap();
@@ -2876,7 +2882,7 @@ class Scorer:
         msg = f\"val={helper(value + 3)}\"
         return msg
 ";
-    let registry = LanguageRegistry::with_defaults().expect("default registry");
+    let registry = LanguageRegistry::shared_defaults().expect("default registry");
     let spans = registry
         .highlight_for_path(Path::new("app/scorer.py"), src)
         .unwrap();
@@ -2927,7 +2933,7 @@ test_deploy_flow() {
   assert_equal "staging" "$DEPLOY_ENV"
 }
 "#;
-        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let registry = LanguageRegistry::shared_defaults().expect("default registry");
         let parsed = registry
             .parse_for_path(Path::new("scripts/deploy.bash"), src)
             .expect("parse succeeds")
@@ -2995,7 +3001,7 @@ _internal_helper() {
   echo "running $step" || return 1
 }
 "#;
-        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let registry = LanguageRegistry::shared_defaults().expect("default registry");
         let spans = registry
             .highlight_for_path(Path::new("scripts/deploy.bash"), src)
             .unwrap();
@@ -3027,7 +3033,7 @@ _private_step() {
   fi
 }
 "#;
-        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let registry = LanguageRegistry::shared_defaults().expect("default registry");
         let parsed = registry
             .parse_for_path(Path::new("scripts/clean.zsh"), src)
             .expect("parse succeeds")
@@ -3056,7 +3062,7 @@ fn highlights_json_and_jsonc_tokens() {
   "extra": null
 }
 "#;
-    let registry = LanguageRegistry::with_defaults().expect("default registry");
+    let registry = LanguageRegistry::shared_defaults().expect("default registry");
     for path in ["config/app.jsonc", "config/app.json"] {
         let spans = registry.highlight_for_path(Path::new(path), src).unwrap();
         let has_token = |needle: &str, kind: HighlightKind| {
@@ -3090,7 +3096,7 @@ service:
   healthy: true
   tag: !custom value
 ";
-    let registry = LanguageRegistry::with_defaults().expect("default registry");
+    let registry = LanguageRegistry::shared_defaults().expect("default registry");
     let spans = registry
         .highlight_for_path(Path::new("deploy/app.yaml"), src)
         .unwrap();
@@ -3122,7 +3128,7 @@ edition = \"2024\"
 workers = 8
 publish = false
 ";
-    let registry = LanguageRegistry::with_defaults().expect("default registry");
+    let registry = LanguageRegistry::shared_defaults().expect("default registry");
     let spans = registry
         .highlight_for_path(Path::new("Cargo.toml"), src)
         .unwrap();
@@ -3153,7 +3159,7 @@ resource "aws_s3_bucket" "logs" {
   acl    = null
 }
 "#;
-    let registry = LanguageRegistry::with_defaults().expect("default registry");
+    let registry = LanguageRegistry::shared_defaults().expect("default registry");
     for path in ["infra/main.tf", "infra/prod.tfvars", "infra/config.hcl"] {
         let spans = registry.highlight_for_path(Path::new(path), src).unwrap();
         let has_token = |needle: &str, kind: HighlightKind| {
@@ -3189,7 +3195,7 @@ SELECT COUNT(id)
 FROM accounts
 WHERE balance >= 100.5 AND status = 'active' AND deleted_at IS NULL;
 ";
-    let registry = LanguageRegistry::with_defaults().expect("default registry");
+    let registry = LanguageRegistry::shared_defaults().expect("default registry");
     let spans = registry
         .highlight_for_path(Path::new("queries/accounts.sql"), src)
         .unwrap();
@@ -3215,7 +3221,7 @@ fn highlights_html_tokens() {
     use diffvet_langs::HighlightKind;
 
     let src = "<!DOCTYPE html>\n<!-- Banner -->\n<a href=\"/docs\">Docs &amp; API</a>\n";
-    let registry = LanguageRegistry::with_defaults().expect("default registry");
+    let registry = LanguageRegistry::shared_defaults().expect("default registry");
     for path in ["web/index.html", "web/index.htm"] {
         let spans = registry.highlight_for_path(Path::new(path), src).unwrap();
         let has_token = |needle: &str, kind: HighlightKind| {
@@ -3245,7 +3251,7 @@ fn highlights_css_tokens() {
     use diffvet_langs::HighlightKind;
 
     let src = "/* Button */\n@media (min-width: 600px) {\n  .btn:hover { color: #3366ff; width: calc(100% - 2rem); }\n}\n";
-    let registry = LanguageRegistry::with_defaults().expect("default registry");
+    let registry = LanguageRegistry::shared_defaults().expect("default registry");
     let spans = registry
         .highlight_for_path(Path::new("web/app.css"), src)
         .unwrap();
@@ -3341,7 +3347,7 @@ const EIGHT_FORMAT_EQUIVALENCE_CASES: &[(&str, &str, &str, &str)] = &[
 fn formatting_only_and_semantic_diffs_verified_across_all_eight_new_formats() {
     use diffvet_langs::{HunkAstKind, HunkLineSpan};
 
-    let registry = LanguageRegistry::with_defaults().expect("default registry");
+    let registry = LanguageRegistry::shared_defaults().expect("default registry");
     for &(path, before, formatted, semantic) in EIGHT_FORMAT_EQUIVALENCE_CASES {
         let before_parsed = registry
             .parse_for_path(Path::new(path), before)
@@ -3418,7 +3424,7 @@ mod wave1_helpers {
         reason = "Integration test helper asserts parse and pack lookup success"
     )]
     pub fn assert_wave1_pack_details(spec: &Wave1PackDetails<'_>) {
-        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let registry = LanguageRegistry::shared_defaults().expect("default registry");
         let parsed = registry
             .parse_for_path(Path::new(spec.path), spec.src)
             .expect("parse")
@@ -3881,7 +3887,7 @@ func second(_ svc: Service, _ value: Int) -> Int {
     return e + 1
 }
 ";
-        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let registry = LanguageRegistry::shared_defaults().expect("default registry");
         let parsed = registry
             .parse_for_path(Path::new("Sources/Distinct.swift"), src)
             .unwrap()
@@ -3905,7 +3911,7 @@ fn csharp_static_class_keeps_internal_default_visibility() {
     use diffvet_langs::VisibilityLevel;
 
     let src = "static class Helper { static void Run() {} }\n";
-    let registry = LanguageRegistry::with_defaults().expect("default registry");
+    let registry = LanguageRegistry::shared_defaults().expect("default registry");
     let parsed = registry
         .parse_for_path(Path::new("Helper.cs"), src)
         .unwrap()
@@ -3935,7 +3941,7 @@ int run() {
     }
 }
 ";
-    let registry = LanguageRegistry::with_defaults().expect("default registry");
+    let registry = LanguageRegistry::shared_defaults().expect("default registry");
     let parsed = registry
         .parse_for_path(Path::new("box.cpp"), src)
         .unwrap()
@@ -3977,7 +3983,7 @@ class Worker
   end
 end
 ";
-    let registry = LanguageRegistry::with_defaults().expect("default registry");
+    let registry = LanguageRegistry::shared_defaults().expect("default registry");
     let parsed = registry
         .parse_for_path(Path::new("app/worker.rb"), src)
         .unwrap()
@@ -4039,7 +4045,7 @@ fun second(svc: Service, value: Int): Int {
     return e + 1
 }
 ";
-    let registry = LanguageRegistry::with_defaults().expect("default registry");
+    let registry = LanguageRegistry::shared_defaults().expect("default registry");
     let parsed = registry
         .parse_for_path(Path::new("src/Classify.kt"), src)
         .unwrap()
@@ -4077,7 +4083,7 @@ function inspect($catalog, $dialog, $logger) {
     $logger->info('real log');
 }
 ";
-    let registry = LanguageRegistry::with_defaults().expect("default registry");
+    let registry = LanguageRegistry::shared_defaults().expect("default registry");
     let parsed = registry
         .parse_for_path(Path::new("src/Inspect.php"), src)
         .unwrap()
@@ -4183,7 +4189,7 @@ let run fail work fallback =
 
     (a, b, c)
 ";
-        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let registry = LanguageRegistry::shared_defaults().expect("default registry");
         let parsed = registry
             .parse_for_path(Path::new("src/Handling.fs"), src)
             .unwrap()
@@ -4286,7 +4292,7 @@ class Billing {
   }
 }
 "#;
-        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let registry = LanguageRegistry::shared_defaults().expect("default registry");
         let parsed = registry
             .parse_for_path(Path::new("src/StackSpec.scala"), src)
             .unwrap()
@@ -4426,7 +4432,7 @@ void main() {
 
     #[test]
     fn dart_export_is_semantic_change_and_quote_swap_is_formatting_only() {
-        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let registry = LanguageRegistry::shared_defaults().expect("default registry");
         let export_before = "import 'dart:core';\nint run() => 1;\n";
         let export_after = "import 'dart:core';\nexport 'src/api.dart';\nint run() => 1;\n";
         let b = registry
@@ -4547,7 +4553,7 @@ test "verifies charge" {
 
     #[test]
     fn zig_pub_import_reexport_is_semantic_change() {
-        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let registry = LanguageRegistry::shared_defaults().expect("default registry");
         let before = "const std = @import(\"std\");\nfn run() i32 { return 1; }\n";
         let after = "const std = @import(\"std\");\npub const api = @import(\"api.zig\");\nfn run() i32 { return 1; }\n";
         let b = registry
@@ -4566,7 +4572,7 @@ test "verifies charge" {
 
     #[test]
     fn zig_catch_unreachable_marks_has_rethrow() {
-        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let registry = LanguageRegistry::shared_defaults().expect("default registry");
         let src = r"fn run(x: i32) ?i32 {
     const a = parse(x) catch unreachable;
     const b = parse(a) catch |_| {
@@ -4599,7 +4605,7 @@ mod lua_tests {
 
     #[test]
     fn lua_positive_negative_captures_symbols_imports_and_highlights() {
-        let registry = LanguageRegistry::with_defaults().expect("default registry");
+        let registry = LanguageRegistry::shared_defaults().expect("default registry");
         let src = r#"local util = require("util")
 
 -- Plain comment
