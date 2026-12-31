@@ -183,6 +183,30 @@ impl ResolvedTheme {
         Style::default().fg(self.color(token))
     }
 
+    /// Style for a border-embedded vertical scrollbar thumb on a focused or unfocused pane.
+    ///
+    /// Uses `BorderFocused` when focused and `TextMuted` when unfocused, guarded against
+    /// colliding with the active canvas `Background` across all five presets and user overrides.
+    #[must_use]
+    pub fn scrollbar_thumb_style(&self, focused: bool) -> Style {
+        let token = if focused {
+            ThemeToken::BorderFocused
+        } else {
+            ThemeToken::TextMuted
+        };
+        let fg = self.legible_fg(self.color(token), None);
+        Style::default().fg(fg)
+    }
+
+    /// Style for the compact border-embedded scroll position badge (`All`, `Top`, `NN%`, `Bot`).
+    ///
+    /// Matches [`Self::scrollbar_thumb_style`] so the right-border thumb and bottom-right badge
+    /// read as one cohesive scroll-progress cue across all five presets and focus states.
+    #[must_use]
+    pub fn scroll_badge_style(&self, focused: bool) -> Style {
+        self.scrollbar_thumb_style(focused)
+    }
+
     /// Highlight style for selected sidebar items and active rows.
     #[must_use]
     pub fn selection_style(&self) -> Style {
@@ -1299,6 +1323,59 @@ border_focused = "208"
         assert_eq!(
             ansi_custom.selected_file_status_style(FileStatus::Added).bg,
             Some(Color::Rgb(0x1f, 0x3a, 0x5f))
+        );
+    }
+
+    #[test]
+    fn scrollbar_and_badge_styles_are_legible_and_focus_aware_across_all_five_presets() {
+        for preset in [
+            ThemePreset::Ansi,
+            ThemePreset::Dark,
+            ThemePreset::Light,
+            ThemePreset::Catppuccin,
+            ThemePreset::TokyoNight,
+        ] {
+            let theme = ResolvedTheme::from_preset(preset);
+            let bg = theme.color(ThemeToken::Background);
+
+            let focused_thumb = theme.scrollbar_thumb_style(true);
+            let unfocused_thumb = theme.scrollbar_thumb_style(false);
+            let focused_badge = theme.scroll_badge_style(true);
+            let unfocused_badge = theme.scroll_badge_style(false);
+
+            assert_eq!(focused_thumb, focused_badge, "preset {preset:?}");
+            assert_eq!(unfocused_thumb, unfocused_badge, "preset {preset:?}");
+            assert_eq!(
+                focused_thumb.fg,
+                Some(theme.color(ThemeToken::BorderFocused)),
+                "preset {preset:?}"
+            );
+            assert_eq!(
+                unfocused_thumb.fg,
+                Some(theme.color(ThemeToken::TextMuted)),
+                "preset {preset:?}"
+            );
+            assert_ne!(focused_thumb.fg, unfocused_thumb.fg, "preset {preset:?}");
+            assert_ne!(focused_thumb.fg, Some(bg), "preset {preset:?}");
+            assert_ne!(unfocused_thumb.fg, Some(bg), "preset {preset:?}");
+            assert_eq!(focused_thumb.bg, None, "preset {preset:?}");
+            assert_eq!(unfocused_thumb.bg, None, "preset {preset:?}");
+        }
+
+        // Custom overrides colliding with background fall back cleanly to TextFg.
+        let colliding_cfg = Config::from_toml_str(
+            "[theme]\npreset = \"dark\"\nbackground = \"#112233\"\nborder_focused = \"#112233\"\ntext_muted = \"#112233\"\ntext_fg = \"#eef0f2\"\n",
+            Path::new("scroll-collide.toml"),
+        )
+        .unwrap();
+        let colliding = ResolvedTheme::from_config(&colliding_cfg.theme);
+        assert_eq!(
+            colliding.scrollbar_thumb_style(true).fg,
+            Some(Color::Rgb(0xee, 0xf0, 0xf2))
+        );
+        assert_eq!(
+            colliding.scroll_badge_style(false).fg,
+            Some(Color::Rgb(0xee, 0xf0, 0xf2))
         );
     }
 }
