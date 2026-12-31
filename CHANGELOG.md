@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-31
+
+Review UX release for `diffvet` (`diffvet-langs`, `diffvet-core`, `diffvet-tui`, and `diffvet`) adding a dedicated `Tests` review group, compact directory-tree file sidebar, right-pane scroll progress indicators, and color-coded file status badges while preserving full `1.x` SemVer compatibility.
+
 ### Added
 - Right-pane scroll progress indicators in `diffvet-tui` (#101): added focus- and theme-aware `ResolvedTheme::scrollbar_thumb_style` and `ResolvedTheme::scroll_badge_style` across all five presets (`ansi`, `dark`, `light`, `catppuccin`, `tokyo-night`); rendered a zero-code-column-cost border-embedded vertical `Scrollbar` along the diff pane right border whenever `total_rows > viewport_height` with a thumb sized proportionally to `viewport_height / total_rows` (minimum 1 cell) and a compact bottom-right Vim-style border badge (`All`, `Top`, `NN%`, `Bot`) wired consistently across unified, side-by-side (`[SPLIT]`), and structural (`[TREE]` / `[TREE: fallback]`) modes with live recalculation on hunk folding, context/re-indent expansion, inline comments/triage, sticky breadcrumb visibility changes, and terminal resize.
 - Compact, semantically color-coded file status indicators in the `diffvet-tui` sidebar and diff pane title (#105): added `ResolvedTheme::file_status_style` and `ResolvedTheme::selected_file_status_style` reusing existing theme tokens (`DiffAddFg` bold for `Added`, `DiffDelFg` bold for `Deleted`, `Accent` bold for `Renamed`, and `TextMuted` / contrast-safe `selection_muted_style` for `Modified` and `Binary`) across all five presets (`ansi`, `dark`, `light`, `catppuccin`, `tokyo-night`) with collision-safe selected-row contrast; rendered a fixed-width single-letter status indicator (`A`, `M`, `D`, `R`, `B`) beside the review progress glyph on every sidebar file row and applied semantic status coloring to `[A]`, `[M]`, `[D]`, `[R]`, and `[BIN]` diff pane title tags across unified, side-by-side (`[SPLIT]`), and structural (`[TREE]`) modes.
