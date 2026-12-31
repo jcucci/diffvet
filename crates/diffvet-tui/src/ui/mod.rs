@@ -18,13 +18,37 @@ pub mod sidebar;
 pub mod structural;
 pub mod verdict_modal;
 
-use diffvet_core::BorderStyle;
+use diffvet_core::{BorderStyle, FileStatus};
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Direction, Layout, Rect};
 use ratatui::text::Span;
 use ratatui::widgets::{Block, BorderType};
 
 use crate::state::{ActiveOverlay, AppState, FocusPane, SIDEBAR_MIN_DIFF_WIDTH, sidebar_pane_gap};
+
+/// Returns the fixed-width single-character sidebar status glyph (`A`, `D`, `R`, `B`, `M`) for `status`.
+#[must_use]
+pub(crate) const fn file_status_sidebar_glyph(status: FileStatus) -> &'static str {
+    match status {
+        FileStatus::Added => "A",
+        FileStatus::Deleted => "D",
+        FileStatus::Renamed => "R",
+        FileStatus::Binary => "B",
+        FileStatus::Modified | _ => "M",
+    }
+}
+
+/// Returns the compact diff-pane title status tag (`A`, `D`, `R`, `BIN`, `M`) for `status`.
+#[must_use]
+pub(crate) const fn file_status_title_tag(status: FileStatus) -> &'static str {
+    match status {
+        FileStatus::Added => "A",
+        FileStatus::Deleted => "D",
+        FileStatus::Renamed => "R",
+        FileStatus::Binary => "BIN",
+        FileStatus::Modified | _ => "M",
+    }
+}
 
 /// Converts a configured [`BorderStyle`] into the corresponding Ratatui [`BorderType`].
 #[must_use]

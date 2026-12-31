@@ -10,9 +10,7 @@
 //!   layouts so comments (`path:Lstart-Lend`), smell triage (`f`/`d`), search, sticky breadcrumbs,
 //!   and checkpoints operate identically to standard diff mode.
 
-use diffvet_core::{
-    DiffLineKind, FileAnalysis, FileStatus, LineNumberMode, RuleSeverity, ThemeToken,
-};
+use diffvet_core::{DiffLineKind, FileAnalysis, LineNumberMode, RuleSeverity, ThemeToken};
 use ratatui::Frame;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
@@ -32,7 +30,7 @@ use crate::ui::diff_pane::{
     render_optional_breadcrumb, render_row, search_overlay_for_row, search_overlay_for_row_side,
 };
 use crate::ui::side_by_side::SplitLayoutMetrics;
-use crate::ui::{border_type, sanitize_display_text, truncate_right};
+use crate::ui::{border_type, file_status_title_tag, sanitize_display_text, truncate_right};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum StructuralBadge {
@@ -260,13 +258,7 @@ fn build_structural_diff_title(
         ]);
     };
 
-    let status_tag = match file.status {
-        FileStatus::Added => "A",
-        FileStatus::Deleted => "D",
-        FileStatus::Renamed => "R",
-        FileStatus::Binary => "BIN",
-        FileStatus::Modified | _ => "M",
-    };
+    let status_tag = file_status_title_tag(file.status);
 
     let path_display = match &file.old_path {
         Some(old) => {
@@ -277,7 +269,11 @@ fn build_structural_diff_title(
 
     let mut spans = vec![
         Span::raw(" "),
-        Span::styled(format!("[{status_tag}] "), theme.accent_bold_style()),
+        Span::styled(
+            format!("[{status_tag}]"),
+            theme.file_status_style(file.status),
+        ),
+        Span::raw(" "),
         Span::styled(
             path_display,
             if focused {
