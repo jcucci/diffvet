@@ -243,6 +243,13 @@ pub enum SidebarRow {
         /// Whether files in this group are currently hidden (e.g., Tests or Mechanical toggled off).
         collapsed: bool,
     },
+    /// Non-selectable compact directory header row inside a review group tree.
+    DirectoryHeader {
+        /// Index into the sidebar's precomputed directory header segments.
+        directory_index: usize,
+        /// Nesting depth within the enclosing review group (`0` = directly under the group header).
+        depth: usize,
+    },
     /// Selectable file entry pointing to an index in [`AnalysisReport::files`].
     File {
         /// Index into [`AnalysisReport::files`].
@@ -989,9 +996,9 @@ enum StructuralDiffMode {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct SidebarVisibility {
-    tests: bool,
-    mechanical: bool,
+pub(crate) struct SidebarVisibility {
+    pub(crate) tests: bool,
+    pub(crate) mechanical: bool,
 }
 
 impl Default for SidebarVisibility {
@@ -1030,8 +1037,7 @@ pub struct AppState {
     symbol_cache: HashMap<usize, FileSymbols>,
     structural_cache: HashMap<usize, FileStructuralDiff>,
     selected_file_idx: Option<usize>,
-    sidebar_rows: Vec<SidebarRow>,
-    sidebar_label_specs: Vec<crate::ui::sidebar::FileLabelSpec>,
+    sidebar_layout: crate::ui::sidebar::SidebarTreeLayout,
     sidebar_scroll: usize,
     sidebar_viewport_height: usize,
     hunk_states: HashMap<HunkId, HunkReviewState>,
@@ -1089,8 +1095,8 @@ impl AppState {
 
         let smell_states = vec![SmellTriageState::Pending; input.report.findings.len()];
         let sidebar_visibility = SidebarVisibility::default();
-        let sidebar_rows = build_sidebar_rows(&input.report, sidebar_visibility);
-        let sidebar_label_specs = crate::ui::sidebar::build_file_label_specs(&input.report.files);
+        let sidebar_layout =
+            crate::ui::sidebar::build_sidebar_tree_layout(&input.report, sidebar_visibility);
         let line_number_mode = input.config.ui.line_numbers;
         let compiled_language_overrides = input.config.languages.compile_overrides();
         let show_sidebar = input.config.ui.show_sidebar;
@@ -1126,8 +1132,7 @@ impl AppState {
             symbol_cache: HashMap::new(),
             structural_cache: HashMap::new(),
             selected_file_idx: None,
-            sidebar_rows,
-            sidebar_label_specs,
+            sidebar_layout,
             sidebar_scroll: 0,
             sidebar_viewport_height: 20,
             hunk_states,
@@ -1715,10 +1720,32 @@ impl AppState {
         self.sidebar_scroll
     }
 
-    /// Returns cached filename-first / disambiguated-directory label specs indexed by `report.files`.
+    /// Returns the path segments for a [`SidebarRow::DirectoryHeader`], if `directory_index` is valid.
     #[must_use]
-    pub(crate) fn sidebar_label_specs(&self) -> &[crate::ui::sidebar::FileLabelSpec] {
-        &self.sidebar_label_specs
+    pub fn sidebar_directory_segments(&self, directory_index: usize) -> Option<&[String]> {
+        self.sidebar_layout
+            .directories
+            .get(directory_index)
+            .map(Vec::as_slice)
+    }
+
+    /// Returns the visual nesting depth of the file at `analysis_index` in the sidebar tree.
+    #[must_use]
+    pub fn sidebar_file_depth(&self, analysis_index: usize) -> usize {
+        self.sidebar_layout
+            .file_depths
+            .get(analysis_index)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Returns the cached sanitized filename for the file at `analysis_index`.
+    #[must_use]
+    pub(crate) fn sidebar_filename(&self, analysis_index: usize) -> Option<&str> {
+        self.sidebar_layout
+            .filenames
+            .get(analysis_index)
+            .map(String::as_str)
     }
 
     /// Updates the sidebar viewport height and keeps the selected row visible.
@@ -1916,11 +1943,14 @@ impl AppState {
     /// sidebar display order (`Flagged` -> `Core Logic` -> `Tests` -> `Mechanical`).
     #[must_use]
     pub fn visible_file_indices(&self) -> Vec<usize> {
-        self.sidebar_rows
+        self.sidebar_layout
+            .rows
             .iter()
             .filter_map(|row| match row {
                 SidebarRow::File { analysis_index } => Some(*analysis_index),
-                SidebarRow::LaneHeader { .. } | SidebarRow::GroupHeader { .. } => None,
+                SidebarRow::LaneHeader { .. }
+                | SidebarRow::GroupHeader { .. }
+                | SidebarRow::DirectoryHeader { .. } => None,
             })
             .collect()
     }
@@ -1928,7 +1958,7 @@ impl AppState {
     /// Returns the cached risk-grouped sidebar rows (`Flagged`, `Core Logic`, `Tests`, `Mechanical`).
     #[must_use]
     pub fn sidebar_rows(&self) -> &[SidebarRow] {
-        &self.sidebar_rows
+        &self.sidebar_layout.rows
     }
 
     /// Handles a raw Crossterm [`KeyEvent`].
@@ -3304,7 +3334,7 @@ impl AppState {
             self.rebuild_current_diff_view_preserving_cursor();
         } else {
             self.sidebar_visibility.mechanical = false;
-            self.sidebar_rows = build_sidebar_rows(&self.report, self.sidebar_visibility);
+            self.rebuild_sidebar_layout();
 
             let visible = self.visible_file_indices();
             if let Some(sel) = self.selected_file_idx {
@@ -4342,7 +4372,7 @@ impl AppState {
     /// [`KeyAction::ToggleTests`]).
     pub fn toggle_tests_group(&mut self) {
         self.sidebar_visibility.tests = !self.sidebar_visibility.tests;
-        self.sidebar_rows = build_sidebar_rows(&self.report, self.sidebar_visibility);
+        self.rebuild_sidebar_layout();
         self.status_message = Some(if self.sidebar_visibility.tests {
             "Tests group shown".to_owned()
         } else {
@@ -4353,7 +4383,7 @@ impl AppState {
 
     fn toggle_mechanical_lane(&mut self) {
         self.sidebar_visibility.mechanical = !self.sidebar_visibility.mechanical;
-        self.sidebar_rows = build_sidebar_rows(&self.report, self.sidebar_visibility);
+        self.rebuild_sidebar_layout();
         self.status_message = Some(if self.sidebar_visibility.mechanical {
             "Mechanical lane shown".to_owned()
         } else {
@@ -4377,8 +4407,13 @@ impl AppState {
             expanded = true;
         }
         if expanded {
-            self.sidebar_rows = build_sidebar_rows(&self.report, self.sidebar_visibility);
+            self.rebuild_sidebar_layout();
         }
+    }
+
+    fn rebuild_sidebar_layout(&mut self) {
+        self.sidebar_layout =
+            crate::ui::sidebar::build_sidebar_tree_layout(&self.report, self.sidebar_visibility);
     }
 
     fn reconcile_selection_after_sidebar_toggle(&mut self) {
@@ -4399,7 +4434,8 @@ impl AppState {
     }
 
     fn ensure_sidebar_selection_visible(&mut self) {
-        if self.sidebar_rows.is_empty() {
+        let rows = &self.sidebar_layout.rows;
+        if rows.is_empty() {
             self.sidebar_scroll = 0;
             return;
         }
@@ -4409,8 +4445,7 @@ impl AppState {
             return;
         };
 
-        let Some(row_pos) = self
-            .sidebar_rows
+        let Some(row_pos) = rows
             .iter()
             .position(|row| matches!(row, SidebarRow::File { analysis_index } if *analysis_index == selected_idx))
         else {
@@ -4419,18 +4454,18 @@ impl AppState {
         };
 
         let vh = self.sidebar_viewport_height.max(1);
-        let max_scroll = self.sidebar_rows.len().saturating_sub(vh);
+        let max_scroll = rows.len().saturating_sub(vh);
 
-        // Prefer showing the enclosing section header when selecting the first file in a group.
-        let desired_top = if row_pos > 0
-            && matches!(
-                self.sidebar_rows[row_pos - 1],
-                SidebarRow::LaneHeader { .. } | SidebarRow::GroupHeader { .. }
-            ) {
-            row_pos - 1
-        } else {
-            row_pos
-        };
+        // Walk upward across contiguous non-file headers (enclosing directory headers and the
+        // group header) directly above the selected file so scrolling upward keeps directory
+        // context visible while never pushing `row_pos` below the viewport.
+        let min_top_keeping_selected_visible = row_pos.saturating_add(1).saturating_sub(vh);
+        let mut desired_top = row_pos;
+        while desired_top > min_top_keeping_selected_visible
+            && !matches!(rows[desired_top - 1], SidebarRow::File { .. })
+        {
+            desired_top -= 1;
+        }
 
         if desired_top < self.sidebar_scroll {
             self.sidebar_scroll = desired_top;
@@ -6073,43 +6108,6 @@ fn sanitized_display_width(text: &str) -> usize {
         }
     }
     width
-}
-
-fn build_sidebar_rows(report: &AnalysisReport, visibility: SidebarVisibility) -> Vec<SidebarRow> {
-    let mut rows = Vec::new();
-    for group in [
-        ReviewGroup::Flagged,
-        ReviewGroup::CoreLogic,
-        ReviewGroup::Tests,
-        ReviewGroup::Mechanical,
-    ] {
-        let indices: Vec<usize> = report
-            .files
-            .iter()
-            .enumerate()
-            .filter(|(_, file)| report.file_group(file) == group)
-            .map(|(idx, _)| idx)
-            .collect();
-
-        if indices.is_empty() {
-            continue;
-        }
-
-        let collapsed = (group == ReviewGroup::Tests && !visibility.tests)
-            || (group == ReviewGroup::Mechanical && !visibility.mechanical);
-        rows.push(SidebarRow::GroupHeader {
-            group,
-            file_count: indices.len(),
-            collapsed,
-        });
-
-        if !collapsed {
-            for analysis_index in indices {
-                rows.push(SidebarRow::File { analysis_index });
-            }
-        }
-    }
-    rows
 }
 
 #[cfg(test)]

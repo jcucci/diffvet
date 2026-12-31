@@ -192,17 +192,18 @@ fn toggle_sidebar_expands_diff_to_full_width_and_restores_previous_width() {
 fn grow_and_shrink_sidebar_with_counts_clamping_and_terminal_resize_recovery() {
     let mut state = state_from_patch(&wide_and_deep_patch(), Config::default());
 
-    // At 120x24, default sidebar width is 36 cols; filename renders prominently first with a
-    // compact inline directory hint, while the full path is readable in the pinned sidebar footer.
+    // At 120x24, default sidebar width is 36 cols (34 inner cols): the collapsed directory header
+    // middle-elides cleanly (`crates/…/src/rules/tier2/`) while the file row gets full width for
+    // `<progress> <status> <filename> <badge>` and the pinned footer displays the complete path.
     let initial_text = buffer_to_text(&render_to_buffer(&mut state, 120, 24));
     assert_eq!(state.effective_sidebar_width(120), 36);
     assert!(
-        initial_text.contains("○ M err_swallowed_catch.rs ti…"),
-        "default 36-col sidebar should show status, filename first, and compact dir hint:\n{initial_text}"
+        initial_text.contains("  crates/…/src/rules/tier2/"),
+        "default 36-col sidebar should middle-elide overlong directory header:\n{initial_text}"
     );
     assert!(
-        !initial_text.contains("○ M err_swallowed_catch.rs  crates/diffvet-core/src/rules/tier2"),
-        "sidebar should not yet fit full parent dir inline at 36 cols:\n{initial_text}"
+        initial_text.contains("    ○ M err_swallowed_catch.rs  1h"),
+        "default 36-col sidebar should render full filename and badge on tree file row:\n{initial_text}"
     );
     // Even without widening, the full path wraps cleanly in the sidebar footer.
     assert!(
@@ -212,7 +213,7 @@ fn grow_and_shrink_sidebar_with_counts_clamping_and_terminal_resize_recovery() {
     );
 
     // `>` widens by 1 step (2 cols -> 38); `15>` widens by 15 steps (+30 cols -> 68),
-    // revealing the complete parent directory inline right beside the filename.
+    // expanding the directory header to show the complete un-elided path.
     type_keys(&mut state, ">");
     assert_eq!(state.sidebar_width(), Some(38));
     type_keys(&mut state, "15>");
@@ -220,9 +221,12 @@ fn grow_and_shrink_sidebar_with_counts_clamping_and_terminal_resize_recovery() {
 
     let wide_sidebar_text = buffer_to_text(&render_to_buffer(&mut state, 120, 24));
     assert!(
-        wide_sidebar_text
-            .contains("○ M err_swallowed_catch.rs crates/diffvet-core/src/rules/tier2"),
-        "widened 68-col sidebar should render status + filename + full parent directory:\n{wide_sidebar_text}"
+        wide_sidebar_text.contains("  crates/diffvet-core/src/rules/tier2/"),
+        "widened 68-col sidebar should render full un-elided directory header:\n{wide_sidebar_text}"
+    );
+    assert!(
+        wide_sidebar_text.contains("    ○ M err_swallowed_catch.rs"),
+        "widened 68-col sidebar should keep indented file row beneath header:\n{wide_sidebar_text}"
     );
 
     // Temporarily shrinking terminal to 60x24 clamps rendered width safely to 35 cols;
@@ -464,15 +468,17 @@ const DUPLICATE_FILENAMES_PATCH: &str = concat!(
     "+export const y = 2;\n",
 );
 
-fn assert_selected_nested_row_hierarchy(
+fn assert_tree_directory_and_selected_file_styles(
     buf: &ratatui::buffer::Buffer,
     preset: diffvet_core::ThemePreset,
+    dir_label: &str,
     fname: &str,
-    dir_hint: &str,
 ) {
     use ratatui::style::Modifier;
 
-    let mut found_selected_row = false;
+    let mut found_dir = false;
+    let mut found_selected = false;
+
     for y in 0..buf.area.height {
         let mut col_starts = Vec::with_capacity(30);
         let mut row_str = String::new();
@@ -480,59 +486,48 @@ fn assert_selected_nested_row_hierarchy(
             col_starts.push((row_str.len(), x));
             row_str.push_str(buf[(x, y)].symbol());
         }
-        if !row_str.contains('○') {
-            continue;
-        }
-        let Some(fname_byte) = row_str.find(fname) else {
-            continue;
-        };
-        let after_fname = fname_byte + fname.len();
-        let Some(hint_rel) = row_str[after_fname..].find(dir_hint) else {
-            continue;
-        };
-        let hint_byte = after_fname + hint_rel;
-        let Some(fname_x) = col_starts
-            .iter()
-            .find_map(|&(off, x)| (off == fname_byte).then_some(x))
-        else {
-            continue;
-        };
-        let Some(hint_x) = col_starts
-            .iter()
-            .find_map(|&(off, x)| (off == hint_byte).then_some(x))
-        else {
-            continue;
-        };
 
-        assert!(
-            buf[(fname_x, y)].modifier.contains(Modifier::BOLD),
-            "preset={preset:?} selected filename should be BOLD on row: {row_str}"
-        );
-        assert!(
-            buf[(hint_x, y)].modifier.contains(Modifier::DIM),
-            "preset={preset:?} selected dir hint should be DIM on row: {row_str}"
-        );
-        assert!(
-            !buf[(hint_x, y)].modifier.contains(Modifier::BOLD),
-            "preset={preset:?} selected dir hint should not be BOLD on row: {row_str}"
-        );
-        assert_eq!(
-            buf[(fname_x, y)].bg,
-            buf[(hint_x, y)].bg,
-            "preset={preset:?} selected filename and dir hint should share selection bg on row: {row_str}"
-        );
-        found_selected_row = true;
-        break;
+        if let Some(dir_byte) = row_str.find(dir_label) {
+            if let Some(dir_x) = col_starts
+                .iter()
+                .find_map(|&(off, x)| (off == dir_byte).then_some(x))
+            {
+                assert!(
+                    !buf[(dir_x, y)].modifier.contains(Modifier::BOLD),
+                    "preset={preset:?} directory header should stay muted/non-bold on row: {row_str}"
+                );
+                found_dir = true;
+            }
+        }
+
+        if row_str.contains('○') {
+            if let Some(fname_byte) = row_str.find(fname) {
+                if let Some(fname_x) = col_starts
+                    .iter()
+                    .find_map(|&(off, x)| (off == fname_byte).then_some(x))
+                {
+                    if buf[(fname_x, y)].modifier.contains(Modifier::BOLD) {
+                        found_selected = true;
+                    }
+                }
+            }
+        }
     }
+
     assert!(
-        found_selected_row,
-        "preset={preset:?} failed to locate selected row for {fname} ({dir_hint}):\n{}",
+        found_dir,
+        "preset={preset:?} failed to locate muted directory header `{dir_label}`:\n{}",
+        buffer_to_text(buf)
+    );
+    assert!(
+        found_selected,
+        "preset={preset:?} failed to locate bold selected file row `{fname}`:\n{}",
         buffer_to_text(buf)
     );
 }
 
 #[test]
-fn sidebar_filename_first_disambiguates_duplicates_and_preserves_theme_hierarchy() {
+fn sidebar_tree_disambiguates_duplicates_and_preserves_theme_hierarchy() {
     use diffvet_core::ThemePreset;
 
     for preset in [
@@ -549,19 +544,25 @@ fn sidebar_filename_first_disambiguates_duplicates_and_preserves_theme_hierarchy
         let screen = buffer_to_text(&initial_buf);
 
         assert!(
-            screen.contains("○ M README.md "),
-            "preset={preset:?} missing clean root file:\n{screen}"
+            screen.contains("│  ○ M README.md"),
+            "preset={preset:?} missing root-level README.md directly under group header:\n{screen}"
         );
         assert!(
-            screen.contains("mod.rs") && screen.contains("diff") && screen.contains("rules"),
-            "preset={preset:?} missing disambiguated mod.rs hints:\n{screen}"
+            screen.contains("  crates/diffvet-core/src/")
+                && screen.contains("    diff/")
+                && screen.contains("    rules/")
+                && screen.contains("      ○ M mod.rs"),
+            "preset={preset:?} missing compact tree disambiguation for mod.rs:\n{screen}"
         );
         assert!(
-            screen.contains("index.ts") && screen.contains("payment") && screen.contains("billing"),
-            "preset={preset:?} missing disambiguated index.ts hints:\n{screen}"
+            screen.contains("  packages/")
+                && screen.contains("billing-service/")
+                && screen.contains("payments-service/")
+                && screen.contains("      ○ M index.ts"),
+            "preset={preset:?} missing compact tree disambiguation for index.ts:\n{screen}"
         );
 
-        // Explicitly select a nested file with a directory hint so style assertions always run.
+        // Selecting the next file skips directory headers directly onto `crates/diffvet-core/src/diff/mod.rs`.
         state.handle_key_stroke(ctrl('h'));
         type_keys(&mut state, "j");
         assert_eq!(
@@ -570,7 +571,7 @@ fn sidebar_filename_first_disambiguates_duplicates_and_preserves_theme_hierarchy
             "preset={preset:?} expected second file to be nested diff/mod.rs"
         );
         let selected_buf = render_to_buffer(&mut state, 100, 24);
-        assert_selected_nested_row_hierarchy(&selected_buf, preset, "mod.rs", "diff");
+        assert_tree_directory_and_selected_file_styles(&selected_buf, preset, "diff/", "mod.rs");
     }
 }
 
@@ -599,5 +600,316 @@ fn sidebar_scrolling_keeps_selected_file_visible_above_pinned_path_footer() {
     assert!(
         bottom_text.contains("crates/module-17/src/"),
         "pinned footer should display full path of final selected file:\n{bottom_text}"
+    );
+
+    // Stepping upward with `k` scrolls `sidebar_scroll` so the immediate parent directory header
+    // stays visible above the selected file, never leaving the file orphaned at the top edge.
+    for expected_idx in (0..17).rev() {
+        type_keys(&mut state, "k");
+        let screen = buffer_to_text(&render_to_buffer(&mut state, 100, 20));
+        let expected_file = format!("service_{expected_idx:02}.rs");
+        let expected_dir = format!("module-{expected_idx:02}/src/");
+        assert!(
+            screen.contains(&expected_file),
+            "step to {expected_file} lost file visibility:\n{screen}"
+        );
+        assert!(
+            screen.contains(&expected_dir),
+            "upward scroll to {expected_file} should keep parent dir `{expected_dir}` visible:\n{screen}"
+        );
+    }
+}
+
+const BRANCHING_TREE_PATCH: &str = concat!(
+    "diff --git a/crates/diffvet-core/src/analysis/lanes.rs b/crates/diffvet-core/src/analysis/lanes.rs\n",
+    "--- a/crates/diffvet-core/src/analysis/lanes.rs\n",
+    "+++ b/crates/diffvet-core/src/analysis/lanes.rs\n",
+    "@@ -1,1 +1,2 @@\n",
+    " fn a() {}\n",
+    "+fn b() {}\n",
+    "diff --git a/crates/diffvet-core/src/analysis/tests_group.rs b/crates/diffvet-core/src/analysis/tests_group.rs\n",
+    "new file mode 100644\n",
+    "--- /dev/null\n",
+    "+++ b/crates/diffvet-core/src/analysis/tests_group.rs\n",
+    "@@ -0,0 +1,2 @@\n",
+    "+pub fn group() {}\n",
+    "+pub fn count() {}\n",
+    "diff --git a/crates/diffvet-tui/src/state.rs b/crates/diffvet-tui/src/state.rs\n",
+    "--- a/crates/diffvet-tui/src/state.rs\n",
+    "+++ b/crates/diffvet-tui/src/state.rs\n",
+    "@@ -1,1 +1,2 @@\n",
+    " fn s1() {}\n",
+    "+fn s2() {}\n",
+    "diff --git a/crates/diffvet-tui/src/ui/sidebar.rs b/crates/diffvet-tui/src/ui/sidebar.rs\n",
+    "--- a/crates/diffvet-tui/src/ui/sidebar.rs\n",
+    "+++ b/crates/diffvet-tui/src/ui/sidebar.rs\n",
+    "@@ -1,1 +1,2 @@\n",
+    " fn r1() {}\n",
+    "+fn r2() {}\n",
+    "diff --git a/crates/diffvet-tui/src/ui/diff_pane.rs b/crates/diffvet-tui/src/ui/diff_pane.rs\n",
+    "--- a/crates/diffvet-tui/src/ui/diff_pane.rs\n",
+    "+++ b/crates/diffvet-tui/src/ui/diff_pane.rs\n",
+    "@@ -1,1 +1,2 @@\n",
+    " fn d1() {}\n",
+    "+fn d2() {}\n",
+    "diff --git a/crates/diffvet-tui/src/ui/header.rs b/crates/diffvet-tui/src/ui/header.rs\n",
+    "--- a/crates/diffvet-tui/src/ui/header.rs\n",
+    "+++ b/crates/diffvet-tui/src/ui/header.rs\n",
+    "@@ -1,1 +1,2 @@\n",
+    " fn h1() {}\n",
+    "+fn h2() {}\n",
+);
+
+#[test]
+fn sidebar_tree_renders_branching_hierarchy_and_skips_directory_headers_on_navigation() {
+    let mut state = state_from_patch(BRANCHING_TREE_PATCH, Config::default());
+    let screen = buffer_to_text(&render_to_buffer(&mut state, 120, 28));
+
+    assert!(screen.contains("▼ Core Logic (6)"), "screen:\n{screen}");
+    assert!(screen.contains("│  crates/"), "screen:\n{screen}");
+    assert!(
+        screen.contains("│    diffvet-core/src/analysis/"),
+        "screen:\n{screen}"
+    );
+    assert!(screen.contains("│      ○ M lanes.rs"), "screen:\n{screen}");
+    assert!(
+        screen.contains("│      ○ A tests_group.rs"),
+        "screen:\n{screen}"
+    );
+    assert!(
+        screen.contains("│    diffvet-tui/src/"),
+        "screen:\n{screen}"
+    );
+    assert!(screen.contains("│      ○ M state.rs"), "screen:\n{screen}");
+    assert!(screen.contains("│      ui/"), "screen:\n{screen}");
+    assert!(
+        screen.contains("│        ○ M diff_pane.rs"),
+        "screen:\n{screen}"
+    );
+    assert!(
+        screen.contains("│        ○ M header.rs"),
+        "screen:\n{screen}"
+    );
+    assert!(
+        screen.contains("│        ○ M sidebar.rs"),
+        "screen:\n{screen}"
+    );
+
+    // Every navigation motion (`j`/`k`, `]f`/`[f`, `gg`/`G`) jumps directly file-to-file.
+    let expected_order = [
+        "crates/diffvet-core/src/analysis/lanes.rs",
+        "crates/diffvet-core/src/analysis/tests_group.rs",
+        "crates/diffvet-tui/src/state.rs",
+        "crates/diffvet-tui/src/ui/diff_pane.rs",
+        "crates/diffvet-tui/src/ui/header.rs",
+        "crates/diffvet-tui/src/ui/sidebar.rs",
+    ];
+    state.handle_key_stroke(ctrl('h'));
+    for (idx, expected) in expected_order.iter().enumerate() {
+        assert_eq!(
+            state.selected_file_analysis().expect("selected").path,
+            Path::new(expected),
+            "forward j step {idx}"
+        );
+        if idx + 1 < expected_order.len() {
+            type_keys(&mut state, "j");
+        }
+    }
+
+    type_keys(&mut state, "gg");
+    assert_eq!(
+        state.selected_file_analysis().expect("selected").path,
+        Path::new(expected_order[0])
+    );
+    type_keys(&mut state, "G");
+    assert_eq!(
+        state.selected_file_analysis().expect("selected").path,
+        Path::new(expected_order[5])
+    );
+    type_keys(&mut state, "[f");
+    assert_eq!(
+        state.selected_file_analysis().expect("selected").path,
+        Path::new(expected_order[4])
+    );
+    type_keys(&mut state, "]f");
+    assert_eq!(
+        state.selected_file_analysis().expect("selected").path,
+        Path::new(expected_order[5])
+    );
+}
+
+const FLAGGED_ORDER_PATCH: &str = concat!(
+    "diff --git a/Cargo.toml b/Cargo.toml\n",
+    "--- a/Cargo.toml\n",
+    "+++ b/Cargo.toml\n",
+    "@@ -1,1 +1,2 @@\n",
+    " [package]\n",
+    "+name = \"demo\"\n",
+    "diff --git a/crates/alpha/src/warn_item.rs b/crates/alpha/src/warn_item.rs\n",
+    "--- a/crates/alpha/src/warn_item.rs\n",
+    "+++ b/crates/alpha/src/warn_item.rs\n",
+    "@@ -1,1 +1,2 @@\n",
+    " fn a() {}\n",
+    "+fn b() {}\n",
+    "diff --git a/crates/zeta/src/critical_a.rs b/crates/zeta/src/critical_a.rs\n",
+    "--- a/crates/zeta/src/critical_a.rs\n",
+    "+++ b/crates/zeta/src/critical_a.rs\n",
+    "@@ -1,1 +1,2 @@\n",
+    " fn s() {}\n",
+    "+fn t() {}\n",
+    "diff --git a/crates/zeta/src/critical_b.rs b/crates/zeta/src/critical_b.rs\n",
+    "--- a/crates/zeta/src/critical_b.rs\n",
+    "+++ b/crates/zeta/src/critical_b.rs\n",
+    "@@ -1,1 +1,2 @@\n",
+    " fn s2() {}\n",
+    "+fn t2() {}\n",
+    "diff --git a/crates/zeta/src/note.rs b/crates/zeta/src/note.rs\n",
+    "--- a/crates/zeta/src/note.rs\n",
+    "+++ b/crates/zeta/src/note.rs\n",
+    "@@ -1,1 +1,2 @@\n",
+    " fn n() {}\n",
+    "+fn m() {}\n",
+);
+
+#[test]
+fn sidebar_flagged_group_preserves_severity_order_with_contiguous_dir_headers() {
+    use std::path::PathBuf;
+
+    use diffvet_core::{
+        DiffSet, Finding, FindingRuleId, HeuristicRegistry, RuleSeverity,
+        build_analysis_report_with_analyzers, parse_unified_diff,
+    };
+    use diffvet_tui::{AppState, ReviewSessionInput};
+
+    let files = parse_unified_diff(FLAGGED_ORDER_PATCH.as_bytes()).expect("parse patch");
+    let finding = |file_idx: usize, sev: RuleSeverity, title: &str| Finding {
+        rule_id: FindingRuleId::External("custom.flagged-order".to_owned()),
+        severity: sev,
+        path: files[file_idx].path.clone(),
+        line_start: 2,
+        line_end: 2,
+        title: title.to_owned(),
+        explanation: title.to_owned(),
+        remediation_hint: "Inspect finding.".to_owned(),
+        hunk_id: Some(files[file_idx].hunks[0].id.clone()),
+        analyzer: Some("test".to_owned()),
+        category: None,
+    };
+    let findings = vec![
+        finding(0, RuleSeverity::Error, "Root error"),
+        finding(1, RuleSeverity::Warn, "Alpha warning"),
+        finding(2, RuleSeverity::Error, "Zeta critical A"),
+        finding(3, RuleSeverity::Error, "Zeta critical B"),
+        finding(4, RuleSeverity::Info, "Zeta info"),
+    ];
+
+    let diff = DiffSet::new("working tree", None, files);
+    let config = Config::default();
+    let report = build_analysis_report_with_analyzers(
+        &diff,
+        &config,
+        findings,
+        None,
+        &HeuristicRegistry::with_builtin_defaults(),
+        Vec::new(),
+        Vec::new(),
+    );
+    let mut state = AppState::new(ReviewSessionInput::new(diff, report, config));
+    let screen = buffer_to_text(&render_to_buffer(&mut state, 120, 26));
+
+    let visible_paths: Vec<PathBuf> = state
+        .visible_file_indices()
+        .into_iter()
+        .map(|i| state.report().files[i].path.clone())
+        .collect();
+    assert_eq!(
+        visible_paths,
+        vec![
+            PathBuf::from("Cargo.toml"),
+            PathBuf::from("crates/zeta/src/critical_a.rs"),
+            PathBuf::from("crates/zeta/src/critical_b.rs"),
+            PathBuf::from("crates/alpha/src/warn_item.rs"),
+            PathBuf::from("crates/zeta/src/note.rs"),
+        ]
+    );
+
+    let root_pos = screen.find("│  ○ M Cargo.toml").expect("root Flagged file");
+    let first_zeta_pos = screen.find("  crates/zeta/src/").expect("first zeta dir");
+    let alpha_pos = screen.find("  crates/alpha/src/").expect("alpha dir");
+    let last_zeta_pos = screen.rfind("  crates/zeta/src/").expect("second zeta dir");
+    assert!(
+        root_pos < first_zeta_pos && first_zeta_pos < alpha_pos && alpha_pos < last_zeta_pos,
+        "Flagged must preserve Error -> Warn -> Info order with contiguous directory runs:\n{screen}"
+    );
+    assert_eq!(
+        screen.matches("  crates/zeta/src/").count(),
+        2,
+        "contiguous Errors share one header and trailing Info re-emits header:\n{screen}"
+    );
+}
+
+#[test]
+fn sidebar_deep_tree_adapts_safely_at_80x24_and_minimum_sidebar_width() {
+    let patch = concat!(
+        "diff --git a/a/root.rs b/a/root.rs\n",
+        "--- a/a/root.rs\n",
+        "+++ b/a/root.rs\n",
+        "@@ -1,1 +1,2 @@\n",
+        " fn a() {}\n",
+        "+fn b() {}\n",
+        "diff --git a/a/b/one.rs b/a/b/one.rs\n",
+        "--- a/a/b/one.rs\n",
+        "+++ b/a/b/one.rs\n",
+        "@@ -1,1 +1,2 @@\n",
+        " fn a() {}\n",
+        "+fn b() {}\n",
+        "diff --git a/a/b/c/two.rs b/a/b/c/two.rs\n",
+        "--- a/a/b/c/two.rs\n",
+        "+++ b/a/b/c/two.rs\n",
+        "@@ -1,1 +1,2 @@\n",
+        " fn a() {}\n",
+        "+fn b() {}\n",
+        "diff --git a/a/b/c/d/three.rs b/a/b/c/d/three.rs\n",
+        "--- a/a/b/c/d/three.rs\n",
+        "+++ b/a/b/c/d/three.rs\n",
+        "@@ -1,1 +1,2 @@\n",
+        " fn a() {}\n",
+        "+fn b() {}\n",
+        "diff --git a/a/b/c/d/e/f/deepest_file.rs b/a/b/c/d/e/f/deepest_file.rs\n",
+        "--- a/a/b/c/d/e/f/deepest_file.rs\n",
+        "+++ b/a/b/c/d/e/f/deepest_file.rs\n",
+        "@@ -1,1 +1,2 @@\n",
+        " fn a() {}\n",
+        "+fn b() {}\n",
+    );
+
+    let mut state = state_from_patch(patch, Config::default());
+
+    // At 80x24 (sidebar outer = 24 < 28, inner = 22), compact 1-space indentation keeps even the
+    // deepest nested filename and hunk badge readable without crushing.
+    let screen_80 = buffer_to_text(&render_to_buffer(&mut state, 80, 24));
+    assert!(
+        screen_80.contains("│ a/"),
+        "80x24 sidebar (< 28 cols) should use 1-space base indent:\n{screen_80}"
+    );
+    assert!(
+        screen_80.contains("deepest_f…") || screen_80.contains("deepest_file.rs"),
+        "deepest filename should stay legible at 80x24:\n{screen_80}"
+    );
+    assert!(
+        screen_80.contains("1h"),
+        "hunk badges should remain visible at 80x24:\n{screen_80}"
+    );
+
+    // Shrink all the way to minimum width (`16` outer / `14` inner) and verify zero panics,
+    // capped indentation keeping filenames + badges legible, and lossless pinned footer.
+    type_keys(&mut state, "99<");
+    assert_eq!(state.sidebar_width(), Some(SIDEBAR_MIN_WIDTH));
+    let screen_min = buffer_to_text(&render_to_buffer(&mut state, 80, 24));
+    assert!(
+        screen_min.contains("○ M root… 1h")
+            && screen_min.contains("○ M deep… 1h")
+            && screen_min.contains("a/root.rs"),
+        "minimum-width sidebar should keep filenames, badges, and footer readable:\n{screen_min}"
     );
 }
