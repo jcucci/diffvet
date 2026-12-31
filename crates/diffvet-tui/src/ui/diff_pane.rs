@@ -12,10 +12,12 @@ use diffvet_core::{
     MechanicalReason, MoveDirection, MoveKind, RuleSeverity, ThemeToken,
 };
 use ratatui::Frame;
-use ratatui::layout::Rect;
+use ratatui::layout::{Margin, Rect};
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Borders, Paragraph};
+use ratatui::widgets::{
+    Block, Borders, Paragraph, Scrollbar, ScrollbarOrientation, ScrollbarState,
+};
 
 use crate::composer::{CommentEntry, format_anchor_badge};
 use crate::highlight::{
@@ -96,7 +98,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         state.is_raw_diff_mode(),
         state.is_side_by_side_effective(),
     );
-    let block = Block::default()
+    let mut block = Block::default()
         .title(title)
         .borders(Borders::ALL)
         .border_type(border_type(state.config().ui.border_style))
@@ -104,9 +106,9 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         .style(theme.base_style());
 
     let inner = block.inner(area);
-    frame.render_widget(block, area);
 
     if inner.width == 0 || inner.height == 0 {
+        frame.render_widget(block, area);
         return;
     }
 
@@ -115,6 +117,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
 
     if state.selected_file_analysis().is_none() || state.diff_view().rows.is_empty() {
         state.diff_view_mut().set_viewport_height(inner_height);
+        frame.render_widget(block, area);
         let theme = state.theme();
         let empty_msg = if state.report().files.is_empty() {
             " Working tree is clean — no diff hunks to review."
@@ -130,30 +133,18 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     let (sticky_breadcrumb, rows_height) =
         sync_viewport_and_breadcrumb(state, inner_width, inner_height);
 
-    let gutter = GutterMetrics::for_file(
-        state.line_number_mode(),
-        state.diff_view().max_old_line_no,
-        state.diff_view().max_new_line_no,
-        state.diff_view().rows.len(),
-    );
-    let split_layout = state
-        .is_side_by_side_effective()
-        .then(|| SplitLayoutMetrics::compute(inner_width, gutter))
-        .flatten();
-    let content_budget = match split_layout {
-        Some(sl) if state.diff_view().has_split_rows() => sl.min_content_width(),
-        _ => inner_width.saturating_sub(1 + gutter.cell_width() + 1),
-    };
-    if content_budget > 0 {
-        state
-            .diff_view_mut()
-            .set_viewport_content_width(content_budget);
-    }
+    let (gutter, split_layout) = sync_content_budget_and_layout(state, inner_width);
 
-    let scroll = state.diff_view().scroll_offset;
+    let total_rows = state.diff_view().rows.len();
+    let progress =
+        ScrollProgress::compute(state.diff_view().scroll_offset, rows_height, total_rows);
+    let scroll = progress.scroll_offset;
     let cursor = state.diff_view().cursor;
     let scroll_x = state.diff_view().horizontal_scroll;
     let theme = state.theme();
+
+    block = block.title_bottom(build_scroll_badge(progress, theme, focused));
+    frame.render_widget(block, area);
 
     let rows_area = render_optional_breadcrumb(frame, inner, sticky_breadcrumb.as_ref(), theme);
 
@@ -181,9 +172,168 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         Paragraph::new(rendered_lines).style(theme.base_style()),
         rows_area,
     );
+    render_border_scrollbar(frame, area, progress, theme, focused);
 }
 
-fn sync_viewport_and_breadcrumb(
+/// Scroll position classification for the diff pane's compact bottom-right border badge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ScrollBadgeKind {
+    /// Entire diff fits within the viewport (`total_rows <= viewport_height`).
+    All,
+    /// Overflowing diff positioned at the very top (`scroll_offset == 0`).
+    Top,
+    /// Overflowing diff positioned with the final row visible at the bottom.
+    Bot,
+    /// Overflowing diff at an intermediate scroll position (`1..=99`).
+    Percent(u8),
+}
+
+/// Vertical scroll metrics used to render the diff pane scrollbar and bottom-right badge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ScrollProgress {
+    pub(crate) scroll_offset: usize,
+    pub(crate) viewport_height: usize,
+    pub(crate) total_rows: usize,
+    pub(crate) max_scroll: usize,
+    pub(crate) badge: ScrollBadgeKind,
+}
+
+impl ScrollProgress {
+    /// Computes clamped vertical scroll progress for `scroll_offset`, `viewport_height`, and
+    /// `total_rows`.
+    #[must_use]
+    pub(crate) fn compute(scroll_offset: usize, viewport_height: usize, total_rows: usize) -> Self {
+        let viewport_height = viewport_height.max(1);
+        let max_scroll = total_rows.saturating_sub(viewport_height);
+        let clamped_scroll = scroll_offset.min(max_scroll);
+
+        let badge = if max_scroll == 0 {
+            ScrollBadgeKind::All
+        } else if clamped_scroll == 0 {
+            ScrollBadgeKind::Top
+        } else if clamped_scroll >= max_scroll {
+            ScrollBadgeKind::Bot
+        } else {
+            let num = u128::try_from(clamped_scroll).unwrap_or(u128::MAX) * 100;
+            let den = u128::try_from(max_scroll).unwrap_or(u128::MAX).max(1);
+            let rounded = ((num + den / 2) / den).clamp(1, 99);
+            let pct = u8::try_from(rounded).unwrap_or(99);
+            ScrollBadgeKind::Percent(pct)
+        };
+
+        Self {
+            scroll_offset: clamped_scroll,
+            viewport_height,
+            total_rows,
+            max_scroll,
+            badge,
+        }
+    }
+
+    /// Returns `true` when content overflows the viewport and a vertical scrollbar should render.
+    #[must_use]
+    pub(crate) const fn overflows(self) -> bool {
+        self.max_scroll > 0
+    }
+
+    /// Formats the compact Vim-style border badge label (`" All "`, `" Top "`, `" NN% "`, `" Bot "`).
+    #[must_use]
+    pub(crate) fn badge_label(self) -> String {
+        match self.badge {
+            ScrollBadgeKind::All => " All ".to_owned(),
+            ScrollBadgeKind::Top => " Top ".to_owned(),
+            ScrollBadgeKind::Bot => " Bot ".to_owned(),
+            ScrollBadgeKind::Percent(pct) => format!(" {pct}% "),
+        }
+    }
+
+    /// Builds a Ratatui [`ScrollbarState`] whose thumb size is proportional to
+    /// `viewport_height / total_rows` and reaches the exact bottom at `max_scroll`.
+    #[must_use]
+    pub(crate) const fn scrollbar_state(self) -> ScrollbarState {
+        // Ratatui computes `max_position = content_length.saturating_sub(1)` and
+        // `max_viewport_position = max_position + viewport_content_length`.
+        // Setting `content_length = max_scroll + 1` makes `max_viewport_position == total_rows`,
+        // so the thumb spans `viewport_height / total_rows` of the track and sits flush at the
+        // bottom when `scroll_offset == max_scroll`.
+        ScrollbarState::new(self.max_scroll.saturating_add(1))
+            .position(self.scroll_offset)
+            .viewport_content_length(self.viewport_height)
+    }
+}
+
+/// Builds the right-aligned bottom-border scroll progress badge for the diff pane `Block`.
+#[must_use]
+pub(crate) fn build_scroll_badge(
+    progress: ScrollProgress,
+    theme: &ResolvedTheme,
+    focused: bool,
+) -> Line<'static> {
+    Line::from(Span::styled(
+        progress.badge_label(),
+        theme.scroll_badge_style(focused),
+    ))
+    .right_aligned()
+}
+
+/// Renders a border-embedded vertical scrollbar along the right border of `pane_area` whenever
+/// `progress.overflows()` is `true`, preserving the top-right and bottom-right border corners
+/// without consuming any horizontal code columns.
+pub(crate) fn render_border_scrollbar(
+    frame: &mut Frame<'_>,
+    pane_area: Rect,
+    progress: ScrollProgress,
+    theme: &ResolvedTheme,
+    focused: bool,
+) {
+    if !progress.overflows() || pane_area.width < 2 || pane_area.height < 3 {
+        return;
+    }
+    let track_area = pane_area.inner(Margin {
+        vertical: 1,
+        horizontal: 0,
+    });
+    if track_area.height == 0 {
+        return;
+    }
+    let scrollbar = Scrollbar::new(ScrollbarOrientation::VerticalRight)
+        .begin_symbol(None)
+        .end_symbol(None)
+        .track_symbol(None)
+        .thumb_style(theme.scrollbar_thumb_style(focused));
+    let mut scrollbar_state = progress.scrollbar_state();
+    frame.render_stateful_widget(scrollbar, track_area, &mut scrollbar_state);
+}
+
+/// Computes gutter & optional side-by-side split layout metrics for `inner_width` and updates
+/// the diff view's horizontal content-width budget.
+pub(crate) fn sync_content_budget_and_layout(
+    state: &mut AppState,
+    inner_width: usize,
+) -> (GutterMetrics, Option<SplitLayoutMetrics>) {
+    let gutter = GutterMetrics::for_file(
+        state.line_number_mode(),
+        state.diff_view().max_old_line_no,
+        state.diff_view().max_new_line_no,
+        state.diff_view().rows.len(),
+    );
+    let split_layout = state
+        .is_side_by_side_effective()
+        .then(|| SplitLayoutMetrics::compute(inner_width, gutter))
+        .flatten();
+    let content_budget = match split_layout {
+        Some(sl) if state.diff_view().has_split_rows() => sl.min_content_width(),
+        _ => inner_width.saturating_sub(1 + gutter.cell_width() + 1),
+    };
+    if content_budget > 0 {
+        state
+            .diff_view_mut()
+            .set_viewport_content_width(content_budget);
+    }
+    (gutter, split_layout)
+}
+
+pub(crate) fn sync_viewport_and_breadcrumb(
     state: &mut AppState,
     inner_width: usize,
     inner_height: usize,
@@ -1343,4 +1493,146 @@ fn digit_count(mut n: u32) -> usize {
         digits += 1;
     }
     digits
+}
+
+#[cfg(test)]
+mod tests {
+    use diffvet_core::ThemePreset;
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use ratatui::layout::Rect;
+    use ratatui::widgets::{Block, BorderType, Borders};
+
+    use super::{ScrollBadgeKind, ScrollProgress, build_scroll_badge, render_border_scrollbar};
+    use crate::theme::ResolvedTheme;
+
+    #[test]
+    fn scroll_progress_classifies_all_top_percent_and_bot_accurately() {
+        // Non-overflowing cases always classify as All with no overflow.
+        for (scroll, vh, total) in [
+            (0, 20, 0),
+            (0, 20, 1),
+            (0, 20, 10),
+            (0, 20, 20),
+            (5, 20, 15),
+        ] {
+            let p = ScrollProgress::compute(scroll, vh, total);
+            assert_eq!(p.badge, ScrollBadgeKind::All);
+            assert!(!p.overflows());
+            assert_eq!(p.badge_label(), " All ");
+            assert_eq!(p.scroll_offset, 0);
+            assert_eq!(p.max_scroll, 0);
+        }
+
+        // Single-row overflow only has Top (0) and Bot (1).
+        let top_one = ScrollProgress::compute(0, 20, 21);
+        assert_eq!(top_one.badge, ScrollBadgeKind::Top);
+        assert!(top_one.overflows());
+        assert_eq!(top_one.badge_label(), " Top ");
+
+        let bot_one = ScrollProgress::compute(1, 20, 21);
+        assert_eq!(bot_one.badge, ScrollBadgeKind::Bot);
+        assert!(bot_one.overflows());
+        assert_eq!(bot_one.badge_label(), " Bot ");
+
+        // Exact midpoint and symmetric rounding.
+        assert_eq!(
+            ScrollProgress::compute(40, 20, 100).badge,
+            ScrollBadgeKind::Percent(50)
+        );
+        assert_eq!(ScrollProgress::compute(40, 20, 100).badge_label(), " 50% ");
+        assert_eq!(
+            ScrollProgress::compute(1, 10, 13).badge,
+            ScrollBadgeKind::Percent(33)
+        );
+        assert_eq!(
+            ScrollProgress::compute(2, 10, 13).badge,
+            ScrollBadgeKind::Percent(67)
+        );
+
+        // Strictly intermediate offsets clamp to 1..=99 (never 0% or 100%).
+        assert_eq!(
+            ScrollProgress::compute(1, 20, 1020).badge,
+            ScrollBadgeKind::Percent(1)
+        );
+        assert_eq!(
+            ScrollProgress::compute(999, 20, 1020).badge,
+            ScrollBadgeKind::Percent(99)
+        );
+
+        // Past-end scroll offsets clamp cleanly to Bot.
+        let past_end = ScrollProgress::compute(500, 20, 100);
+        assert_eq!(past_end.badge, ScrollBadgeKind::Bot);
+        assert_eq!(past_end.scroll_offset, 80);
+
+        // Zero viewport height clamps safely to 1 without panicking.
+        let zero_vh = ScrollProgress::compute(0, 0, 5);
+        assert_eq!(zero_vh.viewport_height, 1);
+        assert_eq!(zero_vh.max_scroll, 4);
+        assert_eq!(zero_vh.badge, ScrollBadgeKind::Top);
+    }
+
+    #[test]
+    fn border_scrollbar_sizes_thumb_proportionally_and_preserves_corners_and_code_columns() {
+        let theme = ResolvedTheme::from_preset(ThemePreset::Dark);
+        let pane = Rect::new(0, 0, 30, 22); // inner height = 20
+
+        let draw_pane = |progress: ScrollProgress| {
+            let backend = TestBackend::new(pane.width, pane.height);
+            let mut terminal = Terminal::new(backend).expect("test terminal");
+            terminal
+                .draw(|frame| {
+                    let block = Block::default()
+                        .borders(Borders::ALL)
+                        .border_type(BorderType::Rounded)
+                        .border_style(theme.border_style(true))
+                        .style(theme.base_style())
+                        .title_bottom(build_scroll_badge(progress, &theme, true));
+                    frame.render_widget(block, pane);
+                    render_border_scrollbar(frame, pane, progress, &theme, true);
+                })
+                .expect("draw");
+            terminal.backend().buffer().clone()
+        };
+
+        // 1. Non-overflowing: no thumb cells on right border, badge reads ` All `.
+        let all_buf = draw_pane(ScrollProgress::compute(0, 20, 20));
+        assert_eq!(all_buf[(pane.width - 1, 0)].symbol(), "╮");
+        assert_eq!(all_buf[(pane.width - 1, pane.height - 1)].symbol(), "╯");
+        for y in 1..(pane.height - 1) {
+            assert_eq!(all_buf[(pane.width - 1, y)].symbol(), "│");
+        }
+
+        // 2. Overflowing 20/100 rows -> thumb length = 20/100 * 20 = 4 cells.
+        let thumb_rows = |buf: &ratatui::buffer::Buffer| -> Vec<u16> {
+            (1..(pane.height - 1))
+                .filter(|&y| buf[(pane.width - 1, y)].symbol() == "█")
+                .collect()
+        };
+
+        let top_buf = draw_pane(ScrollProgress::compute(0, 20, 100));
+        assert_eq!(top_buf[(pane.width - 1, 0)].symbol(), "╮");
+        assert_eq!(top_buf[(pane.width - 1, pane.height - 1)].symbol(), "╯");
+        assert_eq!(thumb_rows(&top_buf), vec![1, 2, 3, 4]);
+        // Non-thumb border rows keep the original `│` border glyph intact.
+        assert_eq!(top_buf[(pane.width - 1, 5)].symbol(), "│");
+        // Inner code column immediately left of right border is never overwritten.
+        for y in 1..(pane.height - 1) {
+            assert_eq!(top_buf[(pane.width - 2, y)].symbol(), " ");
+        }
+
+        let mid_buf = draw_pane(ScrollProgress::compute(40, 20, 100));
+        assert_eq!(thumb_rows(&mid_buf), vec![9, 10, 11, 12]);
+
+        let bot_buf = draw_pane(ScrollProgress::compute(80, 20, 100));
+        assert_eq!(bot_buf[(pane.width - 1, 0)].symbol(), "╮");
+        assert_eq!(bot_buf[(pane.width - 1, pane.height - 1)].symbol(), "╯");
+        assert_eq!(thumb_rows(&bot_buf), vec![17, 18, 19, 20]);
+
+        // 3. Very large diff enforces minimum 1-cell thumb at both top and bottom.
+        let huge_top = draw_pane(ScrollProgress::compute(0, 20, 10_000));
+        assert_eq!(thumb_rows(&huge_top), vec![1]);
+        let huge_bot = draw_pane(ScrollProgress::compute(9_980, 20, 10_000));
+        assert_eq!(thumb_rows(&huge_bot), vec![20]);
+    }
 }

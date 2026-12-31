@@ -26,8 +26,9 @@ use crate::state::{AppState, DiffRow, FocusPane, SplitCell};
 use crate::structural::{FileStructuralDiff, StructuralFileView, format_fallback_notice};
 use crate::theme::ResolvedTheme;
 use crate::ui::diff_pane::{
-    GutterMetrics, RowRenderCtx, append_gutter_spans, format_opt_line_no,
-    render_optional_breadcrumb, render_row, search_overlay_for_row, search_overlay_for_row_side,
+    RowRenderCtx, ScrollProgress, append_gutter_spans, build_scroll_badge, format_opt_line_no,
+    render_border_scrollbar, render_optional_breadcrumb, render_row, search_overlay_for_row,
+    search_overlay_for_row_side, sync_content_budget_and_layout, sync_viewport_and_breadcrumb,
 };
 use crate::ui::side_by_side::SplitLayoutMetrics;
 use crate::ui::{border_type, file_status_title_tag, sanitize_display_text, truncate_right};
@@ -63,7 +64,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         state.is_side_by_side_effective(),
         badge,
     );
-    let block = Block::default()
+    let mut block = Block::default()
         .title(title)
         .borders(Borders::ALL)
         .border_type(border_type(state.config().ui.border_style))
@@ -71,9 +72,9 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         .style(theme.base_style());
 
     let inner = block.inner(area);
-    frame.render_widget(block, area);
 
     if inner.width == 0 || inner.height == 0 {
+        frame.render_widget(block, area);
         return;
     }
 
@@ -81,37 +82,27 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
     let inner_width = usize::from(inner.width);
 
     if state.selected_file_analysis().is_none() || state.diff_view().rows.is_empty() {
+        frame.render_widget(block, area);
         render_empty_diff_pane(frame, inner, inner_height, state);
         return;
     }
 
-    let (body_area, avail_height) =
-        render_optional_fallback_banner(frame, inner, fallback_banner.as_deref(), state.theme());
+    let has_fallback_banner = fallback_banner.is_some() && inner.height >= 2;
+    let avail_height = if has_fallback_banner {
+        inner_height.saturating_sub(1).max(1)
+    } else {
+        inner_height
+    };
 
     let (sticky_breadcrumb, rows_height) =
         sync_viewport_and_breadcrumb(state, inner_width, avail_height);
 
-    let gutter = GutterMetrics::for_file(
-        state.line_number_mode(),
-        state.diff_view().max_old_line_no,
-        state.diff_view().max_new_line_no,
-        state.diff_view().rows.len(),
-    );
-    let split_layout = state
-        .is_side_by_side_effective()
-        .then(|| SplitLayoutMetrics::compute(inner_width, gutter))
-        .flatten();
-    let content_budget = match split_layout {
-        Some(sl) if state.diff_view().has_split_rows() => sl.min_content_width(),
-        _ => inner_width.saturating_sub(1 + gutter.cell_width() + 1),
-    };
-    if content_budget > 0 {
-        state
-            .diff_view_mut()
-            .set_viewport_content_width(content_budget);
-    }
+    let (gutter, split_layout) = sync_content_budget_and_layout(state, inner_width);
 
-    let scroll = state.diff_view().scroll_offset;
+    let total_rows = state.diff_view().rows.len();
+    let progress =
+        ScrollProgress::compute(state.diff_view().scroll_offset, rows_height, total_rows);
+    let scroll = progress.scroll_offset;
     let ctx = RowRenderCtx {
         cursor: state.diff_view().cursor,
         scroll_x: state.diff_view().horizontal_scroll,
@@ -120,6 +111,12 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         inner_width,
     };
     let theme = state.theme();
+
+    block = block.title_bottom(build_scroll_badge(progress, theme, focused));
+    frame.render_widget(block, area);
+
+    let body_area =
+        render_optional_fallback_banner(frame, inner, fallback_banner.as_deref(), theme);
     let rows_area = render_optional_breadcrumb(frame, body_area, sticky_breadcrumb.as_ref(), theme);
 
     let structural_view = state
@@ -146,6 +143,7 @@ pub fn render(frame: &mut Frame<'_>, area: Rect, state: &mut AppState) {
         Paragraph::new(rendered_lines).style(theme.base_style()),
         rows_area,
     );
+    render_border_scrollbar(frame, area, progress, theme, focused);
 }
 
 fn render_empty_diff_pane(
@@ -171,13 +169,12 @@ fn render_optional_fallback_banner(
     inner: Rect,
     message: Option<&str>,
     theme: &ResolvedTheme,
-) -> (Rect, usize) {
-    let inner_height = usize::from(inner.height);
+) -> Rect {
     let Some(msg) = message else {
-        return (inner, inner_height);
+        return inner;
     };
     if inner.height < 2 {
-        return (inner, inner_height);
+        return inner;
     }
     let banner_area = Rect::new(inner.x, inner.y, inner.width, 1);
     let banner = render_fallback_banner(msg, usize::from(inner.width), theme);
@@ -185,43 +182,12 @@ fn render_optional_fallback_banner(
         Paragraph::new(banner).style(theme.base_style()),
         banner_area,
     );
-    (
-        Rect::new(
-            inner.x,
-            inner.y.saturating_add(1),
-            inner.width,
-            inner.height.saturating_sub(1),
-        ),
-        inner_height.saturating_sub(1).max(1),
+    Rect::new(
+        inner.x,
+        inner.y.saturating_add(1),
+        inner.width,
+        inner.height.saturating_sub(1),
     )
-}
-
-fn sync_viewport_and_breadcrumb(
-    state: &mut AppState,
-    inner_width: usize,
-    avail_height: usize,
-) -> (Option<crate::symbols::ResolvedSymbolChain>, usize) {
-    let mut sticky_breadcrumb = state.active_sticky_breadcrumb(inner_width, avail_height);
-    let mut rows_height = if sticky_breadcrumb.is_some() {
-        avail_height.saturating_sub(1).max(1)
-    } else {
-        avail_height
-    };
-    let prev_scroll = state.diff_view().scroll_offset;
-    state.diff_view_mut().set_viewport_height(rows_height);
-    if state.diff_view().scroll_offset != prev_scroll {
-        sticky_breadcrumb = state.active_sticky_breadcrumb(inner_width, avail_height);
-        let next_height = if sticky_breadcrumb.is_some() {
-            avail_height.saturating_sub(1).max(1)
-        } else {
-            avail_height
-        };
-        if next_height != rows_height {
-            rows_height = next_height;
-            state.diff_view_mut().set_viewport_height(rows_height);
-        }
-    }
-    (sticky_breadcrumb, rows_height)
 }
 
 fn render_fallback_banner(
