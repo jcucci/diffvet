@@ -65,11 +65,11 @@ PASSLOG="$(mktemp -u /tmp/diffvet-vp9-pass.XXXXXX)"
 trap 'rm -f "${PASSLOG}"* "${RAW_MP4}"' EXIT
 
 ffmpeg -y -loglevel error -i "${RAW_MP4}" \
-  -an -c:v libvpx-vp9 -crf 32 -b:v 0 -row-mt 1 -deadline good -cpu-used 2 \
+  -an -c:v libvpx-vp9 -crf 35 -b:v 0 -row-mt 1 -deadline good -cpu-used 2 \
   -pix_fmt yuv420p -g 150 -pass 1 -passlogfile "${PASSLOG}" -f null /dev/null
 
 ffmpeg -y -loglevel error -i "${RAW_MP4}" \
-  -an -c:v libvpx-vp9 -crf 32 -b:v 0 -row-mt 1 -deadline good -cpu-used 1 \
+  -an -c:v libvpx-vp9 -crf 35 -b:v 0 -row-mt 1 -deadline good -cpu-used 1 \
   -pix_fmt yuv420p -g 150 -pass 2 -passlogfile "${PASSLOG}" \
   "${OUT_WEBM}"
 
