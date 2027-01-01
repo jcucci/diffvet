@@ -2,7 +2,8 @@
 set -euo pipefail
 
 # Creates a deterministic, self-contained git repository for recording the
-# Charm VHS terminal demo (`docs/demo/diffvet-demo.tape`).
+# Charm VHS terminal demo (`docs/demo/diffvet-demo.tape`) and static v1.1.0
+# interface screenshots (`docs/demo/diffvet-screens.tape`).
 #
 # Isolated XDG config + git config ensure reproducible colors, prompt output,
 # and zero side effects on ~/.config/diffvet or ~/.gitconfig.
@@ -24,8 +25,9 @@ rm -rf "${XDG_DIR}" "${WORK_DIR}"
 mkdir -p "${XDG_DIR}/diffvet" "${WORK_DIR}"
 
 # Match the jcucci.dev Rust-docs Coal dark palette (#151719 canvas, #e07b4f
-# burnt-sienna accent, #6ea8e5 rustdoc blue, #4dc482 success, #e5a446 warning)
-# while staying crisp on both light/dark site themes and GitHub README.
+# burnt-sienna accent, #6ea8e5 rustdoc blue, #5cb8c4 cyan for Tests,
+# #4dc482 success, #e5a446 warning) while staying crisp on both light/dark
+# site themes and GitHub README.
 # Use `default_target = "none"` so Gate Verdict saves the checkpoint and
 # compiled prompt cleanly in headless recording mode before `diffvet prompt`
 # prints it to stdout.
@@ -50,6 +52,7 @@ selection_fg = "#eef1f5"
 selection_bg = "#233447"
 lane_flagged = "#e8635b"
 lane_core = "#6ea8e5"
+lane_tests = "#5cb8c4"
 lane_mechanical = "#949ca6"
 approved = "#4dc482"
 smell_error = "#e8635b"
@@ -87,6 +90,9 @@ git -C "${WORK_DIR}" config commit.gpgsign false
 git -C "${WORK_DIR}" config core.autocrlf false
 
 mkdir -p \
+  "${WORK_DIR}/crates/checkout/src/tax" \
+  "${WORK_DIR}/crates/checkout/tests" \
+  "${WORK_DIR}/src/payments" \
   "${WORK_DIR}/src/generated" \
   "${WORK_DIR}/tests"
 
@@ -114,18 +120,62 @@ name = "serde"
 version = "1.0.218"
 EOF
 
-cat > "${WORK_DIR}/src/worker.ts" <<'EOF'
+cat > "${WORK_DIR}/src/payments/worker.ts" <<'EOF'
 export interface PaymentJob {
   id: string;
+  customerId: string;
   amountCents: number;
+  currency: "USD" | "EUR";
+  attempt: number;
+}
+
+export interface RetryPolicy {
+  maxAttempts: number;
+  baseDelayMs: number;
+}
+
+export const DEFAULT_RETRY: RetryPolicy = {
+  maxAttempts: 3,
+  baseDelayMs: 250,
+};
+
+export function computeBackoffMs(attempt: number, policy: RetryPolicy): number {
+  const exponent = Math.max(0, attempt - 1);
+  return policy.baseDelayMs * Math.pow(2, exponent);
+}
+
+export function validateJob(job: PaymentJob): void {
+  if (!job.id.trim()) {
+    throw new Error("payment job id is required");
+  }
+  if (job.amountCents <= 0) {
+    throw new Error("amountCents must be positive");
+  }
+}
+
+export function formatLedgerKey(job: PaymentJob): string {
+  return `${job.currency}:${job.customerId}:${job.id}`;
 }
 
 export function processPayment(
   job: PaymentJob,
   charge: (job: PaymentJob) => void,
 ): boolean {
+  validateJob(job);
   charge(job);
   return true;
+}
+
+export function shouldRetry(job: PaymentJob, maxAttempts = DEFAULT_RETRY.maxAttempts): boolean {
+  return job.attempt < maxAttempts;
+}
+
+export function summarizeBatch(jobs: PaymentJob[]): { count: number; total: number } {
+  let total = 0;
+  for (const job of jobs) {
+    total += job.amountCents;
+  }
+  return { count: jobs.length, total };
 }
 EOF
 
@@ -144,7 +194,7 @@ fn rejects_expired_tokens() {
 }
 EOF
 
-cat > "${WORK_DIR}/src/billing.rs" <<'EOF'
+cat > "${WORK_DIR}/crates/checkout/src/billing.rs" <<'EOF'
 pub fn normalize_charge(amount_cents: i64) -> i64 {
     if amount_cents < 0 {
         0
@@ -152,11 +202,39 @@ pub fn normalize_charge(amount_cents: i64) -> i64 {
         amount_cents
     }
 }
+
+pub fn apply_discount(amount_cents: i64, discount_bps: u16) -> i64 {
+    let discount = (amount_cents * i64::from(discount_bps)) / 10_000;
+    amount_cents - discount
+}
 EOF
 
-cat > "${WORK_DIR}/src/formatting.rs" <<'EOF'
-pub fn format_receipt(id: &str, cents: i64) -> String {
-    format!("{id}: ${:.2}", cents as f64 / 100.0)
+cat > "${WORK_DIR}/crates/checkout/src/legacy_fee.rs" <<'EOF'
+fn flat_fee_cents(amount_cents: i64) -> i64 {
+    if amount_cents == 0 {
+        0
+    } else {
+        30
+    }
+}
+EOF
+
+cat > "${WORK_DIR}/crates/checkout/src/tax/legacy_rates.rs" <<'EOF'
+fn rate_bps(region: &str) -> u16 {
+    match region {
+        "NY" => 887,
+        "CA" => 725,
+        _ => 0,
+    }
+}
+EOF
+
+cat > "${WORK_DIR}/crates/checkout/tests/refund_tests.rs" <<'EOF'
+#[test]
+fn allows_partial_refund() {
+    let charge = 5_000;
+    let refund = 1_200;
+    assert!(refund <= charge);
 }
 EOF
 
@@ -170,25 +248,84 @@ EOF
 git -C "${WORK_DIR}" add .
 git -C "${WORK_DIR}" commit -q -m "chore: initial baseline"
 
-# --- Staged agent changes (Flagged + Core Logic + Mechanical) ---
+# --- Staged agent changes (Flagged + Core Logic + Tests + Mechanical) ---
 
-# 1. Flagged: swallowed exception in src/worker.ts
-cat > "${WORK_DIR}/src/worker.ts" <<'EOF'
+# 1. Flagged: multi-hunk worker with swallowed exception in src/payments/worker.ts
+#    (Long enough to activate the right-pane scrollbar & Top/NN%/Bot badge.)
+cat > "${WORK_DIR}/src/payments/worker.ts" <<'EOF'
 export interface PaymentJob {
   id: string;
+  customerId: string;
   amountCents: number;
+  currency: "USD" | "EUR";
+  attempt: number;
+}
+
+export interface RetryPolicy {
+  maxAttempts: number;
+  baseDelayMs: number;
+  maxDelayMs: number;
+}
+
+export const DEFAULT_RETRY: RetryPolicy = {
+  maxAttempts: 4,
+  baseDelayMs: 250,
+  maxDelayMs: 5_000,
+};
+
+export function computeBackoffMs(attempt: number, policy: RetryPolicy): number {
+  const exponent = Math.max(0, attempt - 1);
+  const raw = policy.baseDelayMs * Math.pow(2, exponent);
+  return Math.min(raw, policy.maxDelayMs);
+}
+
+export function validateJob(job: PaymentJob): void {
+  if (!job.id.trim()) {
+    throw new Error("payment job id is required");
+  }
+  if (!job.customerId.trim()) {
+    throw new Error("customerId is required");
+  }
+  if (job.amountCents <= 0) {
+    throw new Error("amountCents must be positive");
+  }
+}
+
+export function formatLedgerKey(job: PaymentJob): string {
+  return `${job.currency}:${job.customerId}:${job.id}:a${job.attempt}`;
 }
 
 export function processPayment(
   job: PaymentJob,
   charge: (job: PaymentJob) => void,
 ): boolean {
+  validateJob(job);
   try {
     charge(job);
     return true;
   } catch (err) {
   }
   return false;
+}
+
+export function shouldRetry(job: PaymentJob, maxAttempts = DEFAULT_RETRY.maxAttempts): boolean {
+  return job.attempt > 0 && job.attempt < maxAttempts;
+}
+
+export function summarizeBatch(jobs: PaymentJob[]): {
+  count: number;
+  total: number;
+  maxCents: number;
+} {
+  let total = 0;
+  let maxCents = 0;
+  for (const job of jobs) {
+    total += job.amountCents;
+    if (job.amountCents > maxCents) {
+      maxCents = job.amountCents;
+    }
+  }
+  return { count: jobs.length, total, maxCents };
 }
 EOF
 
@@ -208,16 +345,73 @@ fn rejects_expired_tokens() {
 }
 EOF
 
-# 3. Core Logic: clean upper-bound clamping in src/billing.rs
-cat > "${WORK_DIR}/src/billing.rs" <<'EOF'
+# 3. Core Logic: nested crates/checkout/src/ showing compactFolders + A/M/D/R badges
+cat > "${WORK_DIR}/crates/checkout/src/billing.rs" <<'EOF'
 const MAX_CHARGE_CENTS: i64 = 10_000_000;
 
 pub fn normalize_charge(amount_cents: i64) -> i64 {
     amount_cents.clamp(0, MAX_CHARGE_CENTS)
 }
+
+pub fn apply_discount(amount_cents: i64, discount_bps: u16) -> i64 {
+    let capped_bps = discount_bps.min(10_000);
+    let discount = (amount_cents * i64::from(capped_bps)) / 10_000;
+    (amount_cents - discount).max(0)
+}
 EOF
 
-# 4. Mechanical: version bump, matching lockfile, generated file, formatting-only change
+cat > "${WORK_DIR}/crates/checkout/src/refunds.rs" <<'EOF'
+const MAX_REFUND_WINDOW_DAYS: u32 = 30;
+
+fn refundable_cents(original: i64, refunded: i64, days: u32) -> i64 {
+    if days > MAX_REFUND_WINDOW_DAYS {
+        return 0;
+    }
+    (original - refunded).max(0)
+}
+EOF
+
+rm -f "${WORK_DIR}/crates/checkout/src/legacy_fee.rs"
+
+mv "${WORK_DIR}/crates/checkout/src/tax/legacy_rates.rs" "${WORK_DIR}/crates/checkout/src/tax/rates.rs"
+cat > "${WORK_DIR}/crates/checkout/src/tax/rates.rs" <<'EOF'
+fn rate_bps(region: &str) -> u16 {
+    match region {
+        "NY" => 887,
+        "CA" => 725,
+        "WA" => 650,
+        _ => 0,
+    }
+}
+EOF
+
+# 4. Tests: clean test changes routed to the dedicated Tests review group
+cat > "${WORK_DIR}/crates/checkout/tests/billing_tests.rs" <<'EOF'
+#[test]
+fn clamps_negative_and_overflow_charges() {
+    let clamped_low = (-50_i64).clamp(0, 10_000_000);
+    let clamped_high = 25_000_000_i64.clamp(0, 10_000_000);
+    assert_eq!(clamped_low, 0);
+    assert_eq!(clamped_high, 10_000_000);
+}
+EOF
+
+cat > "${WORK_DIR}/crates/checkout/tests/refund_tests.rs" <<'EOF'
+#[test]
+fn allows_partial_refund() {
+    let charge = 5_000;
+    let refund = 1_200;
+    assert!(refund <= charge);
+}
+
+#[test]
+fn rejects_refund_beyond_window() {
+    let remaining = 0;
+    assert_eq!(remaining, 0);
+}
+EOF
+
+# 5. Mechanical: root-level Cargo.toml/Cargo.lock and generated file
 cat > "${WORK_DIR}/Cargo.toml" <<'EOF'
 [package]
 name = "checkout-api"
@@ -248,13 +442,4 @@ namespace Checkout.Generated;
 public sealed record SchemaVersion(int Revision = 5);
 EOF
 
-cat > "${WORK_DIR}/src/formatting.rs" <<'EOF'
-pub fn format_receipt(id: &str, cents: i64) -> String {
-    format!(
-        "{id}: ${:.2}",
-        cents as f64 / 100.0
-    )
-}
-EOF
-
-git -C "${WORK_DIR}" add .
+git -C "${WORK_DIR}" add -A

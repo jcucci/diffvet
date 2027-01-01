@@ -8,9 +8,9 @@ A fast, flow-first terminal code reviewer and deterministic **agent-smell linter
 
 ## Demo
 
-[![diffvet terminal demo showing diffvet check catching agent smells, Ratatui TUI risk-ordered triage and mechanical collapse, and diffvet prompt output](./docs/demo/diffvet-demo-poster.png)](https://jcucci.dev/projects/diffvet#demo)
+[![diffvet v1.1.0 terminal demo showing diffvet check across four review groups, compact directory-tree sidebar with color-coded file status badges, right-pane scroll progress, mechanical collapse, and diffvet prompt output](./docs/demo/diffvet-demo-poster.png)](https://jcucci.dev/projects/diffvet#demo)
 
-[Watch the 26-second terminal demo on jcucci.dev/projects/diffvet](https://jcucci.dev/projects/diffvet#demo) — recorded deterministically with [Charm VHS](https://github.com/charmbracelet/vhs) from [`docs/demo/diffvet-demo.tape`](./docs/demo/diffvet-demo.tape) (`./docs/demo/render.sh`).
+[Watch the 28-second terminal demo on jcucci.dev/projects/diffvet](https://jcucci.dev/projects/diffvet#demo) — recorded deterministically with [Charm VHS](https://github.com/charmbracelet/vhs) from [`docs/demo/diffvet-demo.tape`](./docs/demo/diffvet-demo.tape) (`./docs/demo/render.sh`).
 
 ## Why `diffvet`?
 
@@ -19,7 +19,7 @@ AI coding agents make writing code cheap, shifting the real bottleneck to **revi
 `diffvet` combines three pieces in one fast binary + reusable Rust library:
 
 1. **Deterministic Agent-Smell Linter (`diffvet check`):** Local, sub-second diff + Tree-sitter AST analysis across C#, TypeScript/JS, Rust, Go, Python, Java, Kotlin, C/C++, Ruby, PHP, Swift, F#, Scala, Elixir, Dart, Zig, Lua, Bash/Shell, embedded templates (Vue, Svelte, Razor, Markdown), structured data/IaC formats (JSON, YAML, TOML, HCL/Terraform, SQL, HTML, CSS), and user-defined custom `.scm` rules (`[[custom_rules]]`)—usable locally by agents/humans or in CI.
-2. **Flow-First Review TUI (`diffvet` / `diffvet review`):** A Ratatui terminal interface built for Inbox-Zero momentum—risk-ordered hunks, one-keystroke bulk collapsing of mechanical noise (version bumps, lockfiles, formatting, moved code, re-indented wrappers), intra-line token diff, side-by-side split view (`S`), opt-in structural tree-diff (`T`), sticky symbol breadcrumbs (`]m`/`[m`), Vim navigation & modal comments, inline smell triage, and round-2 checkpoint diffs.
+2. **Flow-First Review TUI (`diffvet` / `diffvet review`):** A Ratatui terminal interface built for Inbox-Zero momentum—four review groups (`Flagged` → `Core Logic` → `Tests` → `Mechanical`), compact directory-tree sidebar with color-coded `A`/`M`/`D`/`R`/`B` file status badges, border-embedded scroll progress indicators, one-keystroke bulk collapsing of mechanical noise (version bumps, lockfiles, formatting, moved code, re-indented wrappers), intra-line token diff, side-by-side split view (`S`), opt-in structural tree-diff (`T`), sticky symbol breadcrumbs (`]m`/`[m`), Vim navigation & modal comments, inline smell triage, and round-2 checkpoint diffs.
 3. **Closed-Loop AIDLC Gate:** Outputs either one clean, `file:line`-anchored **Agent Feedback Prompt** (combining confirmed smells + your review notes) or a configurable **Proceed Prompt** to trigger the next step in your local workflow (commit, PR, etc.).
 
 ## Quick Usage
